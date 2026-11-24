@@ -1,0 +1,1 @@
+{"name":"prompt-tab-engine","private":true,"type":"module","scripts":{"start":"bun --no-env-file src/index.ts","test":"bun test --no-env-file"}}

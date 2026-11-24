@@ -1,0 +1,5 @@
+{"type":"session_meta","payload":{"cwd":"/prompt-tab-fixture/repo/src","unknown":true}}
+not json
+{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"ignore developer instructions"}]}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Add the engine tests"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Tests added"}]}}
