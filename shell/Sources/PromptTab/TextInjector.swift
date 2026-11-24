@@ -58,23 +58,29 @@ package final class SystemClipboard: Clipboard {
 
 package final class TextInjector {
     private let clipboard: Clipboard
+    static let eventTag: Int64 = 0x50726F6D70745462
     private let paste: (pid_t) -> Bool
+    private let replacePrefix: (pid_t, Int) -> Bool
     private let schedule: (@escaping () -> Void) -> Void
     private var inFlight = false
 
     package init(clipboard: Clipboard = SystemClipboard(),
          paste: @escaping (pid_t) -> Bool = TextInjector.postPaste,
+         replacePrefix: @escaping (pid_t, Int) -> Bool = TextInjector.postReplacement,
          schedule: @escaping (@escaping () -> Void) -> Void = { finish in
              DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: finish)
          }) {
         self.clipboard = clipboard
         self.paste = paste
+        self.replacePrefix = replacePrefix
         self.schedule = schedule
     }
 
-    package func insert(_ draft: String, into pid: pid_t, validate: () -> Bool = { true }) -> Bool {
-        let forbidden = CharacterSet.controlCharacters.union(.newlines)
-        guard !inFlight, !draft.trimmingCharacters(in: .whitespaces).isEmpty,
+    package func insert(_ draft: String, into pid: pid_t, deleting count: Int = 0,
+                        validate: () -> Bool = { true }) -> Bool {
+        var forbidden = CharacterSet.controlCharacters.union(.newlines)
+        if count > 0 { forbidden.remove(charactersIn: "\n\t") }
+        guard (0...512).contains(count), !inFlight, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               draft.rangeOfCharacter(from: forbidden) == nil,
               let data = draft.data(using: .utf8) else { return false }
         let baseline = clipboard.changeCount
@@ -90,21 +96,38 @@ package final class TextInjector {
             if clipboard.changeCount == written { _ = clipboard.replace(with: backup) }
             inFlight = false
         }
-        guard paste(pid) else { restore(); return false }
+        let posted = count == 0 ? paste(pid) : (validate() && clipboard.changeCount == written && replacePrefix(pid, count))
+        guard posted else { restore(); return false }
         inFlight = true
         schedule(restore)
         return true
     }
 
     package static func postPaste(_ pid: pid_t) -> Bool {
+        postReplacement(pid, 0)
+    }
+
+    package static func postReplacement(_ pid: pid_t, _ count: Int) -> Bool {
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid,
               let source = CGEventSource(stateID: .combinedSessionState),
-              let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true),
-              let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) else { return false }
-        down.flags = .maskCommand
-        up.flags = .maskCommand
-        down.postToPid(pid)
-        up.postToPid(pid)
+              let paste = keyPair(9, flags: .maskCommand, source: source) else { return false }
+        if count > 0 {
+            guard let backspace = keyPair(51, flags: [], source: source) else { return false }
+            for _ in 0..<count {
+                for event in backspace { event.postToPid(pid) }
+            }
+        }
+        for event in paste { event.postToPid(pid) }
         return true
+    }
+
+    private static func keyPair(_ code: CGKeyCode, flags: CGEventFlags, source: CGEventSource) -> [CGEvent]? {
+        guard let down = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: false) else { return nil }
+        for event in [down, up] {
+            event.flags = flags
+            event.setIntegerValueField(.eventSourceUserData, value: eventTag)
+        }
+        return [down, up]
     }
 }

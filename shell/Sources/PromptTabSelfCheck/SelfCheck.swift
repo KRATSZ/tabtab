@@ -10,6 +10,7 @@ enum PromptTabSelfCheck {
         run("RPCTests.testRequestIsAJSONRPCLine", RPCChecks().testRequestIsAJSONRPCLine)
         run("RPCTests.testDecodesEngineBriefAndRejectsWrongID", RPCChecks().testDecodesEngineBriefAndRejectsWrongID)
         run("RPCTests.testDecodesErrorEnvelope", RPCChecks().testDecodesErrorEnvelope)
+        run("RPCTests.testLibrarySearchAndFeedbackWireFields", RPCChecks().testLibrarySearchAndFeedbackWireFields)
         run("RPCTests.testFramerHandlesFragmentedAndBatchedResponses", RPCChecks().testFramerHandlesFragmentedAndBatchedResponses)
         run("TargetPolicyTests.testDesktopWhitelistAndOverride", TargetPolicyChecks().testDesktopWhitelistAndOverride)
         run("TargetPolicyTests.testTerminalsOnlyAcceptExactForegroundAgents", TargetPolicyChecks().testTerminalsOnlyAcceptExactForegroundAgents)
@@ -19,6 +20,11 @@ enum PromptTabSelfCheck {
         run("ContinuationTests.testSilentShellsAndSecureFocusNeverRecordOrInterceptTab", ContinuationChecks().testSilentShellsAndSecureFocusNeverRecordOrInterceptTab)
         run("ContinuationTests.testReturnEscapeBackspaceAndDestinationChanges", ContinuationChecks().testReturnEscapeBackspaceAndDestinationChanges)
         run("ContinuationTests.testDebouncesCancelsAndIgnoresStaleReplies", ContinuationChecks().testDebouncesCancelsAndIgnoresStaleReplies)
+        run("LibraryTests.testTriggersOnlyAtStartOrAfterSpace", LibraryChecks().testTriggersOnlyAtStartOrAfterSpace)
+        run("LibraryTests.testListSwallowsNavigationOnlyWhenDisplayedAndRecordsDismissal", LibraryChecks().testListSwallowsNavigationOnlyWhenDisplayedAndRecordsDismissal)
+        run("LibraryTests.testReplacementCountsRingCharactersAndRecordsAdoptionAndEdit", LibraryChecks().testReplacementCountsRingCharactersAndRecordsAdoptionAndEdit)
+        run("LibraryTests.testInactiveTerminalsAndSecureFieldsStaySilentEvenWithAStaleReply", LibraryChecks().testInactiveTerminalsAndSecureFieldsStaySilentEvenWithAStaleReply)
+        run("LibraryTests.testReplacementWritesClipboardBeforeDeletingAndRejectsStaleDestination", LibraryChecks().testReplacementWritesClipboardBeforeDeletingAndRejectsStaleDestination)
         print("\(passedCases) passed, \(failedCases) failed")
         if failedCases != 0 { exit(EXIT_FAILURE) }
     }

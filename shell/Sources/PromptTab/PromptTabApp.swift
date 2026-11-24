@@ -45,7 +45,15 @@ private final class AppController: NSObject, NSApplicationDelegate {
         input.apply = { [weak self] suffix in self?.applyDraft(suffix: suffix) ?? false }
         input.currentTarget = { [weak self] in self?.detector.current() }
         input.suggest = { [engine] prefix, repo, reply in engine.suggest(prefix: prefix, repo: repo, completion: reply) }
-        input.suggestionChanged = { [weak self] in self?.render() }
+        input.search = { [engine] query, repo, reply in engine.search(query, repo: repo, completion: reply) }
+        input.replacePrefix = { [weak self] prompt, count in self?.applyLibrary(prompt, deleting: count) ?? false }
+        input.feedback = { [engine] prompt, event, repo, text in engine.record(prompt, event: event, repo: repo, text: text) }
+        input.libraryVisible = { [weak self] in self?.hud.isLibraryVisible == true }
+        input.suggestionChanged = { [weak self] in
+            guard let self else { return }
+            guard let target = self.target, self.input.isTracking(target) else { self.hud.hide(); return }
+            self.render()
+        }
         observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                                                     object: nil, queue: .main) { [weak self] _ in
             self?.destinationChanged()
@@ -120,7 +128,7 @@ private final class AppController: NSObject, NSApplicationDelegate {
     private func render() {
         guard let target else { hud.hide(); return }
         hud.show(brief, continuation: input.continuation(for: target),
-                 on: target.frame, pasteEnabled: target.acceptsPaste, mode: input.mode)
+                 library: input.libraryList(for: target), on: target.frame, pasteEnabled: target.acceptsPaste, mode: input.mode)
     }
 
     private func destinationChanged() {
@@ -170,6 +178,21 @@ private final class AppController: NSObject, NSApplicationDelegate {
             guard let fresh = self.detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target) else {
                 self.hud.hide()
                 return false
+            }
+            return true
+        }
+    }
+
+    private func applyLibrary(_ prompt: LibraryPrompt, deleting count: Int) -> Bool {
+        guard hud.isLibraryVisible, let target, target.acceptsPaste else { return false }
+        let typed = String(input.prefix.suffix(count))
+        return injector.insert(prompt.text, into: target.pid, deleting: count) {
+            guard let fresh = self.detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target) else {
+                self.hud.hide()
+                return false
+            }
+            if let position = fresh.textBeforeCursor(utf16Length: typed.utf16.count + 1) {
+                return !position.selecting && (position.text == typed || position.text == " " + typed)
             }
             return true
         }

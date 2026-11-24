@@ -21,15 +21,33 @@ package struct ContextResult: Codable {
 struct WatchResult: Codable { let watching: Bool }
 struct HealthResult: Codable { let ok: Bool }
 struct CompletionResult: Decodable { let suffix: String }
+struct LibraryResult: Decodable { let entries: [LibraryPrompt] }
+private struct FeedbackResult: Decodable { let recorded: Bool }
 
 package struct RPCRequest: Encodable {
     package struct Params: Encodable {
         let repoPath: String
         let prefix: String?
+        let query: String?
+        let trigger: String?
+        let source: String?
+        let id: String?
+        let event: FeedbackEvent?
+        let text: String?
+        let eventId: String?
 
-        package init(repoPath: String, prefix: String? = nil) {
+        package init(repoPath: String, prefix: String? = nil, query: String? = nil, trigger: String? = nil,
+                     source: String? = nil, id: String? = nil, event: FeedbackEvent? = nil, text: String? = nil,
+                     eventId: String? = nil) {
             self.repoPath = repoPath
             self.prefix = prefix
+            self.query = query
+            self.trigger = trigger
+            self.source = source
+            self.id = id
+            self.event = event
+            self.text = text
+            self.eventId = eventId
         }
     }
     let jsonrpc = "2.0"
@@ -96,17 +114,18 @@ package enum RPCCodec {
 package struct RPCFramer {
     package static let maxLine = 64 * 1024
     private var buffer = Data()
+    private let limit: Int
 
-    package init() {}
+    package init(limit: Int = Self.maxLine) { self.limit = limit }
 
     package mutating func append(_ data: Data) { buffer.append(data) }
 
     package mutating func next() throws -> Data? {
         guard let newline = buffer.firstIndex(of: 10) else {
-            if buffer.count > Self.maxLine { throw RPCProblem.malformed }
+            if buffer.count > limit { throw RPCProblem.malformed }
             return nil
         }
-        guard buffer.distance(from: buffer.startIndex, to: newline) <= Self.maxLine else { throw RPCProblem.malformed }
+        guard buffer.distance(from: buffer.startIndex, to: newline) <= limit else { throw RPCProblem.malformed }
         let line = Data(buffer[..<newline])
         buffer.removeSubrange(...newline)
         return line
@@ -120,11 +139,14 @@ final class UnixConnection {
     private let lock = NSLock()
     private var descriptor: Int32 = -1
     private var cancelled = false
-    private var framer = RPCFramer()
+    private var framer: RPCFramer
+    private let responseLimit: Int
 
-    init(path: String, receiveTimeout: Int = 1) {
+    init(path: String, receiveTimeout: Int = 1, responseLimit: Int = RPCFramer.maxLine) {
         self.path = path
         self.receiveTimeout = receiveTimeout
+        self.responseLimit = responseLimit
+        framer = RPCFramer(limit: responseLimit)
     }
     deinit { disconnect() }
 
@@ -140,7 +162,7 @@ final class UnixConnection {
         if descriptor >= 0 { Darwin.close(descriptor) }
         descriptor = -1
         lock.unlock()
-        framer = RPCFramer()
+        framer = RPCFramer(limit: responseLimit)
     }
 
     private func connect() throws {
@@ -225,7 +247,7 @@ final class EngineClient {
     func request<T: Decodable>(_ method: String, repo: String? = nil, as type: T.Type,
                                completion: @escaping (Result<T, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.send(method, repo: repo, as: T.self) }
+            let result = Result { try self.send(method, params: repo.map { .init(repoPath: $0) }, as: T.self) }
             DispatchQueue.main.async { completion(result) }
         }
     }
@@ -246,9 +268,35 @@ final class EngineClient {
         return try RPCCodec.decode(CompletionResult.self, data: reply, id: request.id).suffix
     }
 
-    private func send<T: Decodable>(_ method: String, repo: String?, as type: T.Type) throws -> T {
+    func search(_ query: LibraryQuery, repo: String, completion: @escaping ([LibraryPrompt]) -> Void) -> () -> Void {
+        // Eight templates can each contain up to 64 KiB before JSON escaping.
+        let socket = UnixConnection(path: Self.socketPath, responseLimit: 4 * 1024 * 1024)
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { socket.disconnect() }
+            let entries = (try? Self.fetchLibrary(query, repo: repo, socket: socket)) ?? []
+            DispatchQueue.main.async { completion(entries) }
+        }
+        return { socket.cancel() }
+    }
+
+    private static func fetchLibrary(_ query: LibraryQuery, repo: String, socket: UnixConnection) throws -> [LibraryPrompt] {
+        let request = RPCRequest(id: 1, method: "library.search",
+                                 params: .init(repoPath: repo, query: query.query, trigger: query.trigger))
+        let reply = try socket.exchange(RPCCodec.encode(request))
+        return try RPCCodec.decode(LibraryResult.self, data: reply, id: request.id).entries
+    }
+
+    func record(_ prompt: LibraryPrompt, event: FeedbackEvent, repo: String, text: String?) {
+        let params = RPCRequest.Params(repoPath: repo, source: prompt.source, id: prompt.id,
+                                       event: event, text: text, eventId: UUID().uuidString)
+        queue.async {
+            _ = try? self.send("feedback.record", params: params, as: FeedbackResult.self)
+        }
+    }
+
+    private func send<T: Decodable>(_ method: String, params: RPCRequest.Params?, as type: T.Type) throws -> T {
         identifier += 1
-        let request = try RPCCodec.encode(RPCRequest(id: identifier, method: method, params: repo.map { .init(repoPath: $0) }))
+        let request = try RPCCodec.encode(RPCRequest(id: identifier, method: method, params: params))
         do {
             return try RPCCodec.decode(type, data: connection.exchange(request), id: identifier)
         } catch let error as RPCFault {

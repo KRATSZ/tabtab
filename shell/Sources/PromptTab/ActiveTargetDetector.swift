@@ -31,6 +31,26 @@ package struct ActiveTarget {
             && terminalSession == other.terminalSession
     }
 
+    // Terminal AX ranges can refer to scrollback, not the agent's composer.
+    func textBeforeCursor(utf16Length: Int) -> (text: String, selecting: Bool)? {
+        guard terminalSession == nil, let focus else { return nil }
+        var raw: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(focus, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
+              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+        var range = CFRange()
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.location >= 0, range.length >= 0 else { return nil }
+        if range.length > 0 { return ("", true) }
+        let length = min(utf16Length, range.location)
+        if length == 0 { return ("", false) }
+        var requested = CFRange(location: range.location - length, length: length)
+        guard let encoded = AXValueCreate(.cfRange, &requested) else { return nil }
+        var text: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(focus, kAXStringForRangeParameterizedAttribute as CFString,
+                                                          encoded, &text) == .success,
+              let text = text as? String else { return nil }
+        return (text, false)
+    }
+
     private func sameFocus(as other: ActiveTarget) -> Bool {
         guard let focus, let otherFocus = other.focus else { return focus == nil && other.focus == nil }
         return CFEqual(focus, otherFocus)

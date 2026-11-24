@@ -13,6 +13,7 @@ package struct RecentInput: InputRingBuffer {
     private var storage: [Character?]
     private var head = 0
     private var count = 0
+    private(set) var wrapped = false
 
     package init(capacity: Int = 512) {
         precondition(capacity > 0)
@@ -25,6 +26,7 @@ package struct RecentInput: InputRingBuffer {
             storage[(head + count) % storage.count] = character
             if count == storage.count {
                 head = (head + 1) % storage.count
+                wrapped = true
             } else {
                 count += 1
             }
@@ -45,6 +47,7 @@ package struct RecentInput: InputRingBuffer {
         storage = Array(repeating: nil, count: storage.count)
         head = 0
         count = 0
+        wrapped = false
     }
 }
 
@@ -52,15 +55,23 @@ package final class InputBridge {
     package typealias Cancel = () -> Void
     package typealias Schedule = (Int, @escaping () -> Void) -> Cancel
     package enum Key {
-        case text(String), backspace, clear, shortcut(repeating: Bool)
+        case text(String), backspace, clear, submit, escape, up, down, shortcut(repeating: Bool)
     }
 
     package var mode: ShortcutMode = .coexist
     package var apply: ((String?) -> Bool)?
     package var suggest: ((String, String, @escaping (String) -> Void) -> Cancel)?
+    package var search: ((LibraryQuery, String, @escaping ([LibraryPrompt]) -> Void) -> Cancel)?
+    package var replacePrefix: ((LibraryPrompt, Int) -> Bool)?
+    package var feedback: ((LibraryPrompt, FeedbackEvent, String, String?) -> Void)?
+    package var libraryVisible: (() -> Bool)?
     package var currentTarget: (() -> ActiveTarget?)?
     var suggestionChanged: (() -> Void)?
     package private(set) var suffix: String?
+    private var library: LibraryList?
+    package var selectedLibraryPrompt: LibraryPrompt? { library?.selected }
+    private var startsAtBoundary = true
+    private var adoptedDraft: (prompt: LibraryPrompt, text: String)?
     package var prefix: String { buffer.recentText() }
     var isListening: Bool { tap != nil }
 
@@ -108,23 +119,96 @@ package final class InputBridge {
 
     package func updateTarget(_ target: ActiveTarget?) {
         let destination = target.flatMap { $0.acceptsPaste && !$0.secureInput ? $0 : nil }
-        let changed = !hasSameDestination(destination)
+        let changed = !isTracking(destination)
         trackedTarget = destination
         if changed { reset() }
     }
 
     func continuation(for target: ActiveTarget) -> String? {
-        hasSameDestination(target) ? suffix : nil
+        isTracking(target) ? suffix : nil
     }
 
-    private func hasSameDestination(_ destination: ActiveTarget?) -> Bool {
+    func libraryList(for target: ActiveTarget) -> LibraryList? {
+        isTracking(target) ? library : nil
+    }
+
+    func isTracking(_ destination: ActiveTarget?) -> Bool {
         guard let trackedTarget, let destination else { return trackedTarget == nil && destination == nil }
         return trackedTarget.sameDestination(as: destination)
     }
 
     package func reset() {
+        clear(startsAtBoundary: true)
+    }
+
+    private func clear(startsAtBoundary: Bool) {
         buffer.reset()
+        self.startsAtBoundary = startsAtBoundary
+        adoptedDraft = nil
         invalidateSuggestion()
+        setLibrary(nil)
+    }
+
+    private func setLibrary(_ value: LibraryList?) {
+        guard library != value else { return }
+        library = value
+        suggestionChanged?()
+    }
+
+    private func dismissLibrary(repo: String) {
+        if let selected = library?.selected, libraryVisible?() ?? true {
+            feedback?(selected, .ignored, repo, nil)
+        }
+        setLibrary(nil)
+    }
+
+    private func editDraft(with key: Key) {
+        guard var draft = adoptedDraft else { return }
+        switch key {
+        case .text(let text):
+            guard draft.text.utf16.count + text.utf16.count <= 65_536 else { adoptedDraft = nil; return }
+            draft.text += text
+        case .backspace:
+            guard !draft.text.isEmpty else { adoptedDraft = nil; return }
+            draft.text.removeLast()
+        default:
+            return
+        }
+        adoptedDraft = draft
+    }
+
+    private func acceptLibrary(repeating: Bool, repo: String) -> Bool {
+        guard !repeating, let list = library, libraryVisible?() ?? true, let selected = list.selected,
+              LibraryQuery(prefix, startsAtBoundary: startsAtBoundary && !buffer.wrapped) == list.query,
+              replacePrefix?(selected, list.query.backspaces) == true else { return false }
+        for _ in 0..<list.query.backspaces { buffer.backspace() }
+        if let lastLine = selected.text.split(separator: "\n", omittingEmptySubsequences: false).last {
+            if selected.text.contains("\n") { buffer.reset(); startsAtBoundary = true }
+            buffer.append(String(lastLine).replacingOccurrences(of: "\t", with: " "))
+        }
+        invalidateSuggestion()
+        setLibrary(nil)
+        adoptedDraft = (selected, selected.text)
+        feedback?(selected, .adopted, repo, selected.text)
+        return true
+    }
+
+    private func searchLibrary(_ query: LibraryQuery, repo: String) {
+        setLibrary(LibraryList(query: query, entries: nil))
+        let expected = revision
+        debounce = schedule(80) { [weak self] in
+            guard let self, self.isCurrent(expected) else { return }
+            self.debounce = nil
+            guard let search = self.search else {
+                self.setLibrary(LibraryList(query: query, entries: []))
+                return
+            }
+            self.request = search(query, repo) { [weak self] entries in
+                guard let self, self.isCurrent(expected) else { return }
+                self.request = nil
+                self.setLibrary(LibraryList(query: query, entries: entries))
+            }
+        }
     }
 
     private func invalidateSuggestion() {
@@ -156,23 +240,75 @@ package final class InputBridge {
         }
 
         switch key {
-        case .clear:
+        case .submit:
+            if let draft = adoptedDraft, draft.text != draft.prompt.text {
+                feedback?(draft.prompt, .edited, repo, draft.text)
+            }
+            dismissLibrary(repo: repo)
             reset()
             return false
+        case .clear:
+            dismissLibrary(repo: repo)
+            clear(startsAtBoundary: false)
+            return false
+        case .escape, .up, .down:
+            if var list = library, libraryVisible?() ?? true {
+                if case .escape = key {
+                    invalidateSuggestion()
+                    dismissLibrary(repo: repo)
+                } else if let entries = list.entries, !entries.isEmpty {
+                    let step = if case .up = key { -1 } else { 1 }
+                    list.selection = (list.selection + step + entries.count) % entries.count
+                    setLibrary(list)
+                }
+                return true
+            }
+            clear(startsAtBoundary: false)
+            return false
         case .shortcut(let repeating):
+            if library != nil {
+                if acceptLibrary(repeating: repeating, repo: repo) { return true }
+                if !repeating {
+                    dismissLibrary(repo: repo)
+                    clear(startsAtBoundary: false)
+                }
+                return false
+            }
             let offered = suffix
             let canApply = !repeating && (offered != nil || prefix.isEmpty)
             let expected = revision
             let applied = canApply && apply?(offered) == true
             invalidateSuggestion()
-            if applied, revision == expected + 1, let offered { buffer.append(offered) }
+            if applied, revision == expected + 1, let offered {
+                buffer.append(offered)
+                editDraft(with: .text(offered))
+            }
             return applied
         case .text(let text):
             buffer.append(text)
         case .backspace:
             buffer.backspace()
         }
+        editDraft(with: key)
 
+        let token = LibraryQuery(prefix, startsAtBoundary: startsAtBoundary && !buffer.wrapped)
+        if let token {
+            let newlyTyped: Bool
+            if case .text(let text) = key {
+                newlyTyped = token.backspaces <= text.count
+            } else {
+                newlyTyped = false
+            }
+            if newlyTyped || library != nil {
+                if newlyTyped { dismissLibrary(repo: repo) }
+                if library?.query != token {
+                    invalidateSuggestion()
+                    searchLibrary(token, repo: repo)
+                }
+                return false
+            }
+        }
+        dismissLibrary(repo: repo)
         invalidateSuggestion()
         guard !prefix.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
         let expected = revision
@@ -197,13 +333,21 @@ package final class InputBridge {
             return Unmanaged.passUnretained(event)
         }
         guard type == .keyDown else {
-            reset()
+            clear(startsAtBoundary: false)
+            return Unmanaged.passUnretained(event)
+        }
+        if event.getIntegerValueField(.eventSourceUserData) == TextInjector.eventTag {
             return Unmanaged.passUnretained(event)
         }
         let target = currentTarget?()
         updateTarget(target)
         guard let target, target.acceptsPaste, !target.secureInput else { return Unmanaged.passUnretained(event) }
-        let handled = receive(key(for: event), repo: target.repo, secure: target.secureInput)
+        let key = key(for: event)
+        if case .text(let text) = key, prefix.isEmpty, text.first == "/" || text.first == "$",
+           let position = target.textBeforeCursor(utf16Length: 1) {
+            startsAtBoundary = !position.selecting && (position.text.isEmpty || position.text == " ")
+        }
+        let handled = receive(key, repo: target.repo, secure: target.secureInput)
         return handled ? nil : Unmanaged.passUnretained(event)
     }
 
@@ -215,6 +359,14 @@ package final class InputBridge {
             return .shortcut(repeating: event.getIntegerValueField(.keyboardEventAutorepeat) != 0)
         case 51 where flags.isEmpty:
             return .backspace
+        case 36 where flags.isEmpty, 76 where flags.isEmpty:
+            return .submit
+        case 53 where flags.isEmpty:
+            return .escape
+        case 126 where flags.isEmpty:
+            return .up
+        case 125 where flags.isEmpty:
+            return .down
         case 36, 48, 51, 53, 76, 115...126:
             return .clear
         default:

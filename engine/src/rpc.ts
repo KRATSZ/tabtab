@@ -2,9 +2,12 @@ import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { createServer, createConnection } from "node:net";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { Completion } from "./completion";
+import type { HabitStore } from "./habits";
+import type { PromptLibrary } from "./library";
 import type { Precompute } from "./precompute";
 
-const maxLine = 64 * 1024;
+const maxRequest = 512 * 1024;
+const maxPendingResponse = 4 * 1024 * 1024;
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -13,9 +16,11 @@ function repoPath(path: unknown) {
   return normalize(path).replace(/\/+$/, "") || "/";
 }
 
-export function router(precompute: Precompute, completion = new Completion()) {
-  // P2: replace this bounded, process-local feedback queue with opt-in ranking.
-  const feedback: Record<string, unknown>[] = [];
+const identifier = (value: unknown): value is string =>
+  typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\p{Cc}]/u.test(value);
+
+export function router(precompute: Precompute, completion = new Completion(),
+                       { habits, library }: { habits?: HabitStore; library?: PromptLibrary } = {}) {
   const active = new WeakMap<AbortSignal, AbortController>();
   const standalone = new AbortController().signal;
   const error = (code: number, message: string, id: unknown = null) =>
@@ -42,12 +47,38 @@ export function router(precompute: Precompute, completion = new Completion()) {
         result = method === "context.get" ? precompute.get(repo) : precompute.watch(repo);
         break;
       }
-      case "feedback.record":
-        if (!record(params)) return fail(-32602, "Expected feedback object");
-        if (feedback.length >= 256) feedback.shift();
-        feedback.push(params);
+      case "library.search": {
+        const repo = repoPath(params?.repoPath);
+        const { query, trigger } = params ?? {};
+        if (!repo || typeof query !== "string" || query.length > 4096 || /[\p{Cc}]/u.test(query) ||
+            (trigger !== "/" && trigger !== "$")) return fail(-32602, "Invalid library query");
+        if (!library) return fail(-32603, "Library unavailable");
+        return library.search(query, trigger, repo)
+          .then(entries => success({ entries }), () => fail(-32603, "Library search failed"));
+      }
+      case "feedback.record": {
+        const repo = repoPath(params?.repoPath);
+        const { source, id: promptId, event, text, eventId, prompt } = params ?? {};
+        if (!repo || !habits) return fail(repo ? -32603 : -32602, repo ? "Habits unavailable" : "Invalid feedback");
+        try {
+          if (source === undefined && promptId === undefined && event === undefined &&
+              typeof prompt === "string" && prompt.trim() && prompt.length <= 65_536) {
+            // P1 clients could submit an adopted example without a library identity.
+            habits.record({ repoPath: repo, source: "legacy", id: "example", event: "adopted", text: prompt });
+          } else {
+            if (!identifier(source) || !identifier(promptId) ||
+                (event !== "adopted" && event !== "edited" && event !== "ignored") ||
+                (text !== undefined && (typeof text !== "string" || text.length > 65_536)) ||
+                (event === "edited" && typeof text !== "string") ||
+                (eventId !== undefined && !identifier(eventId))) return fail(-32602, "Invalid feedback");
+            habits.record({ repoPath: repo, source, id: promptId, event, text: text as string | undefined, eventId: eventId as string | undefined });
+          }
+        } catch {
+          return fail(-32603, "Feedback write failed");
+        }
         result = { recorded: true };
         break;
+      }
       case "complete.suggest": {
         const repo = repoPath(params?.repoPath);
         const prefix = params?.prefix;
@@ -56,11 +87,11 @@ export function router(precompute: Precompute, completion = new Completion()) {
         active.get(client)?.abort();
         if (id === undefined) return;
         if (!prefix.trim()) return success({ suffix: "" });
+        let examples: string[];
+        try { examples = habits?.recentExamples(repo) ?? []; }
+        catch { return fail(-32603, "Habit history unavailable"); }
         const pending = new AbortController();
         active.set(client, pending);
-        const examples = feedback.slice().reverse()
-          .filter(item => repoPath(item.repoPath) === repo && typeof item.prompt === "string" && item.prompt.trim())
-          .slice(0, 3).map(item => item.prompt as string);
         const signal = AbortSignal.any([client, pending.signal]);
         return completion.suggest(precompute.cachedCompactBrief(repo), prefix, examples, signal)
           .then(suffix => success({ suffix: signal.aborted ? "" : suffix }))
@@ -123,20 +154,20 @@ export async function serve(path: string,
     let buffered = Buffer.alloc(0);
     const send = (value: string | undefined) => {
       if (value !== undefined && !socket.destroyed && socket.writable) socket.write(value + "\n");
-      if (socket.writableLength > 4 * maxLine) socket.destroy();
+      if (socket.writableLength > maxPendingResponse) socket.destroy();
     };
     socket.on("data", chunk => {
       buffered = Buffer.concat([buffered, chunk]);
       let newline: number;
       while ((newline = buffered.indexOf(10)) >= 0) {
-        if (newline > maxLine) { socket.destroy(); return; }
+        if (newline > maxRequest) { socket.destroy(); return; }
         const reply = dispatch(buffered.subarray(0, newline).toString("utf8"), client.signal);
         buffered = buffered.subarray(newline + 1);
         if (reply instanceof Promise) void reply.then(send).catch(() => socket.destroy());
         else send(reply);
         if (socket.destroyed) return;
       }
-      if (buffered.length > maxLine) socket.destroy();
+      if (buffered.length > maxRequest) socket.destroy();
     });
   });
   const oldMask = process.umask(0o177);

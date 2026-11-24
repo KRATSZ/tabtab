@@ -3,6 +3,8 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { join, relative } from "node:path";
+import { tmpdir } from "node:os";
+import { HabitStore } from "../src/habits";
 import type { ContextAdapter } from "../src/adapters";
 import { Completion } from "../src/completion";
 import { Precompute } from "../src/precompute";
@@ -41,7 +43,11 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
     return stream(" then ", "验证");
   }) as typeof fetch;
   const compute = new Precompute([adapter], cloud, 30, 0, briefFetcher);
-  const dispatch = router(compute, new Completion(cloud, fetcher));
+  const scratch = await mkdtemp(join(tmpdir(), "prompt-tab-completion-"));
+  const path = join(scratch, "habits.sqlite");
+  let habits = new HabitStore(path);
+  const completion = new Completion(cloud, fetcher);
+  let dispatch = router(compute, completion, { habits });
   try {
     expect(compute.get("/repo").state).toBe("pending");
     const deadline = Date.now() + 500;
@@ -49,8 +55,22 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
     expect(compute.get("/repo").state).toBe("ready");
 
     const prompts = ["excluded older example", "older", "Bearer example-secret", "recent"];
-    for (const prompt of prompts) dispatch(request(1, "feedback.record", { repoPath: "/repo", prompt, metadata: "hidden-metadata" }));
+    for (const text of prompts) {
+      const saved = dispatch(request(1, "feedback.record", {
+        repoPath: "/repo", source: "template", id: "test.md", event: "adopted", text, metadata: "hidden-metadata",
+      }));
+      expect(JSON.parse(saved as string).result).toEqual({ recorded: true });
+    }
     dispatch(request(1, "feedback.record", { repoPath: "/other", prompt: "hidden-other-repo" }));
+    for (const event of ["ignored", "edited"]) {
+      const saved = dispatch(request(1, "feedback.record", {
+        repoPath: "/repo", source: "template", id: "test.md", event, text: "hidden-unadopted",
+      }));
+      expect(JSON.parse(saved as string).result).toEqual({ recorded: true });
+    }
+    habits.close();
+    habits = new HabitStore(path);
+    dispatch = router(compute, completion, { habits });
 
     const reply = await dispatch(request(2, "complete.suggest", { repoPath: "/repo/", prefix: "Fix TOKEN=prefix-secret" }));
     expect(JSON.parse(reply!)).toEqual({ jsonrpc: "2.0", id: 2, result: { suffix: " then 验证" } });
@@ -67,7 +87,11 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
       expect(JSON.stringify(payload)).not.toContain(excluded);
     }
     expect(collects).toBe(1);
-  } finally { compute.close(); }
+  } finally {
+    compute.close();
+    habits.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
 });
 
 test("complete.suggest returns an empty result without an API key", async () => {

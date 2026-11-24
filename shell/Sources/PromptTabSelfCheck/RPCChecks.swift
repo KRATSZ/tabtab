@@ -28,6 +28,22 @@ struct RPCChecks {
         }
     }
 
+    func testLibrarySearchAndFeedbackWireFields() throws {
+        let search = RPCRequest(id: 5, method: "library.search", params: .init(repoPath: "/repo", query: "fix", trigger: "/"))
+        let feedback = RPCRequest(id: 6, method: "feedback.record",
+                                  params: .init(repoPath: "/repo", source: "template", id: "fix.md", event: .edited,
+                                                text: "Revised draft", eventId: "unique-event"))
+        let searchObject = try unwrap(JSONSerialization.jsonObject(with: RPCCodec.encode(search)) as? [String: Any])
+        let feedbackObject = try unwrap(JSONSerialization.jsonObject(with: RPCCodec.encode(feedback)) as? [String: Any])
+        checkEqual(searchObject["method"] as? String, "library.search")
+        checkEqual(searchObject["params"] as? [String: String], ["repoPath": "/repo", "query": "fix", "trigger": "/"])
+        checkEqual(feedbackObject["method"] as? String, "feedback.record")
+        checkEqual(feedbackObject["params"] as? [String: String], [
+            "repoPath": "/repo", "source": "template", "id": "fix.md", "event": "edited",
+            "text": "Revised draft", "eventId": "unique-event",
+        ])
+    }
+
     func testFramerHandlesFragmentedAndBatchedResponses() throws {
         var framer = RPCFramer()
         framer.append(Data("one".utf8))

@@ -13,6 +13,7 @@ private final class HUDHostingView: NSHostingView<HUDContent> {
 private struct HUDContent: View {
     let brief: Brief?
     let continuation: String?
+    let library: LibraryList?
     let selection: Int
     let pasteEnabled: Bool
     let mode: ShortcutMode
@@ -20,7 +21,9 @@ private struct HUDContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            if let continuation {
+            if let library {
+                libraryResults(library)
+            } else if let continuation {
                 Text(continuation)
                     .font(.system(size: 13))
                     .lineLimit(1)
@@ -35,6 +38,37 @@ private struct HUDContent: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func libraryResults(_ list: LibraryList) -> some View {
+        if let entries = list.entries {
+            if entries.isEmpty {
+                Text("No matches").font(.system(size: 13))
+            }
+            ForEach(entries.indices, id: \.self) { index in
+                let prompt = entries[index]
+                HStack(spacing: 7) {
+                    Image(systemName: index == list.selection ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 10))
+                        .accessibilityHidden(true)
+                    Text(prompt.name).fontWeight(.semibold)
+                    Text(prompt.description).foregroundStyle(.secondary)
+                }
+                .font(.system(size: 12))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, minHeight: 21, alignment: .leading)
+                .accessibilityAddTraits(index == list.selection ? .isSelected : [])
+            }
+            if !entries.isEmpty {
+                Text("↑/↓ to select · " + (mode == .coexist ? "⌥Tab" : "Tab") + " to paste · Esc to close")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        } else {
+            Text("Searching prompts…").font(.system(size: 13))
+        }
     }
 
     @ViewBuilder
@@ -75,6 +109,7 @@ final class GhostBarHUD {
         return brief.nextPrompts[selection]
     }
     var isVisible: Bool { panel.isVisible }
+    var isLibraryVisible: Bool { isVisible && library != nil }
     var visibleContinuation: String? { isVisible ? continuation : nil }
 
     private let panel = GhostPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -84,6 +119,7 @@ final class GhostBarHUD {
     private var selection = 0
     private var brief: Brief?
     private var continuation: String?
+    private var library: LibraryList?
     private var pasteEnabled = false
     private var mode: ShortcutMode = .coexist
 
@@ -109,31 +145,36 @@ final class GhostBarHUD {
         panel.orderOut(nil)
         brief = nil
         continuation = nil
+        library = nil
         selection = 0
         hosting?.removeFromSuperview()
         hosting = nil
     }
 
-    func show(_ value: Brief?, continuation: String?, on frame: CGRect, pasteEnabled: Bool, mode: ShortcutMode) {
-        guard continuation != nil || value?.nextPrompts.isEmpty == false else { hide(); return }
+    func show(_ value: Brief?, continuation: String?, library: LibraryList?, on frame: CGRect,
+              pasteEnabled: Bool, mode: ShortcutMode) {
+        guard library != nil || continuation != nil || value?.nextPrompts.isEmpty == false else { hide(); return }
         guard let primary = NSScreen.screens.first else { hide(); return }
         let rect = CGRect(x: frame.minX, y: primary.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
         guard let screen = NSScreen.screens.max(by: {
             area($0.frame.intersection(rect)) < area($1.frame.intersection(rect))
         }), area(screen.frame.intersection(rect)) > 0 else { hide(); return }
 
-        if value != brief || continuation != self.continuation || pasteEnabled != self.pasteEnabled || mode != self.mode {
+        if value != brief || continuation != self.continuation || library != self.library ||
+            pasteEnabled != self.pasteEnabled || mode != self.mode {
             let previous = selectedPrompt
             selection = previous.flatMap { value?.nextPrompts.firstIndex(of: $0) } ?? 0
             brief = value
             self.continuation = continuation
+            self.library = library
             self.pasteEnabled = pasteEnabled
             self.mode = mode
             refreshContent()
         }
         let usable = screen.visibleFrame
         let width = min(560, rect.width - 20, usable.width - 20)
-        let height = CGFloat(57 + (continuation == nil ? 26 * (value?.nextPrompts.count ?? 0) : 0))
+        let rows = library != nil ? library?.entries?.count ?? 0 : (continuation == nil ? value?.nextPrompts.count ?? 0 : 0)
+        let height = CGFloat(57 + 26 * rows)
         guard width >= 180, usable.height >= height else { hide(); return }
         let x = max(usable.minX + 8, min(rect.midX - width / 2, usable.maxX - width - 8))
         let y = max(usable.minY + 8, min(rect.minY + 12, usable.maxY - height))
@@ -145,7 +186,7 @@ final class GhostBarHUD {
     private func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }
 
     private func refreshContent() {
-        let content = HUDContent(brief: brief, continuation: continuation, selection: selection, pasteEnabled: pasteEnabled,
+        let content = HUDContent(brief: brief, continuation: continuation, library: library, selection: selection, pasteEnabled: pasteEnabled,
                                  mode: mode) { [weak self] index in
             self?.selection = index
             self?.refreshContent()
