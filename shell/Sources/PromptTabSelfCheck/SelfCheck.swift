@@ -15,6 +15,10 @@ enum PromptTabSelfCheck {
         run("TargetPolicyTests.testTerminalsOnlyAcceptExactForegroundAgents", TargetPolicyChecks().testTerminalsOnlyAcceptExactForegroundAgents)
         run("TargetPolicyTests.testTTYSelectionFailsClosedForAmbiguousWindowsTabsAndGroups", TargetPolicyChecks().testTTYSelectionFailsClosedForAmbiguousWindowsTabsAndGroups)
         run("TargetPolicyTests.testTerminalGroupWithVimOrShellIsSilentEvenWithAnAgent", TargetPolicyChecks().testTerminalGroupWithVimOrShellIsSilentEvenWithAnAgent)
+        run("ContinuationTests.testRingBufferWrapsDeletesAndClearsSingleLine", ContinuationChecks().testRingBufferWrapsDeletesAndClearsSingleLine)
+        run("ContinuationTests.testSilentShellsAndSecureFocusNeverRecordOrInterceptTab", ContinuationChecks().testSilentShellsAndSecureFocusNeverRecordOrInterceptTab)
+        run("ContinuationTests.testReturnEscapeBackspaceAndDestinationChanges", ContinuationChecks().testReturnEscapeBackspaceAndDestinationChanges)
+        run("ContinuationTests.testDebouncesCancelsAndIgnoresStaleReplies", ContinuationChecks().testDebouncesCancelsAndIgnoresStaleReplies)
         print("\(passedCases) passed, \(failedCases) failed")
         if failedCases != 0 { exit(EXIT_FAILURE) }
     }

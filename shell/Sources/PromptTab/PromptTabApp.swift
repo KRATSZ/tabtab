@@ -42,10 +42,13 @@ private final class AppController: NSObject, NSApplicationDelegate {
         item.menu = menu
         statusItem = item
         input.mode = UserDefaults.standard.string(forKey: "PromptTab.shortcut").flatMap(ShortcutMode.init) ?? .coexist
-        input.apply = { [weak self] in self?.applyDraft() ?? false }
+        input.apply = { [weak self] suffix in self?.applyDraft(suffix: suffix) ?? false }
+        input.currentTarget = { [weak self] in self?.detector.current() }
+        input.suggest = { [engine] prefix, repo, reply in engine.suggest(prefix: prefix, repo: repo, completion: reply) }
+        input.suggestionChanged = { [weak self] in self?.render() }
         observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
                                                                     object: nil, queue: .main) { [weak self] _ in
-            self?.update()
+            self?.destinationChanged()
         }
         let ticker = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in self?.update() }
         RunLoop.main.add(ticker, forMode: .common)
@@ -74,6 +77,7 @@ private final class AppController: NSObject, NSApplicationDelegate {
             processObserver = current?.terminalSession.map(makeProcessObserver)
         }
         target = current
+        input.updateTarget(current)
         render()
         guard !fetching, Date() >= nextFetch else { return }
         fetching = true
@@ -114,11 +118,14 @@ private final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func render() {
-        if let target, let brief, !brief.nextPrompts.isEmpty {
-            hud.show(brief, on: target.frame, pasteEnabled: target.acceptsPaste, mode: input.mode)
-        } else {
-            hud.hide()
-        }
+        guard let target else { hud.hide(); return }
+        hud.show(brief, continuation: input.continuation(for: target),
+                 on: target.frame, pasteEnabled: target.acceptsPaste, mode: input.mode)
+    }
+
+    private func destinationChanged() {
+        input.reset()
+        update()
     }
 
     private func makeProcessObserver(_ session: TTYSession) -> DispatchSourceProcess {
@@ -140,7 +147,7 @@ private final class AppController: NSObject, NSApplicationDelegate {
         var pending: AXObserver?
         let result = AXObserverCreate(pid, { _, _, _, context in
             guard let context else { return }
-            Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue().update()
+            Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue().destinationChanged()
         }, &pending)
         guard result == .success, let pending else { return }
         let app = AXUIElementCreateApplication(pid)
@@ -152,8 +159,9 @@ private final class AppController: NSObject, NSApplicationDelegate {
         focusObserver = pending
     }
 
-    private func applyDraft() -> Bool {
-        guard hud.isVisible, let draft = hud.selectedPrompt, let target, target.acceptsPaste else { return false }
+    private func applyDraft(suffix: String?) -> Bool {
+        guard hud.isVisible, suffix == hud.visibleContinuation, let draft = suffix ?? hud.selectedPrompt,
+              let target, target.acceptsPaste else { return false }
         guard let initial = detector.current(), initial.acceptsPaste, initial.sameDestination(as: target) else {
             hud.hide()
             return false

@@ -1,18 +1,39 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import ProcessProbe
 
-struct ActiveTarget {
+package struct ActiveTarget {
     let pid: pid_t
     let window: AXUIElement
+    let focus: AXUIElement?
     let repo: String
     let frame: CGRect
     let acceptsPaste: Bool
+    let secureInput: Bool
     let terminalSession: TTYSession?
+
+    package init(pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
+                 acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?) {
+        self.pid = pid
+        self.window = window
+        self.focus = focus
+        self.repo = repo
+        self.frame = frame
+        self.acceptsPaste = acceptsPaste
+        self.secureInput = secureInput
+        self.terminalSession = terminalSession
+    }
 
     func sameDestination(as other: ActiveTarget) -> Bool {
         pid == other.pid && repo == other.repo && CFEqual(window, other.window)
+            && sameFocus(as: other)
             && terminalSession == other.terminalSession
+    }
+
+    private func sameFocus(as other: ActiveTarget) -> Bool {
+        guard let focus, let otherFocus = other.focus else { return focus == nil && other.focus == nil }
+        return CFEqual(focus, otherFocus)
     }
 }
 
@@ -65,6 +86,8 @@ final class ActiveTargetDetector {
         guard let window: AXUIElement = attribute(root, kAXFocusedWindowAttribute),
               let frame = windowFrame(window) else { return nil }
         let focus: AXUIElement? = attribute(root, kAXFocusedUIElementAttribute)
+        let role: String? = focus.flatMap { attribute($0, kAXRoleAttribute) }
+        let secureInput = IsSecureEventInputEnabled() || isSecureFocus(focus, role: role)
         let title: String = attribute(window, kAXTitleAttribute) ?? ""
         let document: String? = attribute(window, kAXDocumentAttribute)
 
@@ -76,17 +99,17 @@ final class ActiveTargetDetector {
                   let repo = Self.repoRoot(cwd),
                   stillForeground(session) else { return nil }
             remember(repo, for: "terminal")
-            let role: String? = focus.flatMap { attribute($0, kAXRoleAttribute) }
-            let acceptsPaste = role == kAXTextAreaRole || role == kAXScrollAreaRole
-            return ActiveTarget(pid: app.processIdentifier, window: window, repo: repo, frame: frame,
-                                acceptsPaste: acceptsPaste, terminalSession: session)
+            let acceptsPaste = !secureInput && (role == kAXTextAreaRole || role == kAXScrollAreaRole)
+            return ActiveTarget(pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
+                                acceptsPaste: acceptsPaste, secureInput: secureInput, terminalSession: session)
         }
 
         guard policy.kind(bundle: bundle, foregroundCommand: nil) == .desktop,
               let repo = desktopRepo(document: document, title: title, bundle: bundle) else { return nil }
         remember(repo, for: bundle)
-        return ActiveTarget(pid: app.processIdentifier, window: window, repo: repo, frame: frame,
-                            acceptsPaste: isAIInput(focus, window: window), terminalSession: nil)
+        return ActiveTarget(pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
+                            acceptsPaste: !secureInput && isAIInput(focus, role: role, window: window),
+                            secureInput: secureInput, terminalSession: nil)
     }
 
     private func foregroundSession(pid: pid_t, bundle: String, windowCount: Int, focus: AXUIElement?, window: AXUIElement) -> TTYSession? {
@@ -194,9 +217,21 @@ final class ActiveTargetDetector {
         defaults.set(updated, forKey: "PromptTab.recent." + key)
     }
 
-    private func isAIInput(_ focus: AXUIElement?, window: AXUIElement) -> Bool {
-        guard let focus, let role: String = attribute(focus, kAXRoleAttribute),
-              [kAXTextFieldRole, kAXTextAreaRole].contains(role) else { return false }
+    private func isSecureFocus(_ focus: AXUIElement?, role: String?) -> Bool {
+        guard let focus, let role else { return true }
+        if role == kAXSecureTextFieldSubrole { return true }
+        var value: CFTypeRef?
+        switch AXUIElementCopyAttributeValue(focus, kAXSubroleAttribute as CFString, &value) {
+        case .success:
+            guard let subrole = value as? String else { return true }
+            return subrole == kAXSecureTextFieldSubrole
+        case .attributeUnsupported, .noValue: return false
+        default: return true
+        }
+    }
+
+    private func isAIInput(_ focus: AXUIElement?, role: String?, window: AXUIElement) -> Bool {
+        guard let focus, let role, [kAXTextFieldRole, kAXTextAreaRole].contains(role) else { return false }
         var cursor: AXUIElement? = focus
         for _ in 0..<8 {
             guard let element = cursor, !CFEqual(element, window) else { break }

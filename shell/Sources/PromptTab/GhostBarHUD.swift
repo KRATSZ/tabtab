@@ -11,7 +11,8 @@ private final class HUDHostingView: NSHostingView<HUDContent> {
 }
 
 private struct HUDContent: View {
-    let brief: Brief
+    let brief: Brief?
+    let continuation: String?
     let selection: Int
     let pasteEnabled: Bool
     let mode: ShortcutMode
@@ -19,37 +20,52 @@ private struct HUDContent: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(brief.statusLine)
-                .font(.system(size: 13, weight: .semibold))
-                .lineLimit(1)
-            ForEach(brief.nextPrompts.indices, id: \.self) { index in
-                Button {
-                    select(index)
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: index == selection ? "largecircle.fill.circle" : "circle")
-                            .font(.system(size: 10))
-                            .accessibilityHidden(true)
-                        Text(brief.nextPrompts[index]).lineLimit(1)
-                    }
-                    .font(.system(size: 12))
-                    .frame(maxWidth: .infinity, minHeight: 21, alignment: .leading)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(brief.nextPrompts[index])
-                .accessibilityAddTraits(index == selection ? .isSelected : [])
+            if let continuation {
+                Text(continuation)
+                    .font(.system(size: 13))
+                    .lineLimit(1)
+                    .help(continuation)
+                Text((mode == .coexist ? "⌥Tab" : "Tab") + " to append")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else if let brief {
+                navigation(brief)
             }
-            Text(pasteEnabled
-                 ? (mode == .coexist ? "⌥Tab" : "Tab") + " to paste draft"
-                 : "Focus the AI input to paste a draft")
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func navigation(_ brief: Brief) -> some View {
+        Text(brief.statusLine)
+            .font(.system(size: 13, weight: .semibold))
+            .lineLimit(1)
+        ForEach(brief.nextPrompts.indices, id: \.self) { index in
+            Button {
+                select(index)
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: index == selection ? "largecircle.fill.circle" : "circle")
+                        .font(.system(size: 10))
+                        .accessibilityHidden(true)
+                    Text(brief.nextPrompts[index]).lineLimit(1)
+                }
+                .font(.system(size: 12))
+                .frame(maxWidth: .infinity, minHeight: 21, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(brief.nextPrompts[index])
+            .accessibilityAddTraits(index == selection ? .isSelected : [])
+        }
+        Text(pasteEnabled
+             ? (mode == .coexist ? "⌥Tab" : "Tab") + " to paste draft"
+             : "Focus the AI input to paste a draft")
+            .font(.system(size: 11))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
     }
 }
 
@@ -59,6 +75,7 @@ final class GhostBarHUD {
         return brief.nextPrompts[selection]
     }
     var isVisible: Bool { panel.isVisible }
+    var visibleContinuation: String? { isVisible ? continuation : nil }
 
     private let panel = GhostPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                                    backing: .buffered, defer: false)
@@ -66,6 +83,7 @@ final class GhostBarHUD {
     private var hosting: HUDHostingView?
     private var selection = 0
     private var brief: Brief?
+    private var continuation: String?
     private var pasteEnabled = false
     private var mode: ShortcutMode = .coexist
 
@@ -90,27 +108,32 @@ final class GhostBarHUD {
     func hide() {
         panel.orderOut(nil)
         brief = nil
+        continuation = nil
         selection = 0
+        hosting?.removeFromSuperview()
+        hosting = nil
     }
 
-    func show(_ value: Brief, on frame: CGRect, pasteEnabled: Bool, mode: ShortcutMode) {
+    func show(_ value: Brief?, continuation: String?, on frame: CGRect, pasteEnabled: Bool, mode: ShortcutMode) {
+        guard continuation != nil || value?.nextPrompts.isEmpty == false else { hide(); return }
         guard let primary = NSScreen.screens.first else { hide(); return }
         let rect = CGRect(x: frame.minX, y: primary.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
         guard let screen = NSScreen.screens.max(by: {
             area($0.frame.intersection(rect)) < area($1.frame.intersection(rect))
         }), area(screen.frame.intersection(rect)) > 0 else { hide(); return }
 
-        if value != brief || pasteEnabled != self.pasteEnabled || mode != self.mode {
+        if value != brief || continuation != self.continuation || pasteEnabled != self.pasteEnabled || mode != self.mode {
             let previous = selectedPrompt
-            selection = previous.flatMap { value.nextPrompts.firstIndex(of: $0) } ?? 0
+            selection = previous.flatMap { value?.nextPrompts.firstIndex(of: $0) } ?? 0
             brief = value
+            self.continuation = continuation
             self.pasteEnabled = pasteEnabled
             self.mode = mode
             refreshContent()
         }
         let usable = screen.visibleFrame
         let width = min(560, rect.width - 20, usable.width - 20)
-        let height = CGFloat(57 + 26 * value.nextPrompts.count)
+        let height = CGFloat(57 + (continuation == nil ? 26 * (value?.nextPrompts.count ?? 0) : 0))
         guard width >= 180, usable.height >= height else { hide(); return }
         let x = max(usable.minX + 8, min(rect.midX - width / 2, usable.maxX - width - 8))
         let y = max(usable.minY + 8, min(rect.minY + 12, usable.maxY - height))
@@ -122,8 +145,8 @@ final class GhostBarHUD {
     private func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }
 
     private func refreshContent() {
-        guard let brief else { return }
-        let content = HUDContent(brief: brief, selection: selection, pasteEnabled: pasteEnabled, mode: mode) { [weak self] index in
+        let content = HUDContent(brief: brief, continuation: continuation, selection: selection, pasteEnabled: pasteEnabled,
+                                 mode: mode) { [weak self] index in
             self?.selection = index
             self?.refreshContent()
         }

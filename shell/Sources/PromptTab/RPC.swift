@@ -20,12 +20,17 @@ package struct ContextResult: Codable {
 
 struct WatchResult: Codable { let watching: Bool }
 struct HealthResult: Codable { let ok: Bool }
+struct CompletionResult: Decodable { let suffix: String }
 
 package struct RPCRequest: Encodable {
     package struct Params: Encodable {
         let repoPath: String
+        let prefix: String?
 
-        package init(repoPath: String) { self.repoPath = repoPath }
+        package init(repoPath: String, prefix: String? = nil) {
+            self.repoPath = repoPath
+            self.prefix = prefix
+        }
     }
     let jsonrpc = "2.0"
     let id: Int
@@ -110,15 +115,31 @@ package struct RPCFramer {
 
 final class UnixConnection {
     private let path: String
+    private let receiveTimeout: Int
+    // The exchange queue owns the descriptor. Cancellation only shuts it down to wake the exchange.
+    private let lock = NSLock()
     private var descriptor: Int32 = -1
+    private var cancelled = false
     private var framer = RPCFramer()
 
-    init(path: String) { self.path = path }
+    init(path: String, receiveTimeout: Int = 1) {
+        self.path = path
+        self.receiveTimeout = receiveTimeout
+    }
     deinit { disconnect() }
 
+    func cancel() {
+        lock.lock()
+        defer { lock.unlock() }
+        cancelled = true
+        if descriptor >= 0 { _ = Darwin.shutdown(descriptor, SHUT_RDWR) }
+    }
+
     func disconnect() {
+        lock.lock()
         if descriptor >= 0 { Darwin.close(descriptor) }
         descriptor = -1
+        lock.unlock()
         framer = RPCFramer()
     }
 
@@ -135,7 +156,7 @@ final class UnixConnection {
         guard fd >= 0 else { throw RPCProblem.unavailable }
 
         var noSignal: Int32 = 1
-        var timeout = timeval(tv_sec: 1, tv_usec: 0)
+        var timeout = timeval(tv_sec: receiveTimeout, tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
@@ -152,6 +173,12 @@ final class UnixConnection {
             }
         }
         guard result == 0 else {
+            Darwin.close(fd)
+            throw RPCProblem.unavailable
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !cancelled else {
             Darwin.close(fd)
             throw RPCProblem.unavailable
         }
@@ -188,10 +215,11 @@ final class EngineClient {
     private var child: Process?
     private var identifier = 0
     private var lastLaunch = Date.distantPast
+    private static var socketPath: String { ShellConfig.support.appendingPathComponent("engine.sock").path }
 
     init(config: ShellConfig) {
         self.config = config
-        connection = UnixConnection(path: ShellConfig.support.appendingPathComponent("engine.sock").path)
+        connection = UnixConnection(path: Self.socketPath)
     }
 
     func request<T: Decodable>(_ method: String, repo: String? = nil, as type: T.Type,
@@ -200,6 +228,22 @@ final class EngineClient {
             let result = Result { try self.send(method, repo: repo, as: T.self) }
             DispatchQueue.main.async { completion(result) }
         }
+    }
+
+    func suggest(prefix: String, repo: String, completion: @escaping (String) -> Void) -> () -> Void {
+        let socket = UnixConnection(path: Self.socketPath, receiveTimeout: 2)
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { socket.disconnect() }
+            let suffix = (try? Self.fetchSuffix(prefix: prefix, repo: repo, socket: socket)) ?? ""
+            DispatchQueue.main.async { completion(suffix) }
+        }
+        return { socket.cancel() }
+    }
+
+    private static func fetchSuffix(prefix: String, repo: String, socket: UnixConnection) throws -> String {
+        let request = RPCRequest(id: 1, method: "complete.suggest", params: .init(repoPath: repo, prefix: prefix))
+        let reply = try socket.exchange(RPCCodec.encode(request))
+        return try RPCCodec.decode(CompletionResult.self, data: reply, id: request.id).suffix
     }
 
     private func send<T: Decodable>(_ method: String, repo: String?, as type: T.Type) throws -> T {

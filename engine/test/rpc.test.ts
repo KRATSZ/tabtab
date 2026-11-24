@@ -36,7 +36,7 @@ test("Unix socket exchanges fragmented and batched newline frames, with mode 060
     });
     expect(responses[0]).toEqual({ jsonrpc: "2.0", id: 1, result: { ok: true } });
     expect(responses[1].result).toEqual({ state: "pending" });
-    expect(responses[2].error.code).toBe(-32601);
+    expect(responses[2].error.code).toBe(-32602);
     expect(responses[3].error.code).toBe(-32700);
     expect(responses[4]).toEqual([{ jsonrpc: "2.0", id: 4, result: { ok: true } }]);
   } finally {

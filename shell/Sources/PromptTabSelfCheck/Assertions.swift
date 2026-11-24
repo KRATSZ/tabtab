@@ -57,3 +57,7 @@ func checkThrows<T>(_ value: @autoclosure () throws -> T, line: UInt = #line,
         recordFailure("Expected an error", line: line)
     } catch { validate(error) }
 }
+
+func checkNotNil<T>(_ value: @autoclosure () throws -> T?, line: UInt = #line) {
+    checkTrue(try value() != nil, line: line)
+}

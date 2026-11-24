@@ -7,7 +7,12 @@ export interface Brief {
   compact_brief: string;
 }
 
-export interface CloudConfig { BASE_URL?: string; API_KEY?: string; MODEL?: string }
+export interface CloudConfig {
+  BASE_URL?: string;
+  API_KEY?: string;
+  MODEL?: string;
+  COMPLETION_MODEL?: string;
+}
 type Entry = {
   brief?: Brief;
   stamp?: string;
@@ -71,6 +76,10 @@ export class Precompute {
     if (entry.brief) return { state: "ready", brief: entry.brief };
     if (!entry.running && !entry.timer) void this.compute(repo, entry);
     return { state: "pending" };
+  }
+
+  cachedCompactBrief(repo: string): string {
+    return this.entries.get(repo)?.brief?.compact_brief ?? "";
   }
 
   watch(repo: string) {
