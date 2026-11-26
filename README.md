@@ -19,16 +19,20 @@ flowchart LR
     P --> Cache[内存缓存，按 repoPath]
     Files[Skills / Commands / Templates] --> Library[提示词库]
     Habits[(SQLite 使用习惯)] --> Library
-    Habits --> Complete[续写例句]
+    Cache --> Complete[续写]
+    Examples[内存例句] --> Complete
+    Complete <-->|可选 BYOK| Cloud
     Cache <-->|JSON-RPC 2.0 / Unix Domain Socket| Shell[Swift 菜单栏宿主]
     Library --> Shell
-    Shell --> Habits
+    Shell --> Feedback[反馈]
+    Feedback --> Habits
+    Feedback --> Examples
     Shell --> AX[AX / TTY 目标检测]
     Shell --> HUD[SwiftUI / NSPanel]
     Shell --> Paste[EventTap / 剪贴板回填]
 ```
 
-两个进程通过 `~/Library/Application Support/PromptTab/engine.sock` 通信。socket 权限为 `0600`，每条 JSON-RPC 消息以换行分隔。宿主会连接现有引擎或按需启动 Bun，断线时在后续请求中重连。
+两个进程通过 `~/Library/Application Support/PromptTab/engine.sock` 通信。socket 权限为 `0600`，每条 JSON-RPC 消息以换行分隔。宿主会连接现有引擎或启动 Bun。宿主拥有的引擎崩溃后按 0.25 秒起步、最长 8 秒的退避重启，退出宿主会关闭该子进程。同属当前用户且已失效的 socket 可以重新创建。
 
 `context.get` 立即返回 `ready` 与缓存简报，或返回 `pending` 并启动第一次计算。`context.watch` 开始监视会话、Markdown 和 Git 状态。文件变化轮询约 1.5 秒，检测后合并 3 秒的连续修改。刷新时继续使用已有缓存。简报包含 `status_line`、最多三条 `next_prompts` 和 `compact_brief`，其 UTF-8 字节上限为 300，作为常见字节级 tokenizer 的保守预算。`health` 用于连通性检测。
 
@@ -36,54 +40,40 @@ flowchart LR
 
 ## 运行
 
-需要 macOS 13+、Swift 5.9+、Bun 1.3+ 和 Git。运行 XCTest 时，所选 Swift 工具链需要提供 XCTest。
+需要 macOS 13+ 和 Git。构建需要 Swift 5.9+ 与 Bun 1.3+。如果本机还未安装 Bun，可用以下命令安装并检查版本。[Bun 安装文档](https://bun.com/docs/installation)
+
+```sh
+curl -fsSL https://bun.com/install | bash
+export PATH="$HOME/.bun/bin:$PATH"
+bun --version
+```
 
 ```sh
 make test
-make run
+make app
+open build/PromptTab.app
 ```
 
-P0–P2 的 Swift 用例已通过 XCTest 验证。`make test` 运行 Bun 测试，并在检测到 XCTest 时运行 `swift test`。任一测试失败时，`make test` 返回非零。只有工具链缺少 XCTest 时，才使用覆盖同一组用例的 `PromptTabSelfCheck`。也可在 `shell` 目录手动执行 `swift run PromptTabSelfCheck`。
+`make app` 生成本机架构的 ad-hoc 签名应用，内含引擎脚本、Bun 和配置示例。也可在 Finder 直接双击。构建时 Makefile 按 PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun` 查找 Bun，可用 `BUN=/path/to/bun` 覆盖。找不到时会提示安装 Bun 或设置 `BUN`。未显式设置 `DEVELOPER_DIR` 时，依次探测 `/Applications/Xcode.app` 和 `~/Downloads/Xcode.app`。Xcode 在别处时，将 `DEVELOPER_DIR` 指向应用包内的 `Contents/Developer`。
 
-SwiftPM 自带的沙箱可能与外层沙箱冲突，因此 Makefile 默认设置 `SWIFT_FLAGS=--disable-sandbox`，可按环境覆盖。Xcode 装在非标准位置时，将 `DEVELOPER_DIR` 设为该应用包内的 `Contents/Developer`。此设置只对这次命令及其子进程生效。
+`make test` 运行 Bun 和 XCTest，包含真实跨进程 UDS 和本地 HTTP mock。工具链缺少 XCTest 时改用 `PromptTabSelfCheck` 执行功能自检。Makefile 默认将 `SWIFT_FLAGS` 设为 `--disable-sandbox`，可按环境覆盖。开发时可用 `make run` 从源码启动宿主，或用 `make engine` 启动独立引擎。独立引擎由启动它的终端管理。
 
-```sh
-DEVELOPER_DIR="$HOME/Downloads/Xcode.app/Contents/Developer" make test
-```
-
-`make run` 启动菜单栏宿主，并为它指定当前源码目录的引擎脚本。如需单独启动引擎调试，使用 `make engine`。宿主退出后，单独的引擎可继续运行以保留缓存，直到该引擎进程退出。
-
-首次运行后可以在 Prompt Tab 菜单里打开系统权限设置。
+首次运行时，授权引导会在所需权限缺失时出现。菜单显示权限状态，并提供授权设置、切换 ⌥Tab / Tab、暂停、打开配置和退出。授权后若系统要求重启应用，请先从菜单退出再打开。重新构建或移动 ad-hoc 应用后，macOS 可能要求重新授权。
 
 | 权限 | 用途 |
 | --- | --- |
-| 辅助功能 | 读取前台应用的窗口、文档、焦点和位置，并发送粘贴按键 |
-| 输入监控 | 在可回填的 AI 输入框中读取按键，并在插入成功时拦截快捷键 |
-
-在 **系统设置 → 隐私与安全性** 中授权系统提示列出的宿主或启动应用。开发构建的路径变化后，可能需要重新添加授权项并重启宿主。未取得所需权限时，快捷键保持原有行为。
+| 辅助功能 | 识别前台 AI 应用的窗口、项目和焦点，并在用户确认时发送粘贴按键 |
+| 输入监控 | 在已识别的 AI 输入中读取按键并处理回填和列表快捷键 |
 
 ## 配置
 
-配置文件是 `~/Library/Application Support/PromptTab/config.json`。保存 API key 时，可用 `chmod 600` 限制该文件的访问。以下配置为示例，各字段均可省略。
+菜单中的 **Open Configuration…** 打开 `~/Library/Application Support/PromptTab/config.json`，首次会创建权限为 `0600` 的文件。也可使用 [config.example.json](config.example.json)。填写服务地址 `BASE_URL`、key 对应的 `API_KEY`、用于简报的 `MODEL` 和续写的 `COMPLETION_MODEL`，重启应用后生效。四个字段均可省略，同名环境变量优先。无 key、服务失败或简报格式无效时，P0 使用 Git 和项目 Markdown 兜底。P1 在缺少 key 或请求失败时返回空续写。
 
-```json
-{
-  "BASE_URL": "https://api.openai.com/v1",
-  "API_KEY": "",
-  "MODEL": "gpt-4o-mini",
-  "COMPLETION_MODEL": "gpt-4o-mini",
-  "desktopBundleIDs": ["com.openai.codex", "com.todesktop.230313mzl4w4u92"],
-  "repositories": ["~/Projects/example"],
-  "bunPath": "~/.bun/bin/bun",
-  "engineEntry": "/absolute/path/to/PromptTab/engine/src/index.ts"
-}
-```
-
-- `BASE_URL`、`API_KEY`、`MODEL` 可通过继承的同名环境变量覆盖。服务地址填写 API 根路径，需支持 `/chat/completions` 和 `response_format: {"type": "json_object"}`。无 key、请求失败或响应不符合结构时，使用 Git 和 TODO 生成本地简报。
-- `COMPLETION_MODEL` 单独配置续写模型，默认 `gpt-4o-mini`，可用同名环境变量覆盖。服务需支持流式 `/chat/completions` 的 SSE 响应。
-- `desktopBundleIDs` 用于替换 Codex 和 Cursor 的默认 bundle ID，例如应用的预览渠道。终端仍需通过独立的进程组检查。
-- `repositories` 为只在窗口标题中暴露项目名的桌面客户端提供候选 Git 根路径。宿主也会用可访问的窗口文档路径、窗口标题和本机近期项目记录定位仓库。候选名称重复时静默。
-- `bunPath` 与 `engineEntry` 可指定绝对路径。也可传入 `PROMPT_TAB_BUN` 与 `PROMPT_TAB_ENGINE`。默认会从 PATH、常见 Bun 安装目录和源码工作目录查找。
+- `BASE_URL` 填写 API 根路径。简报需要支持 `/chat/completions` 和 `response_format: {"type":"json_object"}`。续写使用同端点的 SSE 流。
+- `desktopBundleIDs` 替换 Codex 和 Cursor 的默认 bundle ID。终端仍须通过独立的进程组检查。
+- `repositories` 提供候选 Git 根路径，适用于窗口标题只包含项目名的桌面客户端。宿主也会检查窗口文档路径、窗口标题和本机近期项目。候选名称重复时保持静默。
+- 宿主按 `bunPath`、`PROMPT_TAB_BUN`、应用包内的 Bun、PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun`、`/usr/local/bin/bun` 查找。找不到时，菜单显示 “Bun not found. Install Bun or set bunPath in Prompt Tab config.”
+- 宿主按 `engineEntry`、`PROMPT_TAB_ENGINE`、应用包内脚本、当前和上一级源码目录的顺序定位引擎。二进制和脚本的显式配置都支持 `~`。
 
 ## 提示词库
 
@@ -111,26 +101,26 @@ JSON 模板需要字符串 `text`，可另设 `name`、`description` 和 `trigge
 {"name":"Triage","description":"Review failed jobs","trigger":"$","text":"Summarize the failed jobs and suggest next steps."}
 ```
 
-引擎以只读方式扫描来源目录及已查询过的项目命令目录，每约 1.5 秒检查一次文件变化，只重读新增或变更的文件。每个文件最多读取前 64 KiB，格式无效的条目会跳过，警告只标明来源和文件名。若截断后的 JSON 或 frontmatter 无法解析，该条目也会跳过。扫描过程不执行文件中的任何内容。
+引擎以只读方式扫描来源目录及已查询过的项目命令目录，每约 1.5 秒检查一次文件变化，只重读新增或变更的文件。每个文件最多读取前 64 KiB，格式无效的条目会跳过，警告只标明来源类别。若截断后的 JSON 或 frontmatter 无法解析，该条目也会跳过。扫描过程不执行文件中的任何内容。
 
 `library.search` 接受 `query`、`trigger`（`/` 或 `$`）和绝对 `repoPath`，以 `{ "entries": [...] }` 返回至多八条结果。匹配不区分大小写，支持名称前缀、名称字符子序列和描述子串。先按习惯分降序排列，同分时优先名称前缀匹配，再按名称排序。
 
 ## 使用习惯和续写例句
 
-`feedback.record` 在本机记录 `repoPath`、提示词 `source`、`id` 和 `event`。回填成功记为 `adopted`。回填后在末尾修改草稿并按回车时记为 `edited`。主动关闭或放弃有选中项的列表时记为 `ignored`。请求可携带 `text` 和用于重试去重的 `eventId`。
+`feedback.record` 在本机记录 `repoPath`、提示词 `source`、`id` 和 `event`。回填成功记为 `adopted`。回填后在末尾修改草稿并按回车时记为 `edited`。主动关闭或放弃有选中项的列表时记为 `ignored`。采纳请求可携带例句 `text`。反馈可携带用于重试去重的 `eventId`。
 
-引擎在 `~/Library/Application Support/PromptTab/habits.sqlite` 保存事件时间和仓库路径的 SHA-256 哈希，数据库权限为 `0600`。采纳例句和编辑文本先经过 SecretScrubber，再截到 1024 个 UTF-16 码元。忽略事件仅保存元数据。事件保留在本机数据库，当前没有自动清理。
+引擎在权限为 `0600` 的 `~/Library/Application Support/PromptTab/habits.sqlite` 保存事件元数据和仓库路径的 SHA-256 哈希。采纳例句经脱敏后最多保留 1024 个 UTF-16 码元，仅在引擎存活期间驻留内存，每个仓库至多三条。编辑只保存事件元数据。旧版数据库会清除已有例句文本并保留排序记录。数据库损坏或长时间被锁时，本次运行使用内存存储。
 
-习惯分为 `(A - I) / (1 + A + I)`。其中 `A` 和 `I` 分别是采纳和忽略事件的加权总和。每个事件的权重为 `2^(-距今的天数 / 30)`，若事件发生在当前仓库则乘以 2。编辑仅记录文本。无反馈的提示词得 0 分。
+习惯分为 `(A - I) / (1 + A + I)`。其中 `A` 和 `I` 分别是采纳和忽略事件的加权总和。每个事件的权重为 `2^(-距今的天数 / 30)`，若事件发生在当前仓库则乘以 2。编辑事件不参与计分。无反馈的提示词得 0 分。
 
 ## 目标检测和数据范围
 
 终端白名单包括 Terminal、iTerm2、Ghostty 和 WezTerm。宿主从控制 TTY 读取内核的前台进程组，要求组长和组内同 TTY 的进程均可识别为 Claude Code、Codex、Aider 或 OpenCode。普通 shell、Vim、无法确认的 TTY 和没有 Git 根的目录保持静默。若终端未通过 AX 暴露选中的 TTY，只在单窗口且仅关联一个 TTY 时启用。多标签、tmux、后台服务式终端和自定义 CLI 包装器可能无法识别。桌面应用的回填依赖 AX 暴露的 AI 输入提示，界面版本或语言差异可能影响匹配。
 
-上下文包括 Git 分支、工作区状态和 diff 统计，最近会话的用户／助手文本，以及两份 Markdown 的受限片段。引擎跳过 `.env*`，在发送上下文前过滤常见凭证格式和高熵长串。脱敏属于启发式过滤。启用 BYOK 后，过滤后的项目内容会发送到配置的服务，服务商的数据保留规则适用。
+上下文包括 Git 分支、工作区状态和 diff 统计，最近会话的用户／助手文本，以及两份 Markdown 的受限片段。引擎跳过 `.env*`，限定会话所属仓库，并在发送上下文前过滤已配置的 key、常见凭证格式和具有随机字符特征的长串。脱敏属于启发式过滤。启用 BYOK 后，过滤后的项目内容会发送到配置的服务，服务商的数据保留规则适用。
 
-续写用的单行环形缓冲区最多保存 512 个字符，仅驻留在内存中。回车、焦点或应用切换会清空，列表打开时 Esc 关闭列表并保留已键入的内容。密码框和启用了 macOS 安全输入的应用不会记录按键。续写模型收到缓存的 `compact_brief`、当前前缀和从 SQLite 读取的同一仓库最近至多三条采纳例句，发送前所有字段再次脱敏。
+续写用的单行环形缓冲区最多保存 512 个字符，仅驻留在内存中。回车、焦点或应用切换会清空，列表打开时 Esc 关闭列表并保留已键入的内容。密码框、macOS 安全输入和输入法候选键保持原有行为。续写模型收到缓存的 `compact_brief`、当前前缀和内存中同一仓库最近至多三条采纳例句，发送前再次脱敏。
 
 粘贴通过短暂替换系统剪贴板完成。宿主先备份全部条目和类型。提示词库回填会先模拟与缓冲区中触发符和查询词等长的退格，再模拟 ⌘V，约 450 毫秒后恢复剪贴板。期间检测到新复制操作时会保留后者。延迟读取剪贴板的应用可能错过回填，系统剪贴板历史工具也可能记录短暂出现的草稿。
 
-[路线图](docs/ROADMAP.md) · [MIT License](LICENSE)
+[路线图](docs/ROADMAP.md) · [人工验收](docs/MANUAL_TEST.md) · [性能与冒烟](docs/PERF.md) · [MIT License](LICENSE)

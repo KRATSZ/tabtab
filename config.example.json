@@ -1,0 +1,7 @@
+{
+  "BASE_URL": "https://api.openai.com/v1",
+  "API_KEY": "",
+  "MODEL": "gpt-4o-mini",
+  "COMPLETION_MODEL": "gpt-4o-mini",
+  "repositories": []
+}

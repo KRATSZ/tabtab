@@ -1,9 +1,13 @@
-/.build-tmp/
-/shell/.build/
+.build/
+.build-tmp/
+/build/
 /shell/.swiftpm/
-/engine/node_modules/
+node_modules/
 /engine/test/.fixture-*/
 /engine/test/.watch-*/
 /engine/test/.rpc-*/
+*.sqlite
+*.sqlite-*
+*.sock
 .env*
 .DS_Store
