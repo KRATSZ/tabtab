@@ -43,9 +43,13 @@ make test
 make run
 ```
 
-`make test` 优先运行 XCTest。工具链没有 XCTest 时，运行无测试框架依赖的 `PromptTabSelfCheck`，也可在 `shell` 目录手动执行 `swift run PromptTabSelfCheck`。Swift self-check 是临时验收，完整 Xcode 环境仍需运行 XCTest。
+P0–P2 的 Swift 用例已通过 XCTest 验证。`make test` 运行 Bun 测试，并在检测到 XCTest 时运行 `swift test`。任一测试失败时，`make test` 返回非零。只有工具链缺少 XCTest 时，才使用覆盖同一组用例的 `PromptTabSelfCheck`。也可在 `shell` 目录手动执行 `swift run PromptTabSelfCheck`。
 
-SwiftPM 自带的沙箱可能与外层沙箱冲突，因此 Makefile 默认设置 `SWIFT_FLAGS=--disable-sandbox`，可按环境覆盖。可通过 `DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer make test` 选用完整 Xcode。
+SwiftPM 自带的沙箱可能与外层沙箱冲突，因此 Makefile 默认设置 `SWIFT_FLAGS=--disable-sandbox`，可按环境覆盖。Xcode 装在非标准位置时，将 `DEVELOPER_DIR` 设为该应用包内的 `Contents/Developer`。此设置只对这次命令及其子进程生效。
+
+```sh
+DEVELOPER_DIR="$HOME/Downloads/Xcode.app/Contents/Developer" make test
+```
 
 `make run` 启动菜单栏宿主，并为它指定当前源码目录的引擎脚本。如需单独启动引擎调试，使用 `make engine`。宿主退出后，单独的引擎可继续运行以保留缓存，直到该引擎进程退出。
 

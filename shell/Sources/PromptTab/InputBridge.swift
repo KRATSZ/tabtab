@@ -102,7 +102,9 @@ package final class InputBridge {
                                            options: .defaultTap, eventsOfInterest: mask, callback: {
             _, type, event, info in
             guard let info else { return Unmanaged.passUnretained(event) }
-            return Unmanaged<InputBridge>.fromOpaque(info).takeUnretainedValue().handle(type, event: event)
+            let bridge = Unmanaged<InputBridge>.fromOpaque(info).takeUnretainedValue()
+            // Core Graphics keeps the incoming event alive through the callback.
+            return bridge.handle(type, event: event).map { Unmanaged.passUnretained($0) }
         }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
         tap = port
         source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
@@ -326,29 +328,29 @@ package final class InputBridge {
         return false
     }
 
-    package func handle(_ type: CGEventType, event: CGEvent) -> Unmanaged<CGEvent>? {
+    package func handle(_ type: CGEventType, event: CGEvent) -> CGEvent? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             reset()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            return Unmanaged.passUnretained(event)
+            return event
         }
         guard type == .keyDown else {
             clear(startsAtBoundary: false)
-            return Unmanaged.passUnretained(event)
+            return event
         }
         if event.getIntegerValueField(.eventSourceUserData) == TextInjector.eventTag {
-            return Unmanaged.passUnretained(event)
+            return event
         }
         let target = currentTarget?()
         updateTarget(target)
-        guard let target, target.acceptsPaste, !target.secureInput else { return Unmanaged.passUnretained(event) }
+        guard let target, target.acceptsPaste, !target.secureInput else { return event }
         let key = key(for: event)
         if case .text(let text) = key, prefix.isEmpty, text.first == "/" || text.first == "$",
            let position = target.textBeforeCursor(utf16Length: 1) {
             startsAtBoundary = !position.selecting && (position.text.isEmpty || position.text == " ")
         }
         let handled = receive(key, repo: target.repo, secure: target.secureInput)
-        return handled ? nil : Unmanaged.passUnretained(event)
+        return handled ? nil : event
     }
 
     private func key(for event: CGEvent) -> Key {
