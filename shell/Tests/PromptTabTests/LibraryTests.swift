@@ -1,14 +1,17 @@
 import ApplicationServices
 import Foundation
 import XCTest
+
 @testable import PromptTab
 
 final class LibraryTests: XCTestCase {
     private let repo = "/repo"
 
     func testTriggersOnlyAtStartOrAfterSpace() {
-        for (typed, expected) in [("/", "/"), ("$re", "$re"), ("ask /review", "/review"),
-                                  ("a/b", ""), ("folder/sub/file", ""), ("a$ref", ""), ("/a/b", "")] {
+        for (typed, expected) in [
+            ("/", "/"), ("$re", "$re"), ("ask /review", "/review"),
+            ("a/b", ""), ("folder/sub/file", ""), ("a$ref", ""), ("/a/b", ""),
+        ] {
             let harness = Harness()
             XCTAssertFalse(harness.input.receive(.text(typed), repo: repo, secure: false))
             harness.flush()
@@ -87,7 +90,7 @@ final class LibraryTests: XCTestCase {
             _ = harness.input.handle(.keyDown, event: try event(0, text: "ts"))
             XCTAssertNotNil(harness.input.handle(.keyDown, event: try event(36)))
             XCTAssertEqual(harness.events.map(\.kind), [.ignored, .adopted, .edited])
-            XCTAssertEqual(harness.events.last?.text, "Drafts")
+            XCTAssertNil(harness.events.last?.text)
             XCTAssertEqual(harness.events.last?.repo, repo)
         }
     }
@@ -98,8 +101,10 @@ final class LibraryTests: XCTestCase {
         harness.input.currentTarget = { self.target() }
         _ = harness.input.handle(.keyDown, event: try event(44, text: "/"))
         harness.flush()
-        let keys = try [event(44, text: "/"), event(21, text: "$"), event(126), event(125), event(53),
-                        event(48), event(48, flags: .maskAlternate)]
+        let keys = try [
+            event(44, text: "/"), event(21, text: "$"), event(126), event(125), event(53),
+            event(48), event(48, flags: .maskAlternate),
+        ]
         for mode: ShortcutMode in [.coexist, .exclusive] {
             harness.input.mode = mode
             for bundle in TargetPolicy.terminalBundles {
@@ -126,20 +131,24 @@ final class LibraryTests: XCTestCase {
         var validations = 0
         var deleted: [Int] = []
         var finish: (() -> Void)?
-        let injector = TextInjector(clipboard: clipboard, paste: { _ in
-            XCTFail("Replacement should use the combined backspace and paste operation")
-            return false
-        }, replacePrefix: { pid, count in
-            XCTAssertEqual(pid, 42)
-            XCTAssertEqual(clipboard.items, [.init(flavors: [.init(type: .string, bytes: Data("a\nb".utf8))])])
-            deleted.append(count)
-            return true
-        }, schedule: { finish = $0 })
+        let injector = TextInjector(
+            clipboard: clipboard,
+            paste: { _ in
+                XCTFail("Replacement should use the combined backspace and paste operation")
+                return false
+            },
+            replacePrefix: { pid, count in
+                XCTAssertEqual(pid, 42)
+                XCTAssertEqual(clipboard.items, [.init(flavors: [.init(type: .string, bytes: Data("a\nb".utf8))])])
+                deleted.append(count)
+                return true
+            }, schedule: { finish = $0 })
 
-        XCTAssertFalse(injector.insert("a\nb", into: 42, deleting: 3) {
-            validations += 1
-            return validations == 1
-        })
+        XCTAssertFalse(
+            injector.insert("a\nb", into: 42, deleting: 3) {
+                validations += 1
+                return validations == 1
+            })
         XCTAssertEqual(deleted, [])
         XCTAssertEqual(clipboard.items, [])
         XCTAssertTrue(injector.insert("a\nb", into: 42, deleting: 3))
@@ -176,7 +185,10 @@ final class LibraryTests: XCTestCase {
                 self?.replies.append(reply)
                 return {}
             }
-            input.replacePrefix = { [weak self] _, backspaces in self?.deletions.append(backspaces); return true }
+            input.replacePrefix = { [weak self] _, backspaces in
+                self?.deletions.append(backspaces)
+                return true
+            }
             input.feedback = { [weak self] in self?.events.append(($0, $1, $2, $3)) }
         }
 
@@ -193,8 +205,9 @@ final class LibraryTests: XCTestCase {
 
     private func target(secure: Bool = false) -> ActiveTarget {
         let app = AXUIElementCreateApplication(101)
-        return ActiveTarget(pid: 101, window: app, focus: app, repo: repo, frame: .zero,
-                            acceptsPaste: !secure, secureInput: secure, terminalSession: nil)
+        return ActiveTarget(
+            pid: 101, window: app, focus: app, repo: repo, frame: .zero,
+            acceptsPaste: !secure, secureInput: secure, terminalSession: nil)
     }
 
     private func event(_ key: CGKeyCode, text: String? = nil, flags: CGEventFlags = []) throws -> CGEvent {

@@ -13,8 +13,10 @@ package struct ActiveTarget {
     let secureInput: Bool
     let terminalSession: TTYSession?
 
-    package init(pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
-                 acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?) {
+    package init(
+        pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
+        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?
+    ) {
         self.pid = pid
         self.window = window
         self.focus = focus
@@ -36,18 +38,24 @@ package struct ActiveTarget {
         guard terminalSession == nil, let focus else { return nil }
         var raw: CFTypeRef?
         guard AXUIElementCopyAttributeValue(focus, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
-              let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+            let raw, CFGetTypeID(raw) == AXValueGetTypeID()
+        else { return nil }
         var range = CFRange()
-        guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.location >= 0, range.length >= 0 else { return nil }
+        guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.location >= 0, range.length >= 0 else {
+            return nil
+        }
         if range.length > 0 { return ("", true) }
         let length = min(utf16Length, range.location)
         if length == 0 { return ("", false) }
         var requested = CFRange(location: range.location - length, length: length)
         guard let encoded = AXValueCreate(.cfRange, &requested) else { return nil }
         var text: CFTypeRef?
-        guard AXUIElementCopyParameterizedAttributeValue(focus, kAXStringForRangeParameterizedAttribute as CFString,
-                                                          encoded, &text) == .success,
-              let text = text as? String else { return nil }
+        guard
+            AXUIElementCopyParameterizedAttributeValue(
+                focus, kAXStringForRangeParameterizedAttribute as CFString,
+                encoded, &text) == .success,
+            let text = text as? String
+        else { return nil }
         return (text, false)
     }
 
@@ -66,19 +74,25 @@ struct ShellConfig: Decodable {
     static let support = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Application Support/PromptTab", isDirectory: true)
 
+    static let file = support.appendingPathComponent("config.json")
+
+    static func hasSafeConfigPath(_ url: URL) -> Bool {
+        !url.resolvingSymlinksInPath().pathComponents.contains { $0.lowercased().hasPrefix(".env") }
+    }
+
     static func load() -> ShellConfig {
-        let file = support.appendingPathComponent("config.json")
-        let components = file.resolvingSymlinksInPath().pathComponents
-        guard !components.contains(where: { $0.hasPrefix(".env") }),
-              let attributes = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-              attributes.isRegularFile == true, attributes.isSymbolicLink == false,
-              let size = attributes.fileSize, size <= 64 * 1024,
-              let data = try? Data(contentsOf: file),
-              let config = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        guard hasSafeConfigPath(file),
+            let attributes = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
+            attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+            let size = attributes.fileSize, size <= 64 * 1024,
+            let data = try? Data(contentsOf: file),
+            let config = try? JSONDecoder().decode(Self.self, from: data)
+        else { return Self() }
         return config
     }
 }
 
+@MainActor
 final class ActiveTargetDetector {
     private let policy: TargetPolicy
     private let configuredRepos: [String]
@@ -93,9 +107,10 @@ final class ActiveTargetDetector {
 
     func watchedApplication() -> NSRunningApplication? {
         guard AXIsProcessTrusted(),
-              let app = NSWorkspace.shared.frontmostApplication,
-              let bundle = app.bundleIdentifier,
-              policy.desktopBundles.contains(bundle) || TargetPolicy.terminalBundles.contains(bundle) else { return nil }
+            let app = NSWorkspace.shared.frontmostApplication,
+            let bundle = app.bundleIdentifier,
+            policy.desktopBundles.contains(bundle) || TargetPolicy.terminalBundles.contains(bundle)
+        else { return nil }
         return app
     }
 
@@ -104,7 +119,8 @@ final class ActiveTargetDetector {
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.08)
         guard let window: AXUIElement = attribute(root, kAXFocusedWindowAttribute),
-              let frame = windowFrame(window) else { return nil }
+            let frame = windowFrame(window)
+        else { return nil }
         let focus: AXUIElement? = attribute(root, kAXFocusedUIElementAttribute)
         let role: String? = focus.flatMap { attribute($0, kAXRoleAttribute) }
         let secureInput = IsSecureEventInputEnabled() || isSecureFocus(focus, role: role)
@@ -113,26 +129,34 @@ final class ActiveTargetDetector {
 
         if TargetPolicy.terminalBundles.contains(bundle) {
             let windows: [AXUIElement] = attribute(root, kAXWindowsAttribute) ?? []
-            guard let session = foregroundSession(pid: app.processIdentifier, bundle: bundle, windowCount: windows.count,
-                                                  focus: focus, window: window),
-                  let cwd = processString(pid_t(session.processGroup), pt_cwd),
-                  let repo = Self.repoRoot(cwd),
-                  stillForeground(session) else { return nil }
+            guard
+                let session = foregroundSession(
+                    pid: app.processIdentifier, bundle: bundle, windowCount: windows.count,
+                    focus: focus, window: window),
+                let cwd = processString(pid_t(session.processGroup), pt_cwd),
+                let repo = Self.repoRoot(cwd),
+                stillForeground(session)
+            else { return nil }
             remember(repo, for: "terminal")
             let acceptsPaste = !secureInput && (role == kAXTextAreaRole || role == kAXScrollAreaRole)
-            return ActiveTarget(pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
-                                acceptsPaste: acceptsPaste, secureInput: secureInput, terminalSession: session)
+            return ActiveTarget(
+                pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
+                acceptsPaste: acceptsPaste, secureInput: secureInput, terminalSession: session)
         }
 
         guard policy.kind(bundle: bundle, foregroundCommand: nil) == .desktop,
-              let repo = desktopRepo(document: document, title: title, bundle: bundle) else { return nil }
+            let repo = desktopRepo(document: document, title: title, bundle: bundle)
+        else { return nil }
         remember(repo, for: bundle)
-        return ActiveTarget(pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
-                            acceptsPaste: !secureInput && isAIInput(focus, role: role, window: window),
-                            secureInput: secureInput, terminalSession: nil)
+        return ActiveTarget(
+            pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
+            acceptsPaste: !secureInput && isAIInput(focus, role: role, window: window),
+            secureInput: secureInput, terminalSession: nil)
     }
 
-    private func foregroundSession(pid: pid_t, bundle: String, windowCount: Int, focus: AXUIElement?, window: AXUIElement) -> TTYSession? {
+    private func foregroundSession(
+        pid: pid_t, bundle: String, windowCount: Int, focus: AXUIElement?, window: AXUIElement
+    ) -> TTYSession? {
         var buffer: UnsafeMutablePointer<PTProcess>?
         let count = pt_processes(&buffer)
         guard let buffer else { return nil }
@@ -154,7 +178,9 @@ final class ActiveTargetDetector {
 
         // An explicit AX TTY wins. Otherwise a single window and single descendant TTY are required.
         let focused = focusedTTY(focus, window: window) ?? focusedTTY(window, window: window)
-        guard let session = TTYSession.select(sessions, focusedTTY: focused, windowCount: windowCount) else { return nil }
+        guard let session = TTYSession.select(sessions, focusedTTY: focused, windowCount: windowCount) else {
+            return nil
+        }
         let members = processes.filter { $0.group == session.processGroup && $0.tty == session.device }
         guard members.contains(where: { $0.pid == pid_t(session.processGroup) }) else { return nil }
         let commands = members.map { processString($0.pid, pt_command) }
@@ -179,8 +205,8 @@ final class ActiveTargetDetector {
 
     private func stillForeground(_ session: TTYSession) -> Bool {
         var process = PTProcess()
-        return pt_process(pid_t(session.processGroup), &process) != 0 &&
-            process.group == session.processGroup && process.tty == session.device && process.foreground == session.processGroup
+        return pt_process(pid_t(session.processGroup), &process) != 0 && process.group == session.processGroup
+            && process.tty == session.device && process.foreground == session.processGroup
     }
 
     private func processString(_ pid: pid_t, _ read: (pid_t, UnsafeMutablePointer<CChar>?, Int) -> Int32) -> String? {
@@ -208,9 +234,10 @@ final class ActiveTargetDetector {
             if FileManager.default.fileExists(atPath: path), let repo = Self.repoRoot(path) { return repo }
         }
         let history = recent(bundle)
-        let candidates = Set((configuredRepos + history + recent("terminal")).compactMap {
-            Self.repoRoot(NSString(string: $0).expandingTildeInPath)
-        })
+        let candidates = Set(
+            (configuredRepos + history + recent("terminal")).compactMap {
+                Self.repoRoot(NSString(string: $0).expandingTildeInPath)
+            })
         let names = Set(segments.map { $0.trimmingCharacters(in: .whitespaces).lowercased() })
         let matches = candidates.filter { names.contains(URL(fileURLWithPath: $0).lastPathComponent.lowercased()) }
         if matches.count == 1 { return matches.first }
@@ -257,11 +284,14 @@ final class ActiveTargetDetector {
             guard let element = cursor, !CFEqual(element, window) else { break }
             let context = [kAXIdentifierAttribute, kAXDescriptionAttribute, "AXPlaceholderValue", kAXTitleAttribute]
                 .compactMap { attribute(element, $0) as String? }.joined(separator: " ").lowercased()
-            if ["search", "find in", "command palette", "code editor", "message list"].contains(where: context.contains) {
+            if ["search", "find in", "command palette", "code editor", "message list"].contains(where: context.contains)
+            {
                 return false
             }
-            if ["composer", "chat input", "chatinput", "prompt", "ask anything", "ask codex",
-                "ask cursor", "message input", "chat panel", "ai chat"].contains(where: context.contains) {
+            if [
+                "composer", "chat input", "chatinput", "prompt", "ask anything", "ask codex",
+                "ask cursor", "message input", "chat panel", "ai chat",
+            ].contains(where: context.contains) {
                 return true
             }
             cursor = attribute(element, kAXParentAttribute)
@@ -277,13 +307,15 @@ final class ActiveTargetDetector {
 
     private func windowFrame(_ window: AXUIElement) -> CGRect? {
         guard let position: CFTypeRef = attribute(window, kAXPositionAttribute),
-              let size: CFTypeRef = attribute(window, kAXSizeAttribute),
-              CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
+            let size: CFTypeRef = attribute(window, kAXSizeAttribute),
+            CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
+        else { return nil }
         var point = CGPoint.zero
         var dimensions = CGSize.zero
         guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
-              AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
-              dimensions.width > 0, dimensions.height > 0 else { return nil }
+            AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
+            dimensions.width > 0, dimensions.height > 0
+        else { return nil }
         return CGRect(origin: point, size: dimensions)
     }
 }

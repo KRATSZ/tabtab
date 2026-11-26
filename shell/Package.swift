@@ -10,6 +10,6 @@ let package = Package(
         .target(name: "PromptTab", dependencies: ["ProcessProbe"]),
         .executableTarget(name: "PromptTabApp", dependencies: ["PromptTab"]),
         .executableTarget(name: "PromptTabSelfCheck", dependencies: ["PromptTab"]),
-        .testTarget(name: "PromptTabTests", dependencies: ["PromptTab"])
+        .testTarget(name: "PromptTabTests", dependencies: ["PromptTab"]),
     ]
 )

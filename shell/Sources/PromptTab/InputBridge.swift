@@ -1,15 +1,13 @@
 import AppKit
 import ApplicationServices
+import Carbon
 
 package enum ShortcutMode: String { case coexist, exclusive }
 
-package protocol InputRingBuffer {
-    mutating func append(_ text: String)
-    func recentText() -> String
-    mutating func reset()
-}
+let forbiddenInputCharacters = CharacterSet.controlCharacters.union(.newlines)
+    .subtracting(CharacterSet(charactersIn: "\u{200C}\u{200D}"))
 
-package struct RecentInput: InputRingBuffer {
+package struct RecentInput {
     private var storage: [Character?]
     private var head = 0
     private var count = 0
@@ -21,8 +19,15 @@ package struct RecentInput: InputRingBuffer {
     }
 
     package mutating func append(_ text: String) {
-        guard text.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return }
-        for character in text {
+        guard !text.isEmpty, text.rangeOfCharacter(from: forbiddenInputCharacters) == nil else { return }
+        var incoming = text[...]
+        let last = (head + max(0, count - 1)) % storage.count
+        if count > 0, let previous = storage[last] {
+            let joined = String(previous) + text
+            storage[last] = joined.first
+            incoming = joined.dropFirst()
+        }
+        for character in incoming {
             storage[(head + count) % storage.count] = character
             if count == storage.count {
                 head = (head + 1) % storage.count
@@ -55,10 +60,13 @@ package final class InputBridge {
     package typealias Cancel = () -> Void
     package typealias Schedule = (Int, @escaping () -> Void) -> Cancel
     package enum Key {
-        case text(String), backspace, clear, submit, escape, up, down, shortcut(repeating: Bool)
+        case text(String)
+        case backspace, clear, submit, escape, up, down
+        case shortcut(repeating: Bool)
     }
 
     package var mode: ShortcutMode = .coexist
+    package var isPlainKeyboardLayout: () -> Bool = { true }
     package var apply: ((String?) -> Bool)?
     package var suggest: ((String, String, @escaping (String) -> Void) -> Cancel)?
     package var search: ((LibraryQuery, String, @escaping ([LibraryPrompt]) -> Void) -> Cancel)?
@@ -73,7 +81,7 @@ package final class InputBridge {
     private var startsAtBoundary = true
     private var adoptedDraft: (prompt: LibraryPrompt, text: String)?
     package var prefix: String { buffer.recentText() }
-    var isListening: Bool { tap != nil }
+    var isListening: Bool { tap.map { CGEvent.tapIsEnabled(tap: $0) } ?? false }
 
     private let schedule: Schedule
     private var buffer = RecentInput()
@@ -83,6 +91,12 @@ package final class InputBridge {
     private var revision = 0
     private var tap: CFMachPort?
     private var source: CFRunLoopSource?
+    private var tapContext: Unmanaged<TapContext>?
+
+    private final class TapContext {
+        weak var bridge: InputBridge?
+        init(_ bridge: InputBridge) { self.bridge = bridge }
+    }
 
     package init(schedule: @escaping Schedule) { self.schedule = schedule }
 
@@ -92,31 +106,88 @@ package final class InputBridge {
             RunLoop.main.add(timer, forMode: .common)
             return { timer.invalidate() }
         }
+        isPlainKeyboardLayout = Self.usesKeyboardLayout
+    }
+
+    private static func usesKeyboardLayout() -> Bool {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return false }
+        return withExtendedLifetime(source) {
+            guard let type = TISGetInputSourceProperty(source, kTISPropertyInputSourceType) else { return false }
+            return CFEqual(Unmanaged<CFString>.fromOpaque(type).takeUnretainedValue(), kTISTypeKeyboardLayout)
+        }
     }
 
     func startIfPermitted() {
-        guard tap == nil, AXIsProcessTrusted(), CGPreflightListenEventAccess() else { return }
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard AXIsProcessTrusted(), CGPreflightListenEventAccess() else {
+            if tap != nil { stopListening() }
+            return
+        }
+        if let tap {
+            if !isListening {
+                CGEvent.tapEnable(tap: tap, enable: true)
+                reset()
+            }
+            return
+        }
+
         let events: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
-        guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
-                                           options: .defaultTap, eventsOfInterest: mask, callback: {
-            _, type, event, info in
-            guard let info else { return Unmanaged.passUnretained(event) }
-            let bridge = Unmanaged<InputBridge>.fromOpaque(info).takeUnretainedValue()
-            // Core Graphics keeps the incoming event alive through the callback.
-            return bridge.handle(type, event: event).map { Unmanaged.passUnretained($0) }
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return }
+        let context = Unmanaged.passRetained(TapContext(self))
+        guard
+            let port = CGEvent.tapCreate(
+                tap: .cgSessionEventTap, place: .headInsertEventTap,
+                options: .defaultTap, eventsOfInterest: mask,
+                callback: {
+                    _, type, event, info in
+                    let original = Unmanaged.passUnretained(event)
+                    guard let info, let bridge = Unmanaged<TapContext>.fromOpaque(info).takeUnretainedValue().bridge
+                    else {
+                        return original
+                    }
+                    dispatchPrecondition(condition: .onQueue(.main))
+                    // Core Graphics owns the incoming event for the duration of the callback.
+                    return bridge.handle(type, event: event) == nil ? nil : original
+                }, userInfo: context.toOpaque())
+        else {
+            context.release()
+            return
+        }
+        guard let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0) else {
+            CFMachPortInvalidate(port)
+            context.release()
+            return
+        }
         tap = port
-        source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
-        if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
+        self.source = source
+        tapContext = context
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
+    }
+
+    func stopListening() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        removeTap()
+        reset()
+    }
+
+    private func removeTap() {
+        if let tap { CFMachPortInvalidate(tap) }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        tap = nil
+        source = nil
+        tapContext?.release()
+        tapContext = nil
     }
 
     deinit {
         debounce?()
         request?()
-        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-        if let tap { CFMachPortInvalidate(tap) }
+        // The application explicitly removes the tap on the main thread before releasing the bridge.
+        if tap != nil {
+            dispatchPrecondition(condition: .onQueue(.main))
+            removeTap()
+        }
     }
 
     package func updateTarget(_ target: ActiveTarget?) {
@@ -168,10 +239,16 @@ package final class InputBridge {
         guard var draft = adoptedDraft else { return }
         switch key {
         case .text(let text):
-            guard draft.text.utf16.count + text.utf16.count <= 65_536 else { adoptedDraft = nil; return }
+            guard draft.text.utf16.count + text.utf16.count <= 65_536 else {
+                adoptedDraft = nil
+                return
+            }
             draft.text += text
         case .backspace:
-            guard !draft.text.isEmpty else { adoptedDraft = nil; return }
+            guard !draft.text.isEmpty else {
+                adoptedDraft = nil
+                return
+            }
             draft.text.removeLast()
         default:
             return
@@ -181,11 +258,15 @@ package final class InputBridge {
 
     private func acceptLibrary(repeating: Bool, repo: String) -> Bool {
         guard !repeating, let list = library, libraryVisible?() ?? true, let selected = list.selected,
-              LibraryQuery(prefix, startsAtBoundary: startsAtBoundary && !buffer.wrapped) == list.query,
-              replacePrefix?(selected, list.query.backspaces) == true else { return false }
+            LibraryQuery(prefix, startsAtBoundary: startsAtBoundary && !buffer.wrapped) == list.query,
+            replacePrefix?(selected, list.query.backspaces) == true
+        else { return false }
         for _ in 0..<list.query.backspaces { buffer.backspace() }
         if let lastLine = selected.text.split(separator: "\n", omittingEmptySubsequences: false).last {
-            if selected.text.contains("\n") { buffer.reset(); startsAtBoundary = true }
+            if selected.text.contains("\n") {
+                buffer.reset()
+                startsAtBoundary = true
+            }
             buffer.append(String(lastLine).replacingOccurrences(of: "\t", with: " "))
         }
         invalidateSuggestion()
@@ -244,7 +325,7 @@ package final class InputBridge {
         switch key {
         case .submit:
             if let draft = adoptedDraft, draft.text != draft.prompt.text {
-                feedback?(draft.prompt, .edited, repo, draft.text)
+                feedback?(draft.prompt, .edited, repo, nil)
             }
             dismissLibrary(repo: repo)
             reset()
@@ -321,7 +402,8 @@ package final class InputBridge {
                 guard let self, self.isCurrent(expected) else { return }
                 self.request = nil
                 guard !reply.trimmingCharacters(in: .whitespaces).isEmpty,
-                      reply.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return }
+                    reply.rangeOfCharacter(from: forbiddenInputCharacters) == nil
+                else { return }
                 self.setSuffix(reply)
             }
         }
@@ -330,8 +412,8 @@ package final class InputBridge {
 
     package func handle(_ type: CGEventType, event: CGEvent) -> CGEvent? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            reset()
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            reset()
             return event
         }
         guard type == .keyDown else {
@@ -341,12 +423,17 @@ package final class InputBridge {
         if event.getIntegerValueField(.eventSourceUserData) == TextInjector.eventTag {
             return event
         }
+        guard isPlainKeyboardLayout() else {
+            clear(startsAtBoundary: false)
+            return event
+        }
         let target = currentTarget?()
         updateTarget(target)
         guard let target, target.acceptsPaste, !target.secureInput else { return event }
         let key = key(for: event)
         if case .text(let text) = key, prefix.isEmpty, text.first == "/" || text.first == "$",
-           let position = target.textBeforeCursor(utf16Length: 1) {
+            let position = target.textBeforeCursor(utf16Length: 1)
+        {
             startsAtBoundary = !position.selecting && (position.text.isEmpty || position.text == " ")
         }
         let handled = receive(key, repo: target.repo, secure: target.secureInput)
@@ -375,11 +462,12 @@ package final class InputBridge {
             guard flags.intersection([.maskControl, .maskCommand, .maskSecondaryFn]).isEmpty else { return .clear }
             var characters = [UniChar](repeating: 0, count: 16)
             var length = 0
-            event.keyboardGetUnicodeString(maxStringLength: characters.count, actualStringLength: &length,
-                                           unicodeString: &characters)
+            event.keyboardGetUnicodeString(
+                maxStringLength: characters.count, actualStringLength: &length,
+                unicodeString: &characters)
             guard length > 0, length <= characters.count else { return .clear }
             let text = String(decoding: characters.prefix(length), as: UTF16.self)
-            return text.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil ? .text(text) : .clear
+            return text.rangeOfCharacter(from: forbiddenInputCharacters) == nil ? .text(text) : .clear
         }
     }
 }

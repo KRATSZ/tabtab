@@ -40,7 +40,10 @@ final class ContinuationChecks {
         let input = InputBridge(schedule: scheduler.schedule)
         let policy = TargetPolicy(desktopBundles: TargetPolicy.desktopDefaults)
         var applications = 0
-        input.apply = { _ in applications += 1; return true }
+        input.apply = { _ in
+            applications += 1
+            return true
+        }
         let letter = try event(0)
         for mode: ShortcutMode in [.coexist, .exclusive] {
             input.mode = mode
@@ -110,7 +113,10 @@ final class ContinuationChecks {
             callbacks.append(reply)
             return { cancelled.append(index) }
         }
-        input.apply = { suffix in applied.append(suffix); return true }
+        input.apply = { suffix in
+            applied.append(suffix)
+            return true
+        }
 
         checkFalse(input.receive(.text("r"), repo: repo, secure: false))
         checkFalse(input.receive(.text("un"), repo: repo, secure: false))
@@ -139,6 +145,36 @@ final class ContinuationChecks {
         checkEqual(applied, [" tests"])
     }
 
+    func testInputMethodAndDisabledTapsPassThroughAndDiscardTrackedInput() throws {
+        let input = InputBridge { _, _ in {} }
+        input.mode = .exclusive
+        input.currentTarget = { self.target(101) }
+        var applied = false
+        input.apply = { _ in
+            applied = true
+            return true
+        }
+        let physicalTab = try event(48)
+        let letter = try event(0)
+        _ = input.handle(.keyDown, event: letter)
+        checkEqual(input.prefix, "a")
+
+        input.isPlainKeyboardLayout = { false }
+        checkNotNil(input.handle(.keyDown, event: physicalTab))
+        checkFalse(applied)
+        checkEqual(input.prefix, "")
+        input.isPlainKeyboardLayout = { true }
+
+        for type: CGEventType in [.tapDisabledByTimeout, .tapDisabledByUserInput] {
+            _ = input.handle(.keyDown, event: letter)
+            checkEqual(input.prefix, "a")
+            checkNotNil(input.handle(type, event: physicalTab))
+            checkEqual(input.prefix, "")
+        }
+        checkTrue(input.handle(.keyDown, event: physicalTab) == nil)
+        checkTrue(applied)
+    }
+
     private func event(_ key: CGKeyCode, flags: CGEventFlags = []) throws -> CGEvent {
         let source = CGEventSource(stateID: .privateState)
         let event = try unwrap(CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true))
@@ -151,7 +187,8 @@ final class ContinuationChecks {
     }
 
     private func target(_ pid: pid_t, focus: pid_t? = nil, secure: Bool = false) -> ActiveTarget {
-        ActiveTarget(pid: pid, window: AXUIElementCreateApplication(pid), focus: AXUIElementCreateApplication(focus ?? pid),
-                     repo: repo, frame: .zero, acceptsPaste: !secure, secureInput: secure, terminalSession: nil)
+        ActiveTarget(
+            pid: pid, window: AXUIElementCreateApplication(pid), focus: AXUIElementCreateApplication(focus ?? pid),
+            repo: repo, frame: .zero, acceptsPaste: !secure, secureInput: secure, terminalSession: nil)
     }
 }

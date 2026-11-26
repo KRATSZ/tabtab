@@ -15,7 +15,9 @@ struct RPCChecks {
     }
 
     func testDecodesEngineBriefAndRejectsWrongID() throws {
-        let wire = Data(#"{"jsonrpc":"2.0","id":2,"result":{"state":"ready","brief":{"status_line":"Ready","next_prompts":["Continue"],"compact_brief":"Scope"}}}"#.utf8)
+        let wire = Data(
+            #"{"jsonrpc":"2.0","id":2,"result":{"state":"ready","brief":{"status_line":"Ready","next_prompts":["Continue"],"compact_brief":"Scope"}}}"#
+                .utf8)
         let result = try RPCCodec.decode(ContextResult.self, data: wire, id: 2)
         checkEqual(result.brief, Brief(statusLine: "Ready", nextPrompts: ["Continue"], compactBrief: "Scope"))
         checkThrows(try RPCCodec.decode(ContextResult.self, data: wire, id: 3))
@@ -29,19 +31,24 @@ struct RPCChecks {
     }
 
     func testLibrarySearchAndFeedbackWireFields() throws {
-        let search = RPCRequest(id: 5, method: "library.search", params: .init(repoPath: "/repo", query: "fix", trigger: "/"))
-        let feedback = RPCRequest(id: 6, method: "feedback.record",
-                                  params: .init(repoPath: "/repo", source: "template", id: "fix.md", event: .edited,
-                                                text: "Revised draft", eventId: "unique-event"))
+        let search = RPCRequest(
+            id: 5, method: "library.search", params: .init(repoPath: "/repo", query: "fix", trigger: "/"))
+        let feedback = RPCRequest(
+            id: 6, method: "feedback.record",
+            params: .init(
+                repoPath: "/repo", source: "template", id: "fix.md", event: .edited,
+                text: "Revised draft", eventId: "unique-event"))
         let searchObject = try unwrap(JSONSerialization.jsonObject(with: RPCCodec.encode(search)) as? [String: Any])
         let feedbackObject = try unwrap(JSONSerialization.jsonObject(with: RPCCodec.encode(feedback)) as? [String: Any])
         checkEqual(searchObject["method"] as? String, "library.search")
         checkEqual(searchObject["params"] as? [String: String], ["repoPath": "/repo", "query": "fix", "trigger": "/"])
         checkEqual(feedbackObject["method"] as? String, "feedback.record")
-        checkEqual(feedbackObject["params"] as? [String: String], [
-            "repoPath": "/repo", "source": "template", "id": "fix.md", "event": "edited",
-            "text": "Revised draft", "eventId": "unique-event",
-        ])
+        checkEqual(
+            feedbackObject["params"] as? [String: String],
+            [
+                "repoPath": "/repo", "source": "template", "id": "fix.md", "event": "edited",
+                "text": "Revised draft", "eventId": "unique-event",
+            ])
     }
 
     func testFramerHandlesFragmentedAndBatchedResponses() throws {

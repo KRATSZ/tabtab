@@ -1,4 +1,5 @@
 import XCTest
+
 @testable import PromptTab
 
 final class TargetPolicyTests: XCTestCase {

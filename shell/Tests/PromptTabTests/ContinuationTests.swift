@@ -1,5 +1,6 @@
 import ApplicationServices
 import XCTest
+
 @testable import PromptTab
 
 final class ContinuationTests: XCTestCase {
@@ -41,7 +42,10 @@ final class ContinuationTests: XCTestCase {
         let input = InputBridge(schedule: scheduler.schedule)
         let policy = TargetPolicy(desktopBundles: TargetPolicy.desktopDefaults)
         var applications = 0
-        input.apply = { _ in applications += 1; return true }
+        input.apply = { _ in
+            applications += 1
+            return true
+        }
         let letter = try event(0)
         for mode: ShortcutMode in [.coexist, .exclusive] {
             input.mode = mode
@@ -111,7 +115,10 @@ final class ContinuationTests: XCTestCase {
             callbacks.append(reply)
             return { cancelled.append(index) }
         }
-        input.apply = { suffix in applied.append(suffix); return true }
+        input.apply = { suffix in
+            applied.append(suffix)
+            return true
+        }
 
         XCTAssertFalse(input.receive(.text("r"), repo: repo, secure: false))
         XCTAssertFalse(input.receive(.text("un"), repo: repo, secure: false))
@@ -140,6 +147,36 @@ final class ContinuationTests: XCTestCase {
         XCTAssertEqual(applied, [" tests"])
     }
 
+    func testInputMethodAndDisabledTapsPassThroughAndDiscardTrackedInput() throws {
+        let input = InputBridge { _, _ in {} }
+        input.mode = .exclusive
+        input.currentTarget = { self.target(101) }
+        var applied = false
+        input.apply = { _ in
+            applied = true
+            return true
+        }
+        let physicalTab = try event(48)
+        let letter = try event(0)
+        _ = input.handle(.keyDown, event: letter)
+        XCTAssertEqual(input.prefix, "a")
+
+        input.isPlainKeyboardLayout = { false }
+        XCTAssertNotNil(input.handle(.keyDown, event: physicalTab))
+        XCTAssertFalse(applied)
+        XCTAssertEqual(input.prefix, "")
+        input.isPlainKeyboardLayout = { true }
+
+        for type: CGEventType in [.tapDisabledByTimeout, .tapDisabledByUserInput] {
+            _ = input.handle(.keyDown, event: letter)
+            XCTAssertEqual(input.prefix, "a")
+            XCTAssertNotNil(input.handle(type, event: physicalTab))
+            XCTAssertEqual(input.prefix, "")
+        }
+        XCTAssertTrue(input.handle(.keyDown, event: physicalTab) == nil)
+        XCTAssertTrue(applied)
+    }
+
     private func event(_ key: CGKeyCode, flags: CGEventFlags = []) throws -> CGEvent {
         let source = CGEventSource(stateID: .privateState)
         let event = try XCTUnwrap(CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: true))
@@ -152,7 +189,8 @@ final class ContinuationTests: XCTestCase {
     }
 
     private func target(_ pid: pid_t, focus: pid_t? = nil, secure: Bool = false) -> ActiveTarget {
-        ActiveTarget(pid: pid, window: AXUIElementCreateApplication(pid), focus: AXUIElementCreateApplication(focus ?? pid),
-                     repo: repo, frame: .zero, acceptsPaste: !secure, secureInput: secure, terminalSession: nil)
+        ActiveTarget(
+            pid: pid, window: AXUIElementCreateApplication(pid), focus: AXUIElementCreateApplication(focus ?? pid),
+            repo: repo, frame: .zero, acceptsPaste: !secure, secureInput: secure, terminalSession: nil)
     }
 }

@@ -6,9 +6,7 @@ private(set) var failedCases = 0
 
 func run(_ name: String, _ body: () throws -> Void) {
     failures.removeAll()
-    do { try body() }
-    catch is AssertionFailure {}
-    catch { recordFailure("Unexpected error: \(error)") }
+    do { try body() } catch is AssertionFailure {} catch { recordFailure("Unexpected error: \(error)") }
     if failures.isEmpty {
         passedCases += 1
         print("PASS \(name)")
@@ -50,8 +48,10 @@ func unwrap<T>(_ value: @autoclosure () throws -> T?, line: UInt = #line) throws
     return value
 }
 
-func checkThrows<T>(_ value: @autoclosure () throws -> T, line: UInt = #line,
-                    validate: (Error) -> Void = { _ in }) {
+func checkThrows<T>(
+    _ value: @autoclosure () throws -> T, line: UInt = #line,
+    validate: (Error) -> Void = { _ in }
+) {
     do {
         _ = try value()
         recordFailure("Expected an error", line: line)

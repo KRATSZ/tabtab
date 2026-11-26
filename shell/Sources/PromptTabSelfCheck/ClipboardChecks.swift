@@ -16,8 +16,10 @@ private final class MockClipboard: Clipboard {
 
 struct ClipboardChecks {
     private let original = [
-        ClipboardItem(flavors: [.init(type: .string, bytes: Data("Original".utf8)),
-                                .init(type: .rtf, bytes: Data([0, 2, 5]))]),
+        ClipboardItem(flavors: [
+            .init(type: .string, bytes: Data("Original".utf8)),
+            .init(type: .rtf, bytes: Data([0, 2, 5])),
+        ]),
         ClipboardItem(flavors: [.init(type: .png, bytes: Data([2, 4, 8]))]),
     ]
 
@@ -25,13 +27,32 @@ struct ClipboardChecks {
         let board = MockClipboard(original)
         var finish: (() -> Void)?
         var targets: [pid_t] = []
-        let injector = TextInjector(clipboard: board, paste: { targets.append($0); return true },
-                                    schedule: { finish = $0 })
+        let injector = TextInjector(
+            clipboard: board,
+            paste: {
+                targets.append($0)
+                return true
+            },
+            schedule: { finish = $0 })
         checkTrue(injector.insert("Continue", into: 42))
         checkEqual(board.items, [.init(flavors: [.init(type: .string, bytes: Data("Continue".utf8))])])
         checkFalse(injector.insert("Other", into: 42))
         checkEqual(targets, [42])
         finish?()
+        checkEqual(board.items, original)
+    }
+
+    func testRevalidatesDestinationAfterWritingClipboardForPlainPaste() {
+        let board = MockClipboard(original)
+        var posted = false
+        let injector = TextInjector(
+            clipboard: board,
+            paste: { _ in
+                posted = true
+                return true
+            }, schedule: { _ in })
+        checkFalse(injector.insert("Continue", into: 42) { board.items == self.original })
+        checkFalse(posted)
         checkEqual(board.items, original)
     }
 
@@ -48,8 +69,13 @@ struct ClipboardChecks {
     func testRejectsControlCharactersOrUnreadableClipboardAndRestoresWhenPasteFails() {
         let board = MockClipboard(original)
         var attempted = false
-        let injector = TextInjector(clipboard: board, paste: { _ in attempted = true; return false },
-                                    schedule: { _ in recordFailure("Unexpected scheduled restore") })
+        let injector = TextInjector(
+            clipboard: board,
+            paste: { _ in
+                attempted = true
+                return false
+            },
+            schedule: { _ in recordFailure("Unexpected scheduled restore") })
         checkFalse(injector.insert("Run\n", into: 42))
         checkFalse(injector.insert("Escape\u{1B}", into: 42))
         checkFalse(injector.insert("Continue", into: 42, validate: { false }))

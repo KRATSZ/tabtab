@@ -1,5 +1,6 @@
 import Foundation
 import XCTest
+
 @testable import PromptTab
 
 final class RPCTests: XCTestCase {
@@ -16,7 +17,9 @@ final class RPCTests: XCTestCase {
     }
 
     func testDecodesEngineBriefAndRejectsWrongID() throws {
-        let wire = Data(#"{"jsonrpc":"2.0","id":2,"result":{"state":"ready","brief":{"status_line":"Ready","next_prompts":["Continue"],"compact_brief":"Scope"}}}"#.utf8)
+        let wire = Data(
+            #"{"jsonrpc":"2.0","id":2,"result":{"state":"ready","brief":{"status_line":"Ready","next_prompts":["Continue"],"compact_brief":"Scope"}}}"#
+                .utf8)
         let result = try RPCCodec.decode(ContextResult.self, data: wire, id: 2)
         XCTAssertEqual(result.brief, Brief(statusLine: "Ready", nextPrompts: ["Continue"], compactBrief: "Scope"))
         XCTAssertThrowsError(try RPCCodec.decode(ContextResult.self, data: wire, id: 3))
@@ -30,19 +33,26 @@ final class RPCTests: XCTestCase {
     }
 
     func testLibrarySearchAndFeedbackWireFields() throws {
-        let search = RPCRequest(id: 5, method: "library.search", params: .init(repoPath: "/repo", query: "fix", trigger: "/"))
-        let feedback = RPCRequest(id: 6, method: "feedback.record",
-                                  params: .init(repoPath: "/repo", source: "template", id: "fix.md", event: .edited,
-                                                text: "Revised draft", eventId: "unique-event"))
+        let search = RPCRequest(
+            id: 5, method: "library.search", params: .init(repoPath: "/repo", query: "fix", trigger: "/"))
+        let feedback = RPCRequest(
+            id: 6, method: "feedback.record",
+            params: .init(
+                repoPath: "/repo", source: "template", id: "fix.md", event: .edited,
+                text: "Revised draft", eventId: "unique-event"))
         let searchObject = try XCTUnwrap(JSONSerialization.jsonObject(with: RPCCodec.encode(search)) as? [String: Any])
-        let feedbackObject = try XCTUnwrap(JSONSerialization.jsonObject(with: RPCCodec.encode(feedback)) as? [String: Any])
+        let feedbackObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: RPCCodec.encode(feedback)) as? [String: Any])
         XCTAssertEqual(searchObject["method"] as? String, "library.search")
-        XCTAssertEqual(searchObject["params"] as? [String: String], ["repoPath": "/repo", "query": "fix", "trigger": "/"])
+        XCTAssertEqual(
+            searchObject["params"] as? [String: String], ["repoPath": "/repo", "query": "fix", "trigger": "/"])
         XCTAssertEqual(feedbackObject["method"] as? String, "feedback.record")
-        XCTAssertEqual(feedbackObject["params"] as? [String: String], [
-            "repoPath": "/repo", "source": "template", "id": "fix.md", "event": "edited",
-            "text": "Revised draft", "eventId": "unique-event",
-        ])
+        XCTAssertEqual(
+            feedbackObject["params"] as? [String: String],
+            [
+                "repoPath": "/repo", "source": "template", "id": "fix.md", "event": "edited",
+                "text": "Revised draft", "eventId": "unique-event",
+            ])
     }
 
     func testFramerHandlesFragmentedAndBatchedResponses() throws {

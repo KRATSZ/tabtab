@@ -3,7 +3,7 @@ import Foundation
 package struct TargetPolicy {
     package static let desktopDefaults: Set<String> = ["com.openai.codex", "com.todesktop.230313mzl4w4u92"]
     package static let terminalBundles: Set<String> = [
-        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "com.github.wez.wezterm"
+        "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "com.github.wez.wezterm",
     ]
     private static let agents: Set<String> = ["claude", "codex", "aider", "opencode"]
     let desktopBundles: Set<String>

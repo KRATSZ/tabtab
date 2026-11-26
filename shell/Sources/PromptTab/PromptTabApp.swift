@@ -1,6 +1,8 @@
 import AppKit
 import ApplicationServices
+import Darwin
 
+@MainActor
 package func runPromptTab() {
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
@@ -9,6 +11,7 @@ package func runPromptTab() {
     withExtendedLifetime(controller) { app.run() }
 }
 
+@MainActor
 private final class AppController: NSObject, NSApplicationDelegate {
     private let detector: ActiveTargetDetector
     private let engine: EngineClient
@@ -20,6 +23,13 @@ private final class AppController: NSObject, NSApplicationDelegate {
     private var observer: NSObjectProtocol?
     private var focusObserver: AXObserver?
     private var observedPID: pid_t?
+    private var focusContext: Unmanaged<FocusContext>?
+    private var paused = UserDefaults.standard.bool(forKey: "PromptTab.paused")
+
+    private final class FocusContext {
+        weak var controller: AppController?
+        init(_ controller: AppController) { self.controller = controller }
+    }
     private var processObserver: DispatchSourceProcess?
     private var target: ActiveTarget?
     private var brief: Brief?
@@ -44,37 +54,56 @@ private final class AppController: NSObject, NSApplicationDelegate {
         input.mode = UserDefaults.standard.string(forKey: "PromptTab.shortcut").flatMap(ShortcutMode.init) ?? .coexist
         input.apply = { [weak self] suffix in self?.applyDraft(suffix: suffix) ?? false }
         input.currentTarget = { [weak self] in self?.detector.current() }
-        input.suggest = { [engine] prefix, repo, reply in engine.suggest(prefix: prefix, repo: repo, completion: reply) }
+        input.suggest = { [engine] prefix, repo, reply in engine.suggest(prefix: prefix, repo: repo, completion: reply)
+        }
         input.search = { [engine] query, repo, reply in engine.search(query, repo: repo, completion: reply) }
         input.replacePrefix = { [weak self] prompt, count in self?.applyLibrary(prompt, deleting: count) ?? false }
-        input.feedback = { [engine] prompt, event, repo, text in engine.record(prompt, event: event, repo: repo, text: text) }
+        input.feedback = { [engine] prompt, event, repo, text in
+            engine.record(prompt, event: event, repo: repo, text: text)
+        }
         input.libraryVisible = { [weak self] in self?.hud.isLibraryVisible == true }
         input.suggestionChanged = { [weak self] in
             guard let self else { return }
-            guard let target = self.target, self.input.isTracking(target) else { self.hud.hide(); return }
+            guard let target = self.target, self.input.isTracking(target) else {
+                self.hud.hide()
+                return
+            }
             self.render()
         }
-        observer = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
-                                                                    object: nil, queue: .main) { [weak self] _ in
-            self?.destinationChanged()
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.destinationChanged() }
         }
-        let ticker = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in self?.update() }
+        let ticker = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.update() }
+        }
         RunLoop.main.add(ticker, forMode: .common)
         timer = ticker
         update()
+        if !UserDefaults.standard.bool(forKey: "PromptTab.permissionGuideShown") {
+            UserDefaults.standard.set(true, forKey: "PromptTab.permissionGuideShown")
+            if !AXIsProcessTrusted() || !CGPreflightListenEventAccess() {
+                DispatchQueue.main.async { [weak self] in self?.permissionGuide() }
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        input.stopListening()
+        injector.restoreClipboard()
+        engine.stop()
         processObserver?.cancel()
         observeFocus(of: nil)
         if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 
     private func update() {
-        input.startIfPermitted()
-        observeFocus(of: detector.watchedApplication()?.processIdentifier)
-        let current = detector.current()
+        if !paused { input.startIfPermitted() }
+        observeFocus(of: paused ? nil : detector.watchedApplication()?.processIdentifier)
+        let current = paused ? nil : detector.current()
         if current?.repo != target?.repo {
             brief = nil
             nextFetch = .distantPast
@@ -126,9 +155,14 @@ private final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func render() {
-        guard let target else { hud.hide(); return }
-        hud.show(brief, continuation: input.continuation(for: target),
-                 library: input.libraryList(for: target), on: target.frame, pasteEnabled: target.acceptsPaste, mode: input.mode)
+        guard let target else {
+            hud.hide()
+            return
+        }
+        hud.show(
+            brief, continuation: input.continuation(for: target),
+            library: input.libraryList(for: target), on: target.frame, pasteEnabled: target.acceptsPaste,
+            mode: input.mode)
     }
 
     private func destinationChanged() {
@@ -137,8 +171,9 @@ private final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func makeProcessObserver(_ session: TTYSession) -> DispatchSourceProcess {
-        let observer = DispatchSource.makeProcessSource(identifier: pid_t(session.processGroup),
-                                                        eventMask: [.exit, .exec], queue: .main)
+        let observer = DispatchSource.makeProcessSource(
+            identifier: pid_t(session.processGroup),
+            eventMask: [.exit, .exec], queue: .main)
         observer.setEventHandler { [weak self] in self?.update() }
         observer.resume()
         return observer
@@ -146,34 +181,45 @@ private final class AppController: NSObject, NSApplicationDelegate {
 
     private func observeFocus(of pid: pid_t?) {
         guard observedPID != pid else { return }
-        if let focusObserver {
+        let notifications = [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification]
+        if let focusObserver, let observedPID {
+            let app = AXUIElementCreateApplication(observedPID)
+            for notification in notifications {
+                AXObserverRemoveNotification(focusObserver, app, notification as CFString)
+            }
             CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(focusObserver), .commonModes)
         }
         focusObserver = nil
-        observedPID = pid
+        focusContext?.release()
+        focusContext = nil
+        observedPID = nil
         guard let pid else { return }
+
         var pending: AXObserver?
-        let result = AXObserverCreate(pid, { _, _, _, context in
-            guard let context else { return }
-            Unmanaged<AppController>.fromOpaque(context).takeUnretainedValue().destinationChanged()
-        }, &pending)
+        let result = AXObserverCreate(
+            pid,
+            { _, _, _, context in
+                guard let context else { return }
+                MainActor.assumeIsolated {
+                    Unmanaged<FocusContext>.fromOpaque(context).takeUnretainedValue().controller?.destinationChanged()
+                }
+            }, &pending)
         guard result == .success, let pending else { return }
         let app = AXUIElementCreateApplication(pid)
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        for notification in [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification] {
-            AXObserverAddNotification(pending, app, notification as CFString, context)
+        let context = Unmanaged.passRetained(FocusContext(self))
+        for notification in notifications {
+            AXObserverAddNotification(pending, app, notification as CFString, context.toOpaque())
         }
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(pending), .commonModes)
+        focusContext = context
         focusObserver = pending
+        observedPID = pid
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(pending), .commonModes)
     }
 
     private func applyDraft(suffix: String?) -> Bool {
         guard hud.isVisible, suffix == hud.visibleContinuation, let draft = suffix ?? hud.selectedPrompt,
-              let target, target.acceptsPaste else { return false }
-        guard let initial = detector.current(), initial.acceptsPaste, initial.sameDestination(as: target) else {
-            hud.hide()
-            return false
-        }
+            let target, target.acceptsPaste
+        else { return false }
         return injector.insert(draft, into: target.pid) {
             guard let fresh = self.detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target) else {
                 self.hud.hide()
@@ -204,6 +250,63 @@ private final class AppController: NSObject, NSApplicationDelegate {
         render()
     }
 
+    @objc private func togglePause() {
+        paused.toggle()
+        UserDefaults.standard.set(paused, forKey: "PromptTab.paused")
+        if paused { input.stopListening() }
+        update()
+    }
+
+    @objc private func permissionGuide() {
+        let alert = NSAlert()
+        alert.messageText = "Set up Prompt Tab"
+        alert.informativeText =
+            "Accessibility lets Prompt Tab identify the active AI input and paste drafts. Input Monitoring lets it detect typing and shortcuts. Restart Prompt Tab after granting access if macOS asks."
+        var actions: [() -> Void] = []
+        if !AXIsProcessTrusted() {
+            alert.addButton(withTitle: "Open Accessibility")
+            actions.append { self.accessibilityHelp() }
+        }
+        if !CGPreflightListenEventAccess() {
+            alert.addButton(withTitle: "Open Input Monitoring")
+            actions.append { self.inputMonitoringHelp() }
+        }
+        alert.addButton(withTitle: actions.isEmpty ? "Done" : "Later")
+        NSApp.activate(ignoringOtherApps: true)
+        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
+        if actions.indices.contains(index) { actions[index]() }
+    }
+
+    @objc private func openConfiguration() {
+        let file = ShellConfig.file
+        do {
+            guard ShellConfig.hasSafeConfigPath(file) else { throw CocoaError(.fileReadNoPermission) }
+            try FileManager.default.createDirectory(
+                at: ShellConfig.support, withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700])
+            let descriptor = open(file.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+            if descriptor >= 0 {
+                let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+                let example =
+                    Bundle.main.url(forResource: "config.example", withExtension: "json")
+                    .flatMap { try? Data(contentsOf: $0) } ?? Data("{}\n".utf8)
+                try handle.write(contentsOf: example)
+                try handle.close()
+            } else if errno != EEXIST {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            let attributes = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
+                ShellConfig.hasSafeConfigPath(file), NSWorkspace.shared.open(file)
+            else { throw CocoaError(.fileReadUnknown) }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Unable to open Prompt Tab configuration"
+            alert.informativeText = file.path
+            alert.runModal()
+        }
+    }
+
     @objc private func accessibilityHelp() {
         let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(options)
@@ -224,18 +327,33 @@ private final class AppController: NSObject, NSApplicationDelegate {
 extension AppController: NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        menu.autoenablesItems = false
         func add(_ title: String, action: Selector? = nil) {
             let item = NSMenuItem(title: title, action: action, keyEquivalent: "")
             item.target = self
             item.isEnabled = action != nil
             menu.addItem(item)
         }
-        add(input.mode == .coexist ? "Use Tab (exclusive)" : "Use ⌥Tab (coexistence)", action: #selector(toggleShortcut))
-        if !AXIsProcessTrusted() { add("Grant Accessibility", action: #selector(accessibilityHelp)) }
-        if !CGPreflightListenEventAccess() { add("Grant Input Monitoring", action: #selector(inputMonitoringHelp)) }
-        if AXIsProcessTrusted(), CGPreflightListenEventAccess(), !input.isListening { add("Keyboard shortcut unavailable") }
+        add(
+            input.mode == .coexist ? "Use Tab (exclusive)" : "Use ⌥Tab (coexistence)", action: #selector(toggleShortcut)
+        )
+        add(paused ? "Resume Prompt Tab" : "Pause Prompt Tab", action: #selector(togglePause))
+        add("Open Configuration…", action: #selector(openConfiguration))
+        menu.addItem(.separator())
+        let axAllowed = AXIsProcessTrusted()
+        let inputAllowed = CGPreflightListenEventAccess()
+        add(
+            axAllowed ? "Accessibility ✓" : "Grant Accessibility…",
+            action: axAllowed ? nil : #selector(accessibilityHelp))
+        add(
+            inputAllowed ? "Input Monitoring ✓" : "Grant Input Monitoring…",
+            action: inputAllowed ? nil : #selector(inputMonitoringHelp))
+        add("Permission Setup…", action: #selector(permissionGuide))
+        if !paused, axAllowed, inputAllowed, !input.isListening { add("Keyboard shortcut unavailable") }
         if let lastError { add(lastError) }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit Prompt Tab", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = menu.addItem(
+            withTitle: "Quit Prompt Tab", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
     }
 }
