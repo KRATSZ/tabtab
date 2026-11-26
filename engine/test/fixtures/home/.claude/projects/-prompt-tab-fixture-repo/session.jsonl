@@ -1,5 +1,5 @@
-{"type":"user","message":{"role":"user","content":"first message"}}
+{"cwd":"/prompt-tab-fixture/repo","type":"user","message":{"role":"user","content":"first message"}}
 broken json
 {"type":"tool","message":{"content":"ignore this"}}
-{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","text":"internal"},{"type":"text","text":"Ready to continue"}]}}
-{"type":"user","message":{"content":"Finish the tests"}}
+{"cwd":"/prompt-tab-fixture/repo","type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","text":"internal"},{"type":"text","text":"Ready to continue"}]}}
+{"cwd":"/prompt-tab-fixture/repo","type":"user","message":{"content":"Finish the tests"}}

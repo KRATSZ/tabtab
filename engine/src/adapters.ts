@@ -11,7 +11,7 @@ export interface ContextAdapter {
 }
 
 const logLimit = 512 * 1024;
-const isEnv = (path: string) => path.split(sep).some(part => part.startsWith(".env"));
+const isEnv = (path: string) => path.split(sep).some(part => part.toLowerCase().startsWith(".env"));
 
 export async function readPart(path: string, limit: number, tail = false): Promise<string> {
   if (isEnv(path)) return "";
@@ -20,7 +20,7 @@ export async function readPart(path: string, limit: number, tail = false): Promi
     const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = await handle.stat();
-      if (!stat.isFile()) return "";
+      if (!stat.isFile() || stat.nlink !== 1) return "";
       const start = tail ? Math.max(0, stat.size - limit) : 0;
       const buffer = Buffer.alloc(Math.min(limit, stat.size));
       const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
@@ -39,7 +39,7 @@ async function* sessionFiles(root: string, depth: number): AsyncGenerator<string
   try {
     if (isEnv(root) || !(await lstat(root)).isDirectory() || isEnv(await realpath(root))) return;
     for (const entry of await readdir(root, { withFileTypes: true })) {
-      if (entry.name.startsWith(".env")) continue;
+      if (entry.name.toLowerCase().startsWith(".env")) continue;
       const path = join(root, entry.name);
       if (entry.isDirectory() && depth > 0) yield* sessionFiles(path, depth - 1);
       if (entry.isFile() && entry.name.endsWith(".jsonl")) yield path;
@@ -67,8 +67,7 @@ function records(source: string): Row[] {
   });
 }
 
-const transcriptScrubber = new SecretScrubber();
-function message(role: unknown, content: unknown): string[] {
+function message(scrubber: SecretScrubber, role: unknown, content: unknown): string[] {
   if (role !== "user" && role !== "assistant") return [];
   const text = typeof content === "string" ? content : Array.isArray(content)
     ? content.flatMap(part => {
@@ -77,24 +76,24 @@ function message(role: unknown, content: unknown): string[] {
           ? [block.text] : [];
       }).join("\n")
     : "";
-  return text.trim() ? [role + ": " + transcriptScrubber.scrub(text.trim()).slice(0, 700)] : [];
+  return text.trim() ? [role + ": " + scrubber.scrub(text.trim()).slice(0, 700)] : [];
 }
 
 const pathspec = [
-  ".", ":(exclude,glob).env*", ":(exclude,glob).env*/**",
-  ":(exclude,glob)**/.env*", ":(exclude,glob)**/.env*/**",
+  ".", ":(exclude,glob,icase).env*", ":(exclude,glob,icase).env*/**",
+  ":(exclude,glob,icase)**/.env*", ":(exclude,glob,icase)**/.env*/**",
 ];
 const gitEnvironment = { ...process.env };
 for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE", "API_KEY"]) {
   delete gitEnvironment[key];
 }
 
-async function git(repo: string, args: string[]): Promise<string> {
-  if (isEnv(repo)) return "";
+async function gitOutput(repo: string, args: string[], overrides: string[] = []) {
+  if (isEnv(repo) || isEnv(await realpath(repo).catch(() => repo))) return;
   try {
-    const child = Bun.spawn(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", repo, ...args],
+    const child = Bun.spawn(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", ...overrides, "-C", repo, ...args],
       { env: gitEnvironment, stdout: "pipe", stderr: "ignore", stdin: "ignore" });
-    const timer = setTimeout(() => child.kill(), 5_000);
+    const timer = setTimeout(() => child.kill(9), 5_000);
     try {
       const reader = child.stdout.getReader();
       const decoder = new TextDecoder();
@@ -104,43 +103,58 @@ async function git(repo: string, args: string[]): Promise<string> {
         const { done, value } = await reader.read();
         if (done) break;
         bytes += value.length;
-        output += decoder.decode(value, { stream: true });
-        if (bytes >= 64 * 1024) {
-          child.kill();
+        if (bytes > 64 * 1024) {
+          child.kill(9);
           await reader.cancel();
-          return output.slice(0, 64 * 1024);
+          return { code: -1, output };
         }
+        output += decoder.decode(value, { stream: true });
       }
-      return await child.exited === 0 ? output + decoder.decode() : "";
+      return { code: await child.exited, output: output + decoder.decode() };
     } finally {
       clearTimeout(timer);
     }
   } catch {
-    return "";
+    return;
   }
+}
+
+async function git(repo: string, args: string[], overrides?: string[]) {
+  const result = await gitOutput(repo, args, overrides);
+  return result?.code === 0 ? result.output : "";
+}
+
+async function withoutGitFilters(repo: string) {
+  const config = await gitOutput(repo, ["config", "--null", "--name-only", "--get-regexp", String.raw`^filter\..*\.(clean|process|required)$`]);
+  if (!config || (config.code !== 0 && config.code !== 1)) return;
+  return config.output.split("\0").filter(Boolean).flatMap(key => ["-c", key + (key.endsWith(".required") ? "=false" : "=")]);
 }
 
 export class GitAdapter implements ContextAdapter {
   id = "git";
+  constructor(private scrubber = new SecretScrubber()) {}
   watchPaths(repo: string) { return [join(repo, ".git"), join(repo, ".git/index")]; }
   async collect(repo: string): Promise<ContextChunk> {
+    const overrides = await withoutGitFilters(repo);
+    const worktree = (args: string[]) => overrides ? git(repo, args, overrides) : "";
     const [branch, status, diff, staged] = await Promise.all([
       git(repo, ["branch", "--show-current"]),
-      git(repo, ["status", "--porcelain", "--no-renames", "--untracked-files=all", "--", ...pathspec]),
-      git(repo, ["diff", "--stat", "--no-renames", "--no-ext-diff", "--no-textconv", "--", ...pathspec]),
+      worktree(["status", "--porcelain", "--no-renames", "--untracked-files=all", "--", ...pathspec]),
+      worktree(["diff", "--stat", "--no-renames", "--no-ext-diff", "--no-textconv", "--", ...pathspec]),
       git(repo, ["diff", "--cached", "--stat", "--no-renames", "--no-ext-diff", "--no-textconv", "--", ...pathspec]),
     ]);
     return { id: this.id, text: [
       "branch: " + (branch.trim() || "(detached or unavailable)"),
-      "status:\n" + status.trimEnd().slice(0, 1800),
-      "diff --stat:\n" + diff.trim().slice(0, 1000),
-      "staged diff --stat:\n" + staged.trim().slice(0, 1000),
+      "status:\n" + this.scrubber.scrub(status).trimEnd().slice(0, 1800),
+      "diff --stat:\n" + this.scrubber.scrub(diff).trim().slice(0, 1000),
+      "staged diff --stat:\n" + this.scrubber.scrub(staged).trim().slice(0, 1000),
     ].join("\n") };
   }
   async fingerprint(repo: string) {
+    const overrides = await withoutGitFilters(repo);
     const [head, ref, status, index] = await Promise.all([
       git(repo, ["rev-parse", "HEAD"]), git(repo, ["symbolic-ref", "-q", "HEAD"]),
-      git(repo, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...pathspec]),
+      overrides ? git(repo, ["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--", ...pathspec], overrides) : "",
       git(repo, ["rev-parse", "--git-path", "index"]),
     ]);
     const changes = await Promise.all(status.split("\0").filter(row => row.length > 3).map(async row => {
@@ -159,48 +173,69 @@ async function pathStamp(path: string): Promise<string> {
   } catch { return ""; }
 }
 
+function sessionDirectory(value: unknown): string | undefined {
+  return typeof value === "string" && isAbsolute(value) && !value.includes("\0") && !isEnv(value) ? value : undefined;
+}
+
+function repoMatcher(repo: string) {
+  const matches = new Map<string, Promise<boolean>>();
+  return (cwd: string) => {
+    const result = matches.get(cwd) ?? belongsToRepo(cwd, repo);
+    matches.set(cwd, result);
+    return result;
+  };
+}
+
 export class ClaudeCodeAdapter implements ContextAdapter {
   id = "claude";
-  constructor(private home: string, private count = 8) {}
+  constructor(private home: string, private count = 8, private scrubber = new SecretScrubber()) {}
   watchPaths(repo: string) { return [join(this.home, ".claude/projects", repo.replaceAll("/", "-"))]; }
   async collect(repo: string) {
-    const [latest] = await recentFiles(this.watchPaths(repo)[0], 0);
-    const rows = latest ? records(await readPart(latest.path, logLimit, true)) : [];
-    const text = rows.flatMap(row => {
-      if (row.type !== "user" && row.type !== "assistant") return [];
-      const payload = object(row.message);
-      return message(payload.role ?? row.type, payload.content);
-    });
-    return { id: this.id, text: text.slice(-this.count).join("\n") };
+    const matches = repoMatcher(repo);
+    for (const file of await recentFiles(this.watchPaths(repo)[0], 0)) {
+      const text: string[] = [];
+      for (const row of records(await readPart(file.path, logLimit, true))) {
+        if (row.type !== "user" && row.type !== "assistant") continue;
+        const cwd = sessionDirectory(row.cwd);
+        if (!cwd || !await matches(cwd)) continue;
+        const payload = object(row.message);
+        text.push(...message(this.scrubber, payload.role ?? row.type, payload.content));
+      }
+      if (text.length) return { id: this.id, text: text.slice(-this.count).join("\n") };
+    }
+    return { id: this.id, text: "" };
   }
 }
 
 export class CodexAdapter implements ContextAdapter {
   id = "codex";
-  constructor(private home: string, private count = 8) {}
+  constructor(private home: string, private count = 8, private scrubber = new SecretScrubber()) {}
   watchPaths() { return [join(this.home, ".codex/sessions")]; }
   async collect(repo: string) {
+    const matches = repoMatcher(repo);
     for (const { path } of await recentFiles(this.watchPaths()[0], 3)) {
       if (!basename(path).startsWith("rollout-")) continue;
-      const header = records(await readPart(path, 128 * 1024));
-      const cwd = header.flatMap(row => row.type === "session_meta" || row.type === "turn_context"
-        ? [object(row.payload).cwd, row.cwd] : [row.cwd])
-        .find((value): value is string => typeof value === "string" && isAbsolute(value) && !value.includes("\0"));
-      if (!cwd || !await belongsToRepo(cwd, repo)) continue;
-      const rows = records(await readPart(path, logLimit, true));
-      const messages = rows.flatMap(row => {
+      const source = await readPart(path, logLimit, true);
+      const messages: string[] = [];
+      const fallback: string[] = [];
+      let scoped = false;
+      // A truncated tail may start in a different turn from the original session.
+      for (const row of records(source)) {
         const payload = object(row.payload);
-        return row.type === "response_item" && payload.type === "message"
-          ? message(payload.role, payload.content) : [];
-      });
-      const fallback = messages.length ? messages : rows.flatMap(row => {
-        const payload = object(row.payload);
-        if (row.type !== "event_msg") return [];
-        if (payload.type === "user_message") return message("user", payload.message);
-        if (payload.type === "agent_message") return message("assistant", payload.message);
-        return [];
-      });
-      return { id: this.id, text: fallback.slice(-this.count).join("\n") };
+        if (row.type === "session_meta" || row.type === "turn_context" || row.cwd !== undefined) {
+          const cwd = sessionDirectory(payload.cwd ?? row.cwd);
+          scoped = cwd !== undefined && await matches(cwd);
+        }
+        if (!scoped) continue;
+        if (row.type === "response_item" && payload.type === "message") {
+          messages.push(...message(this.scrubber, payload.role, payload.content));
+        } else if (row.type === "event_msg") {
+          if (payload.type === "user_message") fallback.push(...message(this.scrubber, "user", payload.message));
+          if (payload.type === "agent_message") fallback.push(...message(this.scrubber, "assistant", payload.message));
+        }
+      }
+      const text = messages.length ? messages : fallback;
+      if (text.length) return { id: this.id, text: text.slice(-this.count).join("\n") };
     }
     return { id: this.id, text: "" };
   }
@@ -220,10 +255,11 @@ async function belongsToRepo(cwd: string, repo: string) {
 
 export class ProgressAdapter implements ContextAdapter {
   id = "progress";
+  constructor(private scrubber = new SecretScrubber()) {}
   watchPaths(repo: string) { return ["progress.md", "TODO.md"].map(name => join(repo, name)); }
   async collect(repo: string): Promise<ContextChunk> {
     const [progress, todo] = await Promise.all(this.watchPaths(repo).map(async path =>
-      transcriptScrubber.scrub(await readPart(path, 16_384)).slice(0, 4096)));
+      this.scrubber.scrub(await readPart(path, 16_384)).slice(0, 4096)));
     const tasks = todo.split("\n").flatMap(line => {
       const match = line.match(/^\s*(?:[-*+] |\d+\. )(?!\[[xX]\])(?:\[ \]\s*)?(\S.*)$/);
       return match ? [match[1].trim().slice(0, 250)] : [];

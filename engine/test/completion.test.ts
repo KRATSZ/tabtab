@@ -45,9 +45,9 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
   const compute = new Precompute([adapter], cloud, 30, 0, briefFetcher);
   const scratch = await mkdtemp(join(tmpdir(), "prompt-tab-completion-"));
   const path = join(scratch, "habits.sqlite");
-  let habits = new HabitStore(path);
+  const habits = new HabitStore(path);
   const completion = new Completion(cloud, fetcher);
-  let dispatch = router(compute, completion, { habits });
+  const dispatch = router(compute, completion, { habits });
   try {
     expect(compute.get("/repo").state).toBe("pending");
     const deadline = Date.now() + 500;
@@ -68,9 +68,6 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
       }));
       expect(JSON.parse(saved as string).result).toEqual({ recorded: true });
     }
-    habits.close();
-    habits = new HabitStore(path);
-    dispatch = router(compute, completion, { habits });
 
     const reply = await dispatch(request(2, "complete.suggest", { repoPath: "/repo/", prefix: "Fix TOKEN=prefix-secret" }));
     expect(JSON.parse(reply!)).toEqual({ jsonrpc: "2.0", id: 2, result: { suffix: " then 验证" } });

@@ -45,3 +45,42 @@ test("Unix socket exchanges fragmented and batched newline frames, with mode 060
     await rm(scratch, { recursive: true, force: true });
   }
 });
+
+test("invalid UTF-8, non-finite IDs and oversized frames do not affect healthy clients", async () => {
+  const scratch = await mkdtemp(join(import.meta.dir, ".rpc-"));
+  const path = relative(process.cwd(), join(scratch, "e.sock"));
+  const compute = new Precompute([], {}, 10, 0);
+  const server = await serve(path, router(compute));
+  function exchange(wire: string | Buffer) {
+    return new Promise<string>((resolve, reject) => {
+      const socket = createConnection(path);
+      let buffer = "";
+      socket.on("connect", () => socket.write(wire));
+      socket.on("data", chunk => {
+        buffer += chunk.toString("utf8");
+        if (buffer.includes("\n")) socket.destroy();
+      });
+      socket.on("error", error => {
+        if ((error as NodeJS.ErrnoException).code !== "ECONNRESET") reject(error);
+      });
+      socket.on("close", () => resolve(buffer));
+      socket.setTimeout(2_000, () => socket.destroy(new Error("Fixture socket timed out")));
+    });
+  }
+  try {
+    const nonFinite = await exchange('{"jsonrpc":"2.0","id":1e999,"method":"health"}\n');
+    expect(JSON.parse(nonFinite).error?.code).toBe(-32600);
+    const invalid = await exchange(Buffer.concat([
+      Buffer.from('{"jsonrpc":"2.0","id":"'), Buffer.from([0xff]), Buffer.from('","method":"health"}\n'),
+    ]));
+    expect(JSON.parse(invalid).error?.code).toBe(-32700);
+    for (const ending of ["", "\n"]) {
+      expect(await exchange("x".repeat(512 * 1024 + 1) + ending)).toBe("");
+    }
+    expect(JSON.parse(await exchange('{"jsonrpc":"2.0","id":1,"method":"health"}\n')).result.ok).toBe(true);
+  } finally {
+    await server.close();
+    compute.close();
+    await rm(scratch, { recursive: true, force: true });
+  }
+});

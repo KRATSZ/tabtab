@@ -1,0 +1,136 @@
+import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { mkdtemp, mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { startMock } from "./mock-server";
+import { createConnection } from "node:net";
+
+async function eventually<T>(action: () => Promise<T | undefined>): Promise<T> {
+  const deadline = performance.now() + 4_000;
+  do {
+    const result = await action();
+    if (result !== undefined) return result;
+    await Bun.sleep(15);
+  } while (performance.now() < deadline);
+  throw new Error("Fixture did not become ready");
+}
+
+async function withEngine(run: (fixture: {
+  home: string; support: string; socket: string;
+  launch: (monitored?: boolean) => ReturnType<typeof launch>;
+  rpc: (method: string, params?: object) => Promise<any>;
+  mock: ReturnType<typeof startMock>;
+}) => Promise<void>) {
+  const home = await mkdtemp(join(tmpdir(), "pt-"));
+  const support = join(home, "Library/Application Support/PromptTab");
+  const socket = join(support, "engine.sock");
+  const mock = startMock();
+  const children: ReturnType<typeof launch>[] = [];
+  function launch(monitored = false) {
+    const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../src/index.ts"),
+      ...(monitored ? ["--parent-stdin"] : [])], {
+      env: { ...process.env, HOME: home, BASE_URL: mock.baseURL, API_KEY: "fixture-known-key",
+        MODEL: "fixture-brief-model", COMPLETION_MODEL: "fixture-continuation-model" },
+      stdin: "pipe", stdout: "pipe", stderr: "pipe",
+    });
+    children.push(child);
+    return child;
+  }
+  function rpc(method: string, params?: object) {
+    return new Promise<any>((resolve, reject) => {
+      const client = createConnection(socket);
+      let buffer = "";
+      client.setTimeout(3_000, () => { client.destroy(); reject(new Error("RPC timed out")); });
+      client.once("error", reject);
+      client.once("end", () => reject(new Error("RPC ended early")));
+      client.once("connect", () => client.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) + "\n"));
+      client.on("data", chunk => {
+        buffer += chunk.toString();
+        if (buffer.endsWith("\n")) {
+          client.destroy();
+          try { resolve(JSON.parse(buffer)); } catch (error) { reject(error); }
+        }
+      });
+    });
+  }
+  try {
+    await mkdir(support, { recursive: true });
+    await run({ home, support, socket, launch, rpc, mock });
+  } finally {
+    for (const child of children) child.kill(9);
+    await Promise.all(children.map(child => child.exited));
+    mock.server.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+}
+
+const ready = (rpc: (method: string, params?: object) => Promise<any>) =>
+  eventually(async () => (await rpc("health").catch(() => undefined))?.result?.ok || undefined);
+
+test("real engine falls back if SQLite is corrupt or exclusively locked after startup", async () => {
+  await withEngine(async ({ support, launch, rpc }) => {
+    const path = join(support, "habits.sqlite");
+    await writeFile(path, "invalid SQLite fixture", { mode: 0o600 });
+    const first = launch();
+    await ready(rpc);
+    expect(await Bun.file(path).text()).toBe("invalid SQLite fixture");
+    first.kill();
+    await first.exited;
+    await rm(path);
+    launch();
+    await ready(rpc);
+    const lock = new Database(path);
+    try {
+      lock.exec("BEGIN EXCLUSIVE");
+      const params = { repoPath: "/fixture" };
+      const started = performance.now();
+      expect((await rpc("library.search", { ...params, trigger: "/", query: "" })).result).toEqual({ entries: [] });
+      expect((await rpc("complete.suggest", { ...params, prefix: "Continue" })).result).toEqual({ suffix: " then verify ✅" });
+      expect((await rpc("feedback.record", { ...params, source: "template", id: "example", event: "adopted" })).result)
+        .toEqual({ recorded: true });
+      expect(performance.now() - started).toBeLessThan(600);
+    } finally { lock.close(); }
+  });
+}, 10_000);
+
+test("owned engine exits when the parent pipe closes and removes its socket", async () => {
+  await withEngine(async ({ launch, rpc, socket }) => {
+    const child = launch(true);
+    await ready(rpc);
+    child.stdin.end();
+    const exited = await eventually(async () => child.exitCode ?? undefined);
+    expect(exited).toBe(0);
+    expect(await stat(socket).catch(() => undefined)).toBeUndefined();
+  });
+}, 8_000);
+
+test("real HTTP mock drives brief and continuation success, fallbacks and streaming timeout", async () => {
+  await withEngine(async ({ home, launch, rpc, mock }) => {
+    launch();
+    await ready(rpc);
+    for (const mode of ["normal", "fixture-http-error", "fixture-invalid-json"]) {
+      const repoPath = join(home, mode);
+      await mkdir(repoPath);
+      await writeFile(join(repoPath, "progress.md"), mode + "\nPASSWORD=fixture-context-secret\nfixture-known-key\n");
+      const get = () => rpc("context.get", { repoPath });
+      expect((await get()).result.state).toBe("pending");
+      const brief = await eventually(async () => (await get()).result.brief);
+      expect(brief.status_line.includes("Mock brief ready")).toBe(mode === "normal");
+      const result = await rpc("complete.suggest", { repoPath, prefix: mode + " apiKey='tiny-input-fixture'" });
+      expect(result.result.suffix).toBe(mode === "normal" ? " then verify ✅" : "");
+    }
+    const started = performance.now();
+    const timedOut = await rpc("complete.suggest", { repoPath: home, prefix: "fixture-slow" });
+    expect(timedOut.result.suffix).toBe("");
+    expect(performance.now() - started).toBeWithin(1_350, 2_200);
+    expect(mock.requests.map(request => request.model)).toEqual([
+      "fixture-brief-model", "fixture-continuation-model", "fixture-brief-model", "fixture-continuation-model",
+      "fixture-brief-model", "fixture-continuation-model", "fixture-continuation-model",
+    ]);
+    const payloads = JSON.stringify(mock.requests);
+    for (const privateText of ["fixture-context-secret", "fixture-known-key", "tiny-input-fixture"]) {
+      expect(payloads).not.toContain(privateText);
+    }
+  });
+}, 10_000);

@@ -155,12 +155,12 @@ export class PromptLibrary {
             }
             next.set(file, { stamp, ...entry });
           } catch {
-            this.warn(`Prompt Tab skipped invalid ${source} entry: ${JSON.stringify(child.name)}`);
+            this.warn(`Prompt Tab skipped an invalid ${source} entry`);
             next.set(file, { stamp });
           }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT")
-            this.warn(`Prompt Tab could not read ${source} entry: ${JSON.stringify(child.name)}`);
+            this.warn(`Prompt Tab could not read a ${source} entry`);
         }
       }
       root.entries = next;

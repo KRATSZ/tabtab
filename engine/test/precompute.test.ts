@@ -93,3 +93,23 @@ test("BYOK request scrubs context and validates JSON limits", async () => {
     expect(Buffer.byteLength(result.brief.compact_brief)).toBe(300);
   } finally { compute.close(); }
 });
+
+test("warming and refreshing one repository preserves the other repository's cached brief", async () => {
+  const tasks = new Map([["/work/one", "First repo"], ["/work/two", "Second repo"]]);
+  const adapter: ContextAdapter = {
+    id: "progress", watchPaths: () => [],
+    async collect(repo) { return { id: this.id, text: "", tasks: [tasks.get(repo)!] }; },
+  };
+  const compute = new Precompute([adapter], {}, 5, 0);
+  try {
+    for (const repo of tasks.keys()) {
+      expect(compute.get(repo).state).toBe("pending");
+      await until(() => compute.cachedCompactBrief(repo).includes(tasks.get(repo)!));
+    }
+    tasks.set("/work/one", "First repo refreshed");
+    compute.notifyChange("/work/one");
+    await until(() => compute.cachedCompactBrief("/work/one").includes("First repo refreshed"));
+    expect(compute.cachedCompactBrief("/work/two")).toContain("Second repo");
+    expect(compute.cachedCompactBrief("/work/two")).not.toContain("First");
+  } finally { compute.close(); }
+});

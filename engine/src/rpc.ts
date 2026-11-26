@@ -8,6 +8,10 @@ import type { Precompute } from "./precompute";
 
 const maxRequest = 512 * 1024;
 const maxPendingResponse = 4 * 1024 * 1024;
+const maxInFlight = 32;
+const maxBatch = 64;
+const parseError = JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } });
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 const record = (value: unknown): value is Record<string, unknown> =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 
@@ -28,7 +32,7 @@ export function router(precompute: Precompute, completion = new Completion(),
 
   function dispatch(request: unknown, client: AbortSignal) {
     if (!record(request) || request.jsonrpc !== "2.0" || typeof request.method !== "string"
-      || ("id" in request && request.id !== null && typeof request.id !== "string" && typeof request.id !== "number")) {
+      || ("id" in request && request.id !== null && typeof request.id !== "string" && !Number.isFinite(request.id))) {
       return error(-32600, "Invalid Request");
     }
     const { id, method, params } = request;
@@ -69,7 +73,6 @@ export function router(precompute: Precompute, completion = new Completion(),
             if (!identifier(source) || !identifier(promptId) ||
                 (event !== "adopted" && event !== "edited" && event !== "ignored") ||
                 (text !== undefined && (typeof text !== "string" || text.length > 65_536)) ||
-                (event === "edited" && typeof text !== "string") ||
                 (eventId !== undefined && !identifier(eventId))) return fail(-32602, "Invalid feedback");
             habits.record({ repoPath: repo, source, id: promptId, event, text: text as string | undefined, eventId: eventId as string | undefined });
           }
@@ -105,9 +108,9 @@ export function router(precompute: Precompute, completion = new Completion(),
 
   return (line: string, client = standalone) => {
     let request: unknown;
-    try { request = JSON.parse(line); } catch { return JSON.stringify(error(-32700, "Parse error")); }
+    try { request = JSON.parse(line); } catch { return parseError; }
     if (Array.isArray(request)) {
-      if (!request.length) return JSON.stringify(error(-32600, "Invalid Request"));
+      if (!request.length || request.length > maxBatch) return JSON.stringify(error(-32600, "Invalid Request"));
       const replies = request.map(item => dispatch(item, client));
       const encode = (values: unknown[]) => {
         const responses = values.filter(reply => reply !== undefined);
@@ -151,23 +154,52 @@ export async function serve(path: string,
       clients.delete(socket);
     });
     socket.on("error", () => socket.destroy());
-    let buffered = Buffer.alloc(0);
+    let buffer = Buffer.alloc(0);
+    let used = 0;
+    let pending = 0;
     const send = (value: string | undefined) => {
       if (value !== undefined && !socket.destroyed && socket.writable) socket.write(value + "\n");
       if (socket.writableLength > maxPendingResponse) socket.destroy();
     };
-    socket.on("data", chunk => {
-      buffered = Buffer.concat([buffered, chunk]);
-      let newline: number;
-      while ((newline = buffered.indexOf(10)) >= 0) {
-        if (newline > maxRequest) { socket.destroy(); return; }
-        const reply = dispatch(buffered.subarray(0, newline).toString("utf8"), client.signal);
-        buffered = buffered.subarray(newline + 1);
-        if (reply instanceof Promise) void reply.then(send).catch(() => socket.destroy());
-        else send(reply);
-        if (socket.destroyed) return;
+    const processLine = (frame: Buffer) => {
+      let line: string;
+      try { line = utf8.decode(frame); }
+      catch { send(parseError); return; }
+      if (pending >= maxInFlight) { socket.destroy(); return; }
+      try {
+        const reply = dispatch(line, client.signal);
+        if (reply instanceof Promise) {
+          pending++;
+          void reply.then(send).catch(() => socket.destroy()).finally(() => pending--);
+        } else send(reply);
+      } catch {
+        socket.destroy();
       }
-      if (buffered.length > maxRequest) socket.destroy();
+    };
+    socket.on("data", chunk => {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const newline = chunk.indexOf(10, offset);
+        const end = newline < 0 ? chunk.length : newline;
+        const size = used + end - offset;
+        if (size > maxRequest) { socket.destroy(); return; }
+        if (used === 0 && newline >= 0) {
+          processLine(chunk.subarray(offset, end));
+        } else {
+          if (size > buffer.length) {
+            const expanded = Buffer.allocUnsafe(Math.min(maxRequest, Math.max(4096, size, 2 * buffer.length)));
+            buffer.copy(expanded, 0, 0, used);
+            buffer = expanded;
+          }
+          chunk.copy(buffer, used, offset, end);
+          used = size;
+          if (newline < 0) return;
+          processLine(buffer.subarray(0, used));
+          used = 0;
+        }
+        if (socket.destroyed) return;
+        offset = end + 1;
+      }
     });
   });
   const oldMask = process.umask(0o177);

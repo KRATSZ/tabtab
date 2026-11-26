@@ -21,11 +21,11 @@ test("habit migrations are idempotent and secure new and existing databases", as
     store = new HabitStore(path, () => 5678);
     expect((await stat(path)).mode & 0o777).toBe(0o600);
     store.record({ source: "template", id: "daily", repoPath, event: "adopted", text: "Duplicate", eventId: "event-1" });
-    expect(store.recentExamples(repoPath)).toEqual(["Check tests"]);
+    expect(store.recentExamples(repoPath)).toEqual([]);
 
     const db = new Database(path, { readonly: true });
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 1 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
       expect(db.query("SELECT source, prompt_id, repo_hash, event, occurred_at FROM habit_events").all()).toEqual([{
         source: "template", prompt_id: "daily", event: "adopted", occurred_at: 1234,
         repo_hash: createHash("sha256").update(repoPath).digest("hex"),
@@ -65,7 +65,7 @@ test("habit weighting ranks recent local adoptions above older and remote ones a
   }
 });
 
-test("feedback text is scrubbed before truncation and only adoptions become examples", async () => {
+test("feedback text stays out of SQLite and only adoptions become in-memory examples", async () => {
   const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
   const path = join(dir, "habits.sqlite");
   const store = new HabitStore(path);
@@ -82,10 +82,10 @@ test("feedback text is scrubbed before truncation and only adoptions become exam
     const db = new Database(path, { readonly: true });
     try {
       expect(db.query("SELECT event, example_text FROM habit_events ORDER BY sequence").all()).toEqual([
-        { event: "edited", example_text: editStart + "[REDACTED]" },
-        { event: "edited", example_text: "a ".repeat(512) },
+        { event: "edited", example_text: null },
+        { event: "edited", example_text: null },
         { event: "ignored", example_text: null },
-        { event: "adopted", example_text: "[REDACTED]" },
+        { event: "adopted", example_text: null },
       ]);
     } finally { db.close(); }
     const contents = await Bun.file(path).text();
@@ -94,6 +94,29 @@ test("feedback text is scrubbed before truncation and only adoptions become exam
     expect(contents).not.toContain(repoPath);
   } finally {
     store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("version-one database migration clears existing draft bytes and preserves ranking", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
+  const path = join(dir, "habits.sqlite");
+  const oldDraft = "previous private draft marker";
+  const original = new HabitStore(path);
+  original.record({ source: "template", id: "daily", repoPath, event: "adopted" });
+  original.close();
+  const db = new Database(path);
+  db.query("UPDATE habit_events SET example_text = ?").run(oldDraft);
+  db.exec("PRAGMA user_version = 1");
+  db.close();
+  const updated = new HabitStore(path);
+  try {
+    expect(updated.recentExamples(repoPath)).toEqual([]);
+    expect(HabitStore.scoreFor(updated.scores([{ source: "template", id: "daily" }], repoPath),
+      { source: "template", id: "daily" })).toBeGreaterThan(0);
+    expect(await Bun.file(path).text()).not.toContain(oldDraft);
+  } finally {
+    updated.close();
     await rm(dir, { recursive: true, force: true });
   }
 });

@@ -5,9 +5,11 @@ const maxStreamBytes = 64 * 1024;
 const forbidden = /[\p{Cc}\u2028\u2029]/u;
 
 export class Completion {
-  private scrubber = new SecretScrubber();
+  private scrubber: SecretScrubber;
 
-  constructor(private cloud: CloudConfig = {}, private fetcher: typeof fetch = fetch) {}
+  constructor(private cloud: CloudConfig = {}, private fetcher: typeof fetch = fetch) {
+    this.scrubber = new SecretScrubber(cloud.API_KEY);
+  }
 
   async suggest(compactBrief: string, prefix: string, examples: string[], cancellation: AbortSignal): Promise<string> {
     const { API_KEY, BASE_URL = "https://api.openai.com/v1", COMPLETION_MODEL = "gpt-4o-mini" } = this.cloud;
@@ -45,7 +47,7 @@ export class Completion {
       redirect: "error",
       signal,
       body: JSON.stringify({
-        model,
+        model: scrub(model),
         max_tokens: 60,
         stream: true,
         messages: [

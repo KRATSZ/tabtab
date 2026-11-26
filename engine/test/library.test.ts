@@ -33,7 +33,10 @@ test("library loads fixture sources, parses frontmatter and skips bad entries wi
       source: "command", id: "inspect", name: "inspect", description: "Inspect the current changes", text: "/inspect",
     }]);
     expect(warnings).toHaveLength(3);
-    expect(warnings.join("\n")).not.toContain("PRIVATE_BAD");
+    expect(warnings.sort()).toEqual([
+      "Prompt Tab skipped an invalid command entry", "Prompt Tab skipped an invalid skill entry",
+      "Prompt Tab skipped an invalid template entry",
+    ]);
   } finally {
     library.close();
     habits.close();
@@ -125,7 +128,7 @@ test("library.search and feedback.record round-trip on the Unix socket and rank 
     expect((await search("check")).result.entries[0]).toMatchObject({ name: "check-4", text: "/check-4" });
     expect((await search("check", "$")).result.entries).toEqual([]);
     expect((await search("check", "!")).error.code).toBe(-32602);
-    expect((await rpc("feedback.record", { repoPath: repo, source, id, event: "edited" })).error.code).toBe(-32602);
+    expect((await rpc("feedback.record", { repoPath: repo, source, id, event: "edited" })).result).toEqual({ recorded: true });
   } finally {
     await server.close();
     compute.close();
