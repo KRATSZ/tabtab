@@ -10,7 +10,7 @@ async function until(predicate: () => boolean, timeout = 2_000) {
   expect(predicate()).toBe(true);
 }
 
-test("missing BYOK uses Git and TODO without making a network request", async () => {
+test("missing BYOK summarizes progress and suggests TODOs without making a network request", async () => {
   const git: ContextAdapter = {
     id: "git", watchPaths: () => [],
     async collect() { return { id: this.id, text: "branch: fixture\nstatus:\n M file.ts\ndiff --stat:" }; },
@@ -24,11 +24,12 @@ test("missing BYOK uses Git and TODO without making a network request", async ()
     await until(() => compute.get(repo).state === "ready");
     const result = compute.get(repo);
     if (result.state !== "ready") throw new Error("Expected a cached brief");
-    expect(result.brief.status_line).toContain("fixture · 1 changed paths");
+    expect(result.brief.status_line).toBe("fixture · 1 changed path · The shell connects to the engine.");
     expect(result.brief.next_prompts).toEqual([
       "Continue this TODO: Verify clipboard restoration", "Continue this TODO: Test reconnect",
     ]);
     expect(Buffer.byteLength(result.brief.compact_brief)).toBeLessThanOrEqual(300);
+    expect(result.brief.compact_brief).toContain("The shell connects to the engine.");
     expect(cloudCalls).toBe(0);
   } finally { compute.close(); }
 });

@@ -43,14 +43,17 @@ function localBrief(chunks: ContextChunk[]): Brief {
   const git = chunks.find(chunk => chunk.id === "git")?.text ?? "";
   const branch = git.split("\n")[0]?.replace(/^branch: /, "") || "unknown branch";
   const status = git.split("\n").slice(2).filter(line => /^[ MTADRCU?!]{2} /.test(line));
-  const tasks = chunks.find(chunk => chunk.id === "progress")?.tasks ?? [];
-  const state = status.length ? status.length + " changed paths" : "no changes reported";
+  const notes = chunks.find(chunk => chunk.id === "progress");
+  const tasks = notes?.tasks ?? [];
+  const progress = singleLine(notes?.progressLine ?? "", 140);
+  const state = status.length ? `${status.length} changed ${status.length === 1 ? "path" : "paths"}` : "no changes reported";
+  const detail = progress || (tasks[0] ? "Next: " + tasks[0] : "");
   return {
-    status_line: singleLine(branch + " · " + state + (tasks[0] ? " · Next: " + tasks[0] : ""), 250),
+    status_line: singleLine([branch, state, detail].filter(Boolean).join(" · "), 250),
     next_prompts: tasks.length ? tasks.map(task => singleLine("Continue this TODO: " + task, 600))
       : [status.length ? "Review the current Git changes and continue the unfinished work."
         : "Review the project's current state and identify the next small task."],
-    compact_brief: compact([branch, state, ...tasks].join(" · ")),
+    compact_brief: compact([branch, state, progress, ...tasks].filter(Boolean).join(" · ")),
   };
 }
 
@@ -161,6 +164,7 @@ export class Precompute {
         id: result.value.id,
         text: this.scrubber.scrub(result.value.text),
         tasks: result.value.tasks?.map(task => this.scrubber.scrub(task)),
+        progressLine: result.value.progressLine && this.scrubber.scrub(result.value.progressLine),
       }] : []);
       const brief = await this.cloudBrief(chunks).catch(() => undefined) ?? localBrief(chunks);
       if (!this.closed && (generation === entry.generation || !entry.brief)) entry.brief = brief;

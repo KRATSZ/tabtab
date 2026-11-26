@@ -3,7 +3,7 @@ import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { SecretScrubber } from "./scrubber";
 
-export interface ContextChunk { id: string; text: string; tasks?: string[] }
+export interface ContextChunk { id: string; text: string; tasks?: string[]; progressLine?: string }
 export interface ContextAdapter {
   id: string;
   collect(repoPath: string): Promise<ContextChunk>;
@@ -264,7 +264,10 @@ export class ProgressAdapter implements ContextAdapter {
       const match = line.match(/^\s*(?:[-*+] |\d+\. )(?!\[[xX]\])(?:\[ \]\s*)?(\S.*)$/);
       return match ? [match[1].trim().slice(0, 250)] : [];
     }).slice(0, 3);
-    return { id: this.id, text: [progress.trim(), todo.trim()].filter(Boolean).join("\n"), tasks };
+    const progressLine = progress.split("\n").map(line => line.trim())
+      .find(line => line && !/^(?:#|---+$|```|~~~)/.test(line))
+      ?.replace(/^(?:[-*+] |\d+\. )(?:\[[ xX]\]\s*)?/, "");
+    return { id: this.id, text: [progress.trim(), todo.trim()].filter(Boolean).join("\n"), tasks, progressLine };
   }
 }
 
