@@ -1,5 +1,6 @@
 .build/
 .build-tmp/
+/.dsh/
 /build/
 /shell/.swiftpm/
 node_modules/
