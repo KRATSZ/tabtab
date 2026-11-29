@@ -32,7 +32,7 @@ flowchart LR
     Shell --> Paste[EventTap / 剪贴板回填]
 ```
 
-两个进程通过 `~/Library/Application Support/PromptTab/engine.sock` 通信。socket 权限为 `0600`，每条 JSON-RPC 消息以换行分隔。宿主会连接现有引擎或启动 Bun。宿主拥有的引擎崩溃后按 0.25 秒起步、最长 8 秒的退避重启，退出宿主会关闭该子进程。同属当前用户且已失效的 socket 可以重新创建。
+两个进程通过 `~/Library/Application Support/PromptTab/engine.sock` 通信。socket 权限为 `0600`，每条 JSON-RPC 消息以换行分隔。宿主会连接现有引擎或启动 Bun。宿主拥有的引擎崩溃后按 0.25 秒起步、最长 8 秒的退避重启。菜单退出、应用内 ⌘Q 和 SIGTERM 都会停止监督、关闭子进程，并清理失效的 socket。若子进程在 0.9 秒后仍未退出，宿主会强制结束它。
 
 `context.get` 立即返回 `ready` 与缓存简报，或返回 `pending` 并启动第一次计算。`context.watch` 开始监视会话、Markdown 和 Git 状态。文件变化轮询约 1.5 秒，检测后合并 3 秒的连续修改。刷新时继续使用已有缓存。简报包含 `status_line`、最多三条 `next_prompts` 和 `compact_brief`，其 UTF-8 字节上限为 300，作为常见字节级 tokenizer 的保守预算。`health` 用于连通性检测。
 
@@ -58,7 +58,7 @@ open build/PromptTab.app
 
 `make test` 运行 Bun 和 XCTest，包含真实跨进程 UDS 和本地 HTTP mock。工具链缺少 XCTest 时改用 `PromptTabSelfCheck` 执行功能自检。Makefile 默认将 `SWIFT_FLAGS` 设为 `--disable-sandbox`，可按环境覆盖。开发时可用 `make run` 从源码启动宿主，或用 `make engine` 启动独立引擎。独立引擎由启动它的终端管理。
 
-首次运行时，授权引导会在所需权限缺失时出现。菜单显示权限状态，并提供授权设置、切换 ⌥Tab / Tab、暂停、打开配置和退出。授权后若系统要求重启应用，请先从菜单退出再打开。重新构建或移动 ad-hoc 应用后，macOS 可能要求重新授权。
+首次运行时，Prompt Tab 会向 macOS 请求缺失的权限，并记录已请求状态。之后可以从菜单的 **Grant Accessibility…** 或 **Grant Input Monitoring…** 主动请求。权限不齐全时，Prompt Tab 只显示菜单栏状态，所有按键交给前台应用。授权后若系统要求重启应用，请先从菜单退出再打开。重新构建或移动 ad-hoc 应用后，macOS 可能要求重新授权，可通过菜单里的 Grant 项处理。
 
 | 权限 | 用途 |
 | --- | --- |

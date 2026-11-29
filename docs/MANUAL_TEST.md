@@ -2,7 +2,7 @@
 
 从仓库运行 `make app` 后，在 Finder 双击 `build/PromptTab.app`。准备两个有不同分支名或 `progress.md` 内容的 Git 仓库。桌面客户端只显示项目名时，在配置的 `repositories` 加入它们的根路径。用测试草稿和剪贴板样本操作。
 
-1. [ ] **授权。** 首次运行时，从权限引导打开「辅助功能」和「输入监控」。也可从菜单的 **Permission Setup…** 打开引导。在系统设置里启用 Prompt Tab。若系统要求退出并重开，照提示操作。预期菜单栏出现 Prompt Tab，菜单里的两项权限均显示 ✓。授权前，在任意应用按 Tab 都沿用应用原来的行为。
+1. [ ] **授权。** 首次运行时，Prompt Tab 会向 macOS 请求缺失的权限。也可点击菜单的 **Grant Accessibility…** 和 **Grant Input Monitoring…**。在系统设置里启用 Prompt Tab。若系统要求退出并重开，照提示操作。预期菜单栏出现 Prompt Tab，菜单里的两项权限均显示 ✓。授权前，在任意应用按 Tab 都沿用应用原来的行为。
 2. [ ] **P0 桌面切窗和回填。** 分别在 Codex 桌面端和 Cursor 打开两个仓库，在它们的项目窗口之间来回切换。每个窗口的 GhostBar 应显示对应项目的进度和建议。点选建议，聚焦 AI 输入框，再按 ⌥Tab。预期只把选中的建议贴到草稿中，焦点仍在 AI 输入框，消息未发送。在编辑器或搜索框按 ⌥Tab，确认没有回填，以及切到无关应用时 GhostBar 消失。
 3. [ ] **真实终端和安全边界。** 在 Terminal、iTerm2、Ghostty 中各用一个可确认的单标签窗口进入测试仓库，依次启动 `claude` 和 `codex`。预期 GhostBar 在前台 AI 会话出现，快捷键可以回填。在同一终端退出 AI 回到 zsh，再分别试 bash、fish 和 Vim（含插入模式）。
    分别在 ⌥Tab 和 Tab 模式检查普通 Tab、⌥Tab、↑、↓ 和 Esc。预期无 GhostBar、无回填，每个键沿用该 shell 或编辑器的原有行为。顺便验证窗口切换和 Vim 退出后仍保持正常。

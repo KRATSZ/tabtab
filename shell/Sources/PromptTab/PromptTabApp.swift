@@ -4,17 +4,28 @@ import Darwin
 
 @MainActor
 package func runPromptTab() {
+    signal(SIGTERM, SIG_IGN)
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
     let controller = AppController(config: .load())
     app.delegate = controller
-    withExtendedLifetime(controller) { app.run() }
+    let signalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+    signalSource.setEventHandler {
+        RunLoop.main.perform {
+            MainActor.assumeIsolated { app.terminate(nil) }
+        }
+    }
+    signalSource.resume()
+    withExtendedLifetime((controller, signalSource)) { app.run() }
 }
 
 @MainActor
-private final class AppController: NSObject, NSApplicationDelegate {
+final class AppController: NSObject, NSApplicationDelegate {
     private let detector: ActiveTargetDetector
     private let engine: EngineClient
+    private let permissions = InputPermissions()
+    private var permissionStatus = InputPermissions.Status(accessibility: false, inputMonitoring: false)
+    private let requestTermination: @MainActor (AppController) -> Void
     private let hud = GhostBarHUD()
     private let input = InputBridge()
     private let injector = TextInjector()
@@ -35,25 +46,36 @@ private final class AppController: NSObject, NSApplicationDelegate {
     private var brief: Brief?
     private var fetching = false
     private var nextFetch = Date.distantPast
-    private var lastError: String?
+    private var terminating = false
+    private var engineStatus = "Connecting to engine…"
+    private var engineFailed = false
+    private var configurationError: String?
+    private var statusSymbol: String?
 
-    init(config: ShellConfig) {
+    init(
+        config: ShellConfig, engine: EngineClient? = nil,
+        requestTermination: @escaping @MainActor (AppController) -> Void = { _ in NSApp.terminate(nil) }
+    ) {
         detector = ActiveTargetDetector(config: config)
-        engine = EngineClient(config: config)
+        self.engine = engine ?? EngineClient(config: config)
+        self.requestTermination = requestTermination
         super.init()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        guard !terminating else { return }
+        NSApp.mainMenu = makeMainMenu()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(systemSymbolName: "text.bubble", accessibilityDescription: "Prompt Tab")
-        item.button?.toolTip = "Prompt Tab"
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
         statusItem = item
         input.mode = UserDefaults.standard.string(forKey: "PromptTab.shortcut").flatMap(ShortcutMode.init) ?? .coexist
         input.apply = { [weak self] suffix in self?.applyDraft(suffix: suffix) ?? false }
-        input.currentTarget = { [weak self] in self?.detector.current() }
+        input.currentTarget = { [weak self] in
+            guard let self, !self.terminating else { return nil }
+            return self.detector.current()
+        }
         input.suggest = { [engine] prefix, repo, reply in engine.suggest(prefix: prefix, repo: repo, completion: reply)
         }
         input.search = { [engine] query, repo, reply in engine.search(query, repo: repo, completion: reply) }
@@ -82,28 +104,51 @@ private final class AppController: NSObject, NSApplicationDelegate {
         RunLoop.main.add(ticker, forMode: .common)
         timer = ticker
         update()
-        if !UserDefaults.standard.bool(forKey: "PromptTab.permissionGuideShown") {
-            UserDefaults.standard.set(true, forKey: "PromptTab.permissionGuideShown")
-            if !AXIsProcessTrusted() || !CGPreflightListenEventAccess() {
-                DispatchQueue.main.async { [weak self] in self?.permissionGuide() }
-            }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.terminating else { return }
+            self.permissions.requestOnFirstLaunch()
         }
     }
 
-    func applicationWillTerminate(_ notification: Notification) {
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if beginTermination(reply: { sender.reply(toApplicationShouldTerminate: true) }) {
+            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + .milliseconds(1800)) {
+                Darwin._exit(EXIT_FAILURE)
+            }
+        }
+        return .terminateLater
+    }
+
+    @discardableResult
+    func beginTermination(reply: @escaping @MainActor () -> Void) -> Bool {
+        guard !terminating else { return false }
+        terminating = true
         timer?.invalidate()
+        DispatchQueue.global(qos: .userInitiated).async { [engine] in
+            engine.stop()
+            // AppKit may be waiting for a termination reply in its modal run-loop mode.
+            RunLoop.main.perform(inModes: [.default, .modalPanel, .eventTracking]) {
+                MainActor.assumeIsolated { reply() }
+            }
+        }
+        return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
         input.stopListening()
         injector.restoreClipboard()
-        engine.stop()
         processObserver?.cancel()
-        observeFocus(of: nil)
         if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
     }
 
     private func update() {
-        if !paused { input.startIfPermitted() }
-        observeFocus(of: paused ? nil : detector.watchedApplication()?.processIdentifier)
-        let current = paused ? nil : detector.current()
+        guard !terminating else { return }
+        permissionStatus = permissions.check()
+        let enabled = !paused && permissionStatus.allGranted
+        input.setListening(enabled)
+        updateStatusItem()
+        observeFocus(of: enabled ? detector.watchedApplication()?.processIdentifier : nil)
+        let current = enabled ? detector.current() : nil
         if current?.repo != target?.repo {
             brief = nil
             nextFetch = .distantPast
@@ -121,41 +166,62 @@ private final class AppController: NSObject, NSApplicationDelegate {
         if let repo = current?.repo {
             nextFetch = Date().addingTimeInterval(0.7)
             engine.request("context.watch", repo: repo, as: WatchResult.self) { [weak self] response in
-                guard let self else { return }
+                guard let self, !self.terminating else { return }
                 switch response {
                 case .success:
                     self.engine.request("context.get", repo: repo, as: ContextResult.self) { [weak self] response in
-                        guard let self else { return }
+                        guard let self, !self.terminating else { return }
                         self.fetching = false
                         guard self.target?.repo == repo else { return }
                         switch response {
                         case .success(let result):
-                            self.lastError = nil
+                            self.updateEngineStatus()
                             self.brief = result.state == "ready" ? result.brief : nil
                         case .failure(let error):
-                            self.lastError = error.localizedDescription
+                            self.updateEngineStatus(error)
                         }
                         self.render()
                     }
                 case .failure(let error):
                     self.fetching = false
-                    self.lastError = error.localizedDescription
+                    self.updateEngineStatus(error)
                 }
             }
         } else {
             nextFetch = Date().addingTimeInterval(3)
             engine.request("health", as: HealthResult.self) { [weak self] result in
-                self?.fetching = false
+                guard let self, !self.terminating else { return }
+                self.fetching = false
                 switch result {
-                case .success: self?.lastError = nil
-                case .failure(let error): self?.lastError = error.localizedDescription
+                case .success: self.updateEngineStatus()
+                case .failure(let error): self.updateEngineStatus(error)
                 }
             }
         }
     }
 
+    private func updateEngineStatus(_ error: Error? = nil) {
+        let starting = error as? RPCProblem == .starting
+        engineStatus = error?.localizedDescription ?? "Engine connected"
+        engineFailed = error != nil && !starting
+        if starting { nextFetch = .distantPast }
+        updateStatusItem()
+    }
+
+    private func updateStatusItem() {
+        let needsAttention = !permissionStatus.allGranted || engineFailed || configurationError != nil
+        let symbol = needsAttention ? "exclamationmark.bubble" : "text.bubble"
+        guard let button = statusItem?.button else { return }
+        if statusSymbol != symbol {
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Prompt Tab")
+            statusSymbol = symbol
+        }
+        button.toolTip = ["Prompt Tab", permissionStatus.allGranted ? nil : "Permissions required",
+                          engineStatus, configurationError].compactMap { $0 }.joined(separator: "\n")
+    }
+
     private func render() {
-        guard let target else {
+        guard !terminating, let target else {
             hud.hide()
             return
         }
@@ -166,6 +232,7 @@ private final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func destinationChanged() {
+        guard !terminating else { return }
         input.reset()
         update()
     }
@@ -253,28 +320,27 @@ private final class AppController: NSObject, NSApplicationDelegate {
     @objc private func togglePause() {
         paused.toggle()
         UserDefaults.standard.set(paused, forKey: "PromptTab.paused")
-        if paused { input.stopListening() }
         update()
     }
 
-    @objc private func permissionGuide() {
-        let alert = NSAlert()
-        alert.messageText = "Set up Prompt Tab"
-        alert.informativeText =
-            "Accessibility lets Prompt Tab identify the active AI input and paste drafts. Input Monitoring lets it detect typing and shortcuts. Restart Prompt Tab after granting access if macOS asks."
-        var actions: [() -> Void] = []
-        if !AXIsProcessTrusted() {
-            alert.addButton(withTitle: "Open Accessibility")
-            actions.append { self.accessibilityHelp() }
-        }
-        if !CGPreflightListenEventAccess() {
-            alert.addButton(withTitle: "Open Input Monitoring")
-            actions.append { self.inputMonitoringHelp() }
-        }
-        alert.addButton(withTitle: actions.isEmpty ? "Done" : "Later")
-        NSApp.activate(ignoringOtherApps: true)
-        let index = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
-        if actions.indices.contains(index) { actions[index]() }
+    func makeMainMenu() -> NSMenu {
+        let main = NSMenu()
+        let root = NSMenuItem(title: "Prompt Tab", action: nil, keyEquivalent: "")
+        let app = NSMenu(title: "Prompt Tab")
+        app.addItem(makeQuitItem())
+        main.addItem(root)
+        root.submenu = app
+        return main
+    }
+
+    private func makeQuitItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "Quit Prompt Tab", action: #selector(quit), keyEquivalent: "q")
+        item.target = self
+        return item
+    }
+
+    @objc private func quit() {
+        requestTermination(self)
     }
 
     @objc private func openConfiguration() {
@@ -299,22 +365,20 @@ private final class AppController: NSObject, NSApplicationDelegate {
             guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
                 ShellConfig.hasSafeConfigPath(file), NSWorkspace.shared.open(file)
             else { throw CocoaError(.fileReadUnknown) }
+            configurationError = nil
         } catch {
-            let alert = NSAlert()
-            alert.messageText = "Unable to open Prompt Tab configuration"
-            alert.informativeText = file.path
-            alert.runModal()
+            configurationError = "Unable to open Prompt Tab configuration"
         }
+        updateStatusItem()
     }
 
     @objc private func accessibilityHelp() {
-        let options = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(options)
+        permissions.requestAccessibility()
         openSettings("Privacy_Accessibility")
     }
 
     @objc private func inputMonitoringHelp() {
-        _ = CGRequestListenEventAccess()
+        permissions.requestInputMonitoring()
         openSettings("Privacy_ListenEvent")
     }
 
@@ -340,20 +404,17 @@ extension AppController: NSMenuDelegate {
         add(paused ? "Resume Prompt Tab" : "Pause Prompt Tab", action: #selector(togglePause))
         add("Open Configuration…", action: #selector(openConfiguration))
         menu.addItem(.separator())
-        let axAllowed = AXIsProcessTrusted()
-        let inputAllowed = CGPreflightListenEventAccess()
+        let status = permissionStatus
         add(
-            axAllowed ? "Accessibility ✓" : "Grant Accessibility…",
-            action: axAllowed ? nil : #selector(accessibilityHelp))
+            status.accessibility ? "Accessibility ✓" : "Grant Accessibility…",
+            action: status.accessibility ? nil : #selector(accessibilityHelp))
         add(
-            inputAllowed ? "Input Monitoring ✓" : "Grant Input Monitoring…",
-            action: inputAllowed ? nil : #selector(inputMonitoringHelp))
-        add("Permission Setup…", action: #selector(permissionGuide))
-        if !paused, axAllowed, inputAllowed, !input.isListening { add("Keyboard shortcut unavailable") }
-        if let lastError { add(lastError) }
+            status.inputMonitoring ? "Input Monitoring ✓" : "Grant Input Monitoring…",
+            action: status.inputMonitoring ? nil : #selector(inputMonitoringHelp))
+        if !paused, status.allGranted, !input.isListening { add("Keyboard shortcut unavailable") }
+        add(engineStatus)
+        if let configurationError { add(configurationError) }
         menu.addItem(.separator())
-        let quit = menu.addItem(
-            withTitle: "Quit Prompt Tab", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        quit.target = NSApp
+        menu.addItem(makeQuitItem())
     }
 }

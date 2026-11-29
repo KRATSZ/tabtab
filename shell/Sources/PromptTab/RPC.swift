@@ -76,11 +76,12 @@ package struct RPCFault: Decodable, Error, Equatable, LocalizedError {
 }
 
 enum RPCProblem: Error, LocalizedError, Equatable {
-    case malformed, unavailable, pathTooLong, unsafeSocket, insecureSocketMode, bunNotFound, engineNotFound
+    case malformed, starting, unavailable, pathTooLong, unsafeSocket, insecureSocketMode, bunNotFound, engineNotFound
     var errorDescription: String? {
         switch self {
         case .malformed: return "Invalid engine response"
-        case .unavailable: return "Engine connection unavailable"
+        case .starting: return "Engine starting…"
+        case .unavailable: return "Engine unavailable. Check configuration or restart Prompt Tab."
         case .pathTooLong: return "Engine socket path exceeds the macOS limit"
         case .unsafeSocket, .insecureSocketMode: return "Engine socket permissions or owner are invalid"
         case .bunNotFound: return "Bun not found. Install Bun or set bunPath in Prompt Tab config."
@@ -168,7 +169,7 @@ final class UnixConnection {
         framer = RPCFramer(limit: responseLimit)
     }
 
-    private func connect() throws {
+    private static func openSocket(at path: String, nonblocking: Bool, requireSecureMode: Bool = true) throws -> Int32 {
         var address = sockaddr_un()
         let bytes = Array(path.utf8CString)
         guard bytes.count <= MemoryLayout.size(ofValue: address.sun_path) else { throw RPCProblem.pathTooLong }
@@ -177,7 +178,7 @@ final class UnixConnection {
         guard attributes.st_uid == geteuid(), attributes.st_mode & S_IFMT == S_IFSOCK else {
             throw RPCProblem.unsafeSocket
         }
-        guard attributes.st_mode & 0o777 == 0o600 else { throw RPCProblem.insecureSocketMode }
+        if requireSecureMode, attributes.st_mode & 0o777 != 0o600 { throw RPCProblem.insecureSocketMode }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw RPCProblem.unavailable }
 
@@ -185,10 +186,10 @@ final class UnixConnection {
             Darwin.close(fd)
             throw RPCProblem.unavailable
         }
-        var noSignal: Int32 = 1
-        var timeout = timeval(tv_sec: receiveTimeout, tv_usec: 0)
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+        if nonblocking, fcntl(fd, F_SETFL, O_NONBLOCK) == -1 {
+            Darwin.close(fd)
+            throw RPCProblem.unavailable
+        }
 
         address.sun_family = sa_family_t(AF_UNIX)
         let length = MemoryLayout<sockaddr_un>.offset(of: \.sun_path)! + bytes.count
@@ -202,9 +203,38 @@ final class UnixConnection {
             }
         }
         guard result == 0 else {
+            let error = POSIXErrorCode(rawValue: errno) ?? .EIO
             Darwin.close(fd)
+            throw POSIXError(error)
+        }
+        return fd
+    }
+
+    static func removeStaleSocket(at path: String) {
+        var original = stat()
+        guard lstat(path, &original) == 0 else { return }
+        do {
+            Darwin.close(try openSocket(at: path, nonblocking: true, requireSecureMode: false))
+        } catch let error as POSIXError where error.code == .ECONNREFUSED {
+            // Another instance or an independent engine may have replaced the socket.
+            var current = stat()
+            if lstat(path, &current) == 0, current.st_dev == original.st_dev, current.st_ino == original.st_ino {
+                _ = unlink(path)
+            }
+        } catch {}
+    }
+
+    private func connect() throws {
+        let fd: Int32
+        do {
+            fd = try Self.openSocket(at: path, nonblocking: false)
+        } catch is POSIXError {
             throw RPCProblem.unavailable
         }
+        var noSignal: Int32 = 1
+        var timeout = timeval(tv_sec: receiveTimeout, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout.size(ofValue: noSignal)))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
         lock.lock()
         defer { lock.unlock() }
         guard !cancelled else {
@@ -247,8 +277,11 @@ final class UnixConnection {
     }
 }
 
-final class EngineClient {
+// RPC state belongs to queue. Process state belongs to supervision. Socket cancellation uses its own lock.
+final class EngineClient: @unchecked Sendable {
     private let queue = DispatchQueue(label: "PromptTab.engine")
+    // Process supervision never waits for the RPC queue, which may be blocked in a socket exchange.
+    private let supervision = DispatchQueue(label: "PromptTab.engine.supervision")
     private let config: ShellConfig
     private let connection: UnixConnection
     private var child: Process?
@@ -258,6 +291,7 @@ final class EngineClient {
     private var launchedAt = DispatchTime.now()
     private var restartDelay = 0.25
     private var stopped = false
+    private var launchedChild = false
     private let socketPath: String
     private let environment: [String: String]
 
@@ -272,14 +306,32 @@ final class EngineClient {
     }
 
     func stop() {
-        queue.sync {
+        let shutdown: (child: Process?, pipe: FileHandle?, launchedChild: Bool)? = supervision.sync {
+            guard !stopped else { return nil }
             stopped = true
             restart?.cancel()
             restart = nil
-            connection.disconnect()
-            try? parentPipe?.close()
+            connection.cancel()
+            let pipe = parentPipe
             parentPipe = nil
-            if let child, child.isRunning { child.terminate() }
+            return (child, pipe, launchedChild)
+        }
+        guard let shutdown else { return }
+        if let child = shutdown.child, child.isRunning { child.terminate() }
+        try? shutdown.pipe?.close()
+        if let child = shutdown.child {
+            waitForExit(child, until: .now() + .milliseconds(900))
+            if child.isRunning {
+                _ = kill(child.processIdentifier, SIGKILL)
+                waitForExit(child, until: .now() + .milliseconds(350))
+            }
+        }
+        if shutdown.launchedChild { UnixConnection.removeStaleSocket(at: socketPath) }
+    }
+
+    private func waitForExit(_ process: Process, until deadline: DispatchTime) {
+        while process.isRunning, DispatchTime.now() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
         }
     }
 
@@ -342,7 +394,7 @@ final class EngineClient {
     }
 
     private func send<T: Decodable>(_ method: String, params: RPCRequest.Params?, as type: T.Type) throws -> T {
-        guard !stopped else { throw RPCProblem.unavailable }
+        guard !supervision.sync(execute: { stopped }) else { throw RPCProblem.unavailable }
         identifier += 1
         let request = try RPCCodec.encode(RPCRequest(id: identifier, method: method, params: params))
         do {
@@ -351,12 +403,17 @@ final class EngineClient {
             throw error
         } catch let problem as RPCProblem where problem == .unavailable || problem == .insecureSocketMode {
             connection.disconnect()
-            try launchIfNeeded()
+            try supervision.sync { try launchIfNeeded() }
             // The next UI poll will connect once startup finishes.
             do {
                 return try RPCCodec.decode(type, data: connection.exchange(request), id: identifier)
             } catch {
                 connection.disconnect()
+                if error as? RPCProblem == .unavailable, supervision.sync(execute: {
+                    !stopped && child?.isRunning == true && DispatchTime.now() < launchedAt + 2
+                }) {
+                    throw RPCProblem.starting
+                }
                 throw error
             }
         } catch {
@@ -371,10 +428,12 @@ final class EngineClient {
             guard let self, !self.stopped else { return }
             self.restart = nil
             // An independently started engine may now own the socket.
-            _ = try? self.send("health", params: nil, as: HealthResult.self)
+            self.queue.async { [weak self] in
+                _ = try? self?.send("health", params: nil, as: HealthResult.self)
+            }
         }
         restart = work
-        queue.asyncAfter(deadline: .now() + restartDelay, execute: work)
+        supervision.asyncAfter(deadline: .now() + restartDelay, execute: work)
         restartDelay = min(8, restartDelay * 2)
     }
 
@@ -383,13 +442,14 @@ final class EngineClient {
         try? parentPipe?.close()
         parentPipe = nil
         child = nil
-        connection.disconnect()
+        queue.async { [connection] in connection.disconnect() }
         if DispatchTime.now() >= launchedAt + 10 { restartDelay = 0.25 }
         scheduleRestart()
     }
 
     private func launchIfNeeded() throws {
-        guard child == nil, restart == nil, !stopped else { return }
+        guard !stopped else { throw RPCProblem.unavailable }
+        guard child == nil, restart == nil else { return }
         let cwd = FileManager.default.currentDirectoryPath
         let resources = Bundle.main.resourceURL
         let entry =
@@ -422,7 +482,7 @@ final class EngineClient {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         process.terminationHandler = { [weak self] process in
-            self?.queue.async { [weak self] in self?.childExited(process) }
+            self?.supervision.async { [weak self] in self?.childExited(process) }
         }
         do {
             try process.run()
@@ -433,5 +493,6 @@ final class EngineClient {
         parentPipe = pipe.fileHandleForWriting
         launchedAt = .now()
         child = process
+        launchedChild = true
     }
 }

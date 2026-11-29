@@ -117,9 +117,9 @@ package final class InputBridge {
         }
     }
 
-    func startIfPermitted() {
+    func setListening(_ enabled: Bool) {
         dispatchPrecondition(condition: .onQueue(.main))
-        guard AXIsProcessTrusted(), CGPreflightListenEventAccess() else {
+        guard enabled else {
             if tap != nil { stopListening() }
             return
         }

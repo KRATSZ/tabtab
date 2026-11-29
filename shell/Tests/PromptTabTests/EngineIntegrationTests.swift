@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import XCTest
@@ -6,6 +7,8 @@ import XCTest
 
 final class EngineIntegrationTests: XCTestCase {
     private final class Fixture {
+        enum Engine { case live, gated, unresponsive }
+
         let root: URL
         let repo: URL
         let support: URL
@@ -14,7 +17,7 @@ final class EngineIntegrationTests: XCTestCase {
         let client: EngineClient
         let baseURL: String
 
-        init() async throws {
+        init(engineKind: Engine = .live) async throws {
             guard let bun = ProcessInfo.processInfo.environment["PROMPT_TAB_TEST_BUN"] else {
                 throw XCTSkip("Use make test to provide the Bun executable for process integration tests")
             }
@@ -23,7 +26,8 @@ final class EngineIntegrationTests: XCTestCase {
             let root = URL(fileURLWithPath: try XCTUnwrap(mkdtempPath()), isDirectory: true)
             let repo = root.appendingPathComponent("repo", isDirectory: true)
             let support = root.appendingPathComponent("Library/Application Support/PromptTab", isDirectory: true)
-            let entry = engine.appendingPathComponent("src/index.ts")
+            let engineEntry = engine.appendingPathComponent("src/index.ts")
+            let entry = engineKind == .live ? engineEntry : root.appendingPathComponent("fixture-engine.ts")
             let readiness = root.appendingPathComponent("mock-url")
             let mock = Process()
             do {
@@ -34,6 +38,35 @@ final class EngineIntegrationTests: XCTestCase {
                     try "Fixture draft \(name)".write(
                         to: templates.appendingPathComponent(name + ".md"),
                         atomically: true, encoding: .utf8)
+                }
+                func literal(_ url: URL) throws -> String {
+                    String(decoding: try JSONEncoder().encode(url.path), as: UTF8.self)
+                }
+                switch engineKind {
+                case .live: break
+                case .gated:
+                    let gate = root.appendingPathComponent("engine-gate")
+                    try """
+                        while (!(await Bun.file(\(literal(gate))).exists())) await Bun.sleep(10);
+                        await import(\(literal(engineEntry)));
+                        """.write(to: entry, atomically: true, encoding: .utf8)
+                case .unresponsive:
+                    try """
+                        import { chmodSync, existsSync, writeFileSync } from "node:fs";
+                        import { createServer } from "node:net";
+                        const path = \(literal(support.appendingPathComponent("engine.sock")));
+                        process.on("SIGTERM", () => writeFileSync(\(literal(root.appendingPathComponent("term"))), ""));
+                        createServer(socket => {
+                          socket.on("data", data => {
+                            if (existsSync(\(literal(root.appendingPathComponent("stall"))))) {
+                              writeFileSync(\(literal(root.appendingPathComponent("stalled"))), "");
+                              return;
+                            }
+                            const { id } = JSON.parse(data.toString());
+                            socket.write(JSON.stringify({ jsonrpc: "2.0", id, result: { ok: true } }) + "\\n");
+                          });
+                        }).listen(path, () => chmodSync(path, 0o600));
+                        """.write(to: entry, atomically: true, encoding: .utf8)
                 }
                 mock.executableURL = URL(fileURLWithPath: bun)
                 mock.arguments = [
@@ -127,6 +160,93 @@ final class EngineIntegrationTests: XCTestCase {
             let (data, _) = try await URLSession.shared.data(from: url)
             return try JSONDecoder().decode(Observations.self, from: data)
         }
+    }
+
+    func testHealthDistinguishesEngineStartupFromFailure() async throws {
+        let fixture = try await Fixture(engineKind: .gated)
+        defer { fixture.cleanUp() }
+        do {
+            _ = try await fixture.rpc("health", as: HealthResult.self)
+            XCTFail("Health succeeded before the test engine was allowed to start")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "Engine starting…")
+        }
+        try Data().write(to: fixture.root.appendingPathComponent("engine-gate"))
+        try await fixture.start()
+    }
+
+    func testStopCancelsPendingRestart() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        try await fixture.start()
+        let pid = try XCTUnwrap(fixture.enginePIDs().first)
+        XCTAssertEqual(kill(pid, SIGKILL), 0)
+        _ = try await waitFor { kill(pid, 0) == -1 && errno == ESRCH ? true : nil }
+        fixture.client.stop()
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertTrue(fixture.enginePIDs().isEmpty)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.support.appendingPathComponent("engine.sock").path))
+        do {
+            _ = try await fixture.rpc("health", as: HealthResult.self)
+            XCTFail("RPC restarted the engine after shutdown")
+        } catch {
+            XCTAssertEqual(error as? RPCProblem, .unavailable)
+        }
+        XCTAssertTrue(fixture.enginePIDs().isEmpty)
+    }
+
+    @MainActor
+    func testMenuQuitKeepsMainRunLoopResponsiveAndForcesStalledEngineToExit() async throws {
+        let fixture = try await Fixture(engineKind: .unresponsive)
+        defer { fixture.cleanUp() }
+        try await fixture.start()
+        let pid = try XCTUnwrap(fixture.enginePIDs().first)
+        let app = NSApplication.shared
+        let mainResponded = expectation(description: "main queue stays responsive")
+        let terminated = expectation(description: "termination reply")
+        var start = ContinuousClock.now
+        var replied = false
+        let controller = AppController(config: ShellConfig(), engine: fixture.client) { controller in
+            start = .now
+            XCTAssertTrue(controller.beginTermination {
+                let elapsed = start.duration(to: .now)
+                XCTAssertLessThan(elapsed, .seconds(2))
+                print("Menu Quit through app shutdown = \(elapsed)")
+                replied = true
+                terminated.fulfill()
+            })
+            XCTAssertFalse(controller.beginTermination { XCTFail("Duplicate termination reply") })
+            DispatchQueue.main.async {
+                XCTAssertFalse(replied)
+                XCTAssertLessThan(start.duration(to: .now), .milliseconds(400))
+                mainResponded.fulfill()
+            }
+        }
+        let menu = NSMenu()
+        controller.menuNeedsUpdate(menu)
+        let quit = try XCTUnwrap(menu.item(withTitle: "Quit Prompt Tab"))
+
+        try Data().write(to: fixture.root.appendingPathComponent("stall"))
+        let rpcCancelled = expectation(description: "socket exchange cancelled")
+        fixture.client.request("health", as: HealthResult.self) { result in
+            switch result {
+            case .failure(let error): XCTAssertEqual(error as? RPCProblem, .unavailable)
+            case .success: XCTFail("The stalled exchange returned a response")
+            }
+            rpcCancelled.fulfill()
+        }
+        _ = try await waitFor {
+            FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("stalled").path) ? true : nil
+        }
+
+        XCTAssertTrue(app.sendAction(try XCTUnwrap(quit.action), to: quit.target, from: quit))
+        await fulfillment(of: [mainResponded, rpcCancelled, terminated], timeout: 2)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("term").path))
+        XCTAssertEqual(kill(pid, 0), -1)
+        XCTAssertEqual(errno, ESRCH)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.support.appendingPathComponent("engine.sock").path))
+        try await Task.sleep(nanoseconds: 600_000_000)
+        XCTAssertTrue(fixture.enginePIDs().isEmpty)
     }
 
     func testHealthContextContinuationLibraryFeedbackAndCachedLatency() async throws {
