@@ -18,7 +18,7 @@ async function eventually<T>(action: () => Promise<T | undefined>): Promise<T> {
 
 async function withEngine(run: (fixture: {
   home: string; support: string; socket: string;
-  launch: (monitored?: boolean) => ReturnType<typeof launch>;
+  launch: typeof launch;
   rpc: (method: string, params?: object) => Promise<any>;
   mock: ReturnType<typeof startMock>;
 }) => Promise<void>) {
@@ -27,11 +27,11 @@ async function withEngine(run: (fixture: {
   const socket = join(support, "engine.sock");
   const mock = startMock();
   const children: ReturnType<typeof launch>[] = [];
-  function launch(monitored = false) {
+  function launch(monitored = false, cloudOverrides: Record<string, string | undefined> = {}) {
     const child = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "../src/index.ts"),
       ...(monitored ? ["--parent-stdin"] : [])], {
       env: { ...process.env, HOME: home, BASE_URL: mock.baseURL, API_KEY: "fixture-known-key",
-        MODEL: "fixture-brief-model", COMPLETION_MODEL: "fixture-continuation-model" },
+        MODEL: "fixture-brief-model", COMPLETION_MODEL: "fixture-continuation-model", ...cloudOverrides },
       stdin: "pipe", stdout: "pipe", stderr: "pipe",
     });
     children.push(child);
@@ -132,5 +132,57 @@ test("real HTTP mock drives brief and continuation success, fallbacks and stream
     for (const privateText of ["fixture-context-secret", "fixture-known-key", "tiny-input-fixture"]) {
       expect(payloads).not.toContain(privateText);
     }
+  });
+}, 10_000);
+
+test("invalid API configuration is reported over health while local briefs remain available", async () => {
+  await withEngine(async ({ home, launch, rpc, mock }) => {
+    launch(false, { BASE_URL: "https://api.invalid/v1?typo=yes" });
+    await ready(rpc);
+    const health = (await rpc("health")).result;
+    expect(health).toMatchObject({ ok: true, cloud_enabled: false, configuration_issue: "base_url" });
+    const params = { repoPath: home };
+    expect(await eventually(async () => (await rpc("context.get", params)).result.brief)).toBeDefined();
+    expect((await rpc("complete.suggest", { ...params, prefix: "Continue" })).result).toEqual({ suffix: "" });
+    expect(mock.requests).toHaveLength(0);
+  });
+});
+
+test("real HTTP mock covers 300 ms and 1.2 s and recovers after rate limiting", async () => {
+  await withEngine(async ({ home, launch, rpc, mock }) => {
+    launch();
+    await ready(rpc);
+    const cases = [
+      { mode: "fixture-300ms", delay: 300 },
+      { mode: "fixture-1200ms", delay: 1200 },
+      { mode: "fixture-rate-limit", delay: 0 },
+      { mode: "recovered-normal", delay: 0 },
+    ];
+    for (const { mode, delay } of cases) {
+      const repoPath = join(home, mode);
+      await mkdir(repoPath);
+      await writeFile(join(repoPath, "progress.md"), mode + "\n");
+      const started = performance.now();
+      expect((await rpc("context.get", { repoPath })).result.state).toBe("pending");
+      const brief = await eventually(async () => (await rpc("context.get", { repoPath })).result.brief);
+      const briefMs = performance.now() - started;
+      const cloud = mode !== "fixture-rate-limit";
+      expect(brief.status_line).toContain(cloud ? "Mock brief ready" : mode);
+      expect(briefMs).toBeGreaterThanOrEqual(delay);
+      expect(briefMs).toBeLessThan(delay + 1000);
+
+      const completionStarted = performance.now();
+      const completion = await rpc("complete.suggest", { repoPath, prefix: mode });
+      const completionMs = performance.now() - completionStarted;
+      expect(completion.result.suffix).toBe(cloud ? " then verify ✅" : "");
+      expect(completionMs).toBeGreaterThanOrEqual(delay);
+      expect(completionMs).toBeLessThan(delay + 1000);
+      console.log(`[provider] ${mode} brief=${briefMs.toFixed(1)} ms suffix=${completionMs.toFixed(1)} ms`);
+      if (mode === "fixture-rate-limit") {
+        const recovered = await rpc("complete.suggest", { repoPath, prefix: "retry normally" });
+        expect(recovered.result.suffix).toBe(" then verify ✅");
+      }
+    }
+    expect(mock.requests).toHaveLength(9);
   });
 }, 10_000);

@@ -13,7 +13,13 @@ export function startMock() {
       if (path !== "/v1/chat/completions" || request.method !== "POST") return new Response(null, { status: 404 });
       const payload = await request.json() as Chat;
       requests.push(payload);
-      const user = payload.messages[1].content;
+      const input = payload.messages[1].content;
+      const user: string = payload.stream ? JSON.parse(input).prefix : input;
+      if (user.includes("fixture-300ms")) await Bun.sleep(300);
+      if (user.includes("fixture-1200ms")) await Bun.sleep(1200);
+      if (user.includes("fixture-rate-limit")) return new Response("rate limited", {
+        status: 429, headers: { "Retry-After": "1" },
+      });
       if (user.includes("fixture-http-error")) return new Response("provider failure", { status: 500 });
       if (user.includes("fixture-invalid-json")) {
         return payload.stream ? new Response("data: {invalid}\n\n") : new Response("{invalid");

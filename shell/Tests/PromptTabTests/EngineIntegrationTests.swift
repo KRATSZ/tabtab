@@ -95,10 +95,7 @@ final class EngineIntegrationTests: XCTestCase {
                     config: ShellConfig(bunPath: bun, engineEntry: entry.path),
                     support: support, environment: environment)
             } catch {
-                if mock.isRunning {
-                    mock.terminate()
-                    mock.waitUntilExit()
-                }
+                EngineIntegrationTests.stopMock(mock)
                 try? FileManager.default.removeItem(at: root)
                 throw error
             }
@@ -106,10 +103,7 @@ final class EngineIntegrationTests: XCTestCase {
 
         func cleanUp() {
             client.stop()
-            if mock.isRunning {
-                mock.terminate()
-                mock.waitUntilExit()
-            }
+            EngineIntegrationTests.stopMock(mock)
             try? FileManager.default.removeItem(at: root)
         }
 
@@ -162,6 +156,26 @@ final class EngineIntegrationTests: XCTestCase {
         }
     }
 
+    private static func stopMock(_ mock: Process) {
+        guard mock.isRunning else { return }
+        let pid = mock.processIdentifier
+        mock.terminate()
+
+        func hasExited() -> Bool { kill(pid, 0) == -1 && errno == ESRCH }
+        func waitForExit() -> Bool {
+            let deadline = ContinuousClock.now + .seconds(1)
+            while !hasExited(), ContinuousClock.now < deadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            return hasExited()
+        }
+        // Foundation can miss the subprocess exit notification on an XCTest worker thread.
+        if !waitForExit() {
+            _ = kill(pid, SIGKILL)
+            XCTAssertTrue(waitForExit(), "Local HTTP mock did not exit")
+        }
+    }
+
     func testHealthDistinguishesEngineStartupFromFailure() async throws {
         let fixture = try await Fixture(engineKind: .gated)
         defer { fixture.cleanUp() }
@@ -206,7 +220,7 @@ final class EngineIntegrationTests: XCTestCase {
         let terminated = expectation(description: "termination reply")
         var start = ContinuousClock.now
         var replied = false
-        let controller = AppController(config: ShellConfig(), engine: fixture.client) { controller in
+        let controller = AppController(config: ShellConfig(), engine: fixture.client, text: AppText(language: "en")) { controller in
             start = .now
             XCTAssertTrue(controller.beginTermination {
                 let elapsed = start.duration(to: .now)
@@ -343,10 +357,7 @@ final class EngineIntegrationTests: XCTestCase {
             """, socket, ready,
         ]
         defer {
-            if mock.isRunning {
-                mock.terminate()
-                mock.waitUntilExit()
-            }
+            Self.stopMock(mock)
             try? FileManager.default.removeItem(at: root)
         }
         try mock.run()

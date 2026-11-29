@@ -106,7 +106,7 @@ final class ActiveTargetDetector {
                 let session = foregroundSession(
                     pid: app.processIdentifier, bundle: bundle, windowCount: windows.count,
                     focus: focus, window: window),
-                let cwd = processString(pid_t(session.processGroup), pt_cwd),
+                let cwd = Self.processString(pid_t(session.processGroup), pt_cwd),
                 let repo = Self.repoRoot(cwd),
                 stillForeground(session)
             else { return nil }
@@ -130,6 +130,15 @@ final class ActiveTargetDetector {
     private func foregroundSession(
         pid: pid_t, bundle: String, windowCount: Int, focus: AXUIElement?, window: AXUIElement
     ) -> TTYSession? {
+        // An explicit AX TTY wins. Otherwise a single window and single descendant TTY are required.
+        let focused = focusedTTY(focus, window: window) ?? focusedTTY(window, window: window)
+        return Self.foregroundSession(hostPID: pid, bundle: bundle, windowCount: windowCount,
+                                      focusedTTY: focused, policy: policy)
+    }
+
+    static func foregroundSession(
+        hostPID: pid_t, bundle: String, windowCount: Int, focusedTTY: UInt32?, policy: TargetPolicy
+    ) -> TTYSession? {
         var buffer: UnsafeMutablePointer<PTProcess>?
         let count = pt_processes(&buffer)
         guard let buffer else { return nil }
@@ -141,7 +150,7 @@ final class ActiveTargetDetector {
             var ancestor = process.parent
             var visited = Set<pid_t>()
             while ancestor > 1 && visited.insert(ancestor).inserted {
-                if ancestor == pid {
+                if ancestor == hostPID {
                     return TTYSession(device: process.tty, processGroup: process.foreground)
                 }
                 ancestor = parents[ancestor] ?? 0
@@ -149,9 +158,7 @@ final class ActiveTargetDetector {
             return nil
         }
 
-        // An explicit AX TTY wins. Otherwise a single window and single descendant TTY are required.
-        let focused = focusedTTY(focus, window: window) ?? focusedTTY(window, window: window)
-        guard let session = TTYSession.select(sessions, focusedTTY: focused, windowCount: windowCount) else {
+        guard let session = TTYSession.select(sessions, focusedTTY: focusedTTY, windowCount: windowCount) else {
             return nil
         }
         let members = processes.filter { $0.group == session.processGroup && $0.tty == session.device }
@@ -182,7 +189,7 @@ final class ActiveTargetDetector {
             && process.tty == session.device && process.foreground == session.processGroup
     }
 
-    private func processString(_ pid: pid_t, _ read: (pid_t, UnsafeMutablePointer<CChar>?, Int) -> Int32) -> String? {
+    private static func processString(_ pid: pid_t, _ read: (pid_t, UnsafeMutablePointer<CChar>?, Int) -> Int32) -> String? {
         var buffer = [CChar](repeating: 0, count: 4096)
         let result = buffer.withUnsafeMutableBufferPointer { read(pid, $0.baseAddress, $0.count) }
         return result != 0 ? String(validatingUTF8: buffer) : nil
