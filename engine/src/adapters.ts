@@ -139,7 +139,7 @@ export class GitAdapter implements ContextAdapter {
     const worktree = (args: string[]) => overrides ? git(repo, args, overrides) : "";
     const [branch, status, diff, staged] = await Promise.all([
       git(repo, ["branch", "--show-current"]),
-      worktree(["status", "--porcelain", "--no-renames", "--untracked-files=all", "--", ...pathspec]),
+      worktree(["-c", "core.quotePath=false", "status", "--porcelain", "--no-renames", "--untracked-files=all", "--", ...pathspec]),
       worktree(["diff", "--stat", "--no-renames", "--no-ext-diff", "--no-textconv", "--", ...pathspec]),
       git(repo, ["diff", "--cached", "--stat", "--no-renames", "--no-ext-diff", "--no-textconv", "--", ...pathspec]),
     ]);

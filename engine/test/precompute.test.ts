@@ -114,3 +114,21 @@ test("warming and refreshing one repository preserves the other repository's cac
     expect(compute.cachedCompactBrief("/work/two")).not.toContain("First");
   } finally { compute.close(); }
 });
+
+test("a repo without TODOs still gets a draft grounded in changed files", async () => {
+  const git: ContextAdapter = {
+    id: "git", watchPaths: () => [],
+    async collect() {
+      return { id: this.id, text: "branch: retry-queue\nstatus:\n M src/scheduler.ts\n?? test/retry burst.test.ts\ndiff --stat:" };
+    },
+  };
+  const compute = new Precompute([git], {}, 30, 0);
+  try {
+    await until(() => compute.get("/fixture").state === "ready");
+    const result = compute.get("/fixture");
+    if (result.state !== "ready") throw new Error("Expected a cached brief");
+    expect(result.brief.next_prompts[0]).toContain("src/scheduler.ts");
+    expect(result.brief.next_prompts[0]).toContain("test/retry burst.test.ts");
+    expect(result.brief.compact_brief).toContain("src/scheduler.ts");
+  } finally { compute.close(); }
+});
