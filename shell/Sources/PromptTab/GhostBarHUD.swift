@@ -76,6 +76,7 @@ private struct HUDContent: View {
         Text(brief.statusLine)
             .font(.system(size: 13, weight: .semibold))
             .lineLimit(1)
+            .help(brief.statusLine)
         ForEach(brief.nextPrompts.indices, id: \.self) { index in
             Button {
                 select(index)
@@ -103,6 +104,30 @@ private struct HUDContent: View {
         .foregroundStyle(.secondary)
         .lineLimit(1)
     }
+}
+
+struct HUDPlacement {
+    struct Display {
+        let frame: CGRect
+        let visibleFrame: CGRect
+    }
+
+    static func frame(for target: CGRect, primary: CGRect, displays: [Display], rows: Int) -> CGRect? {
+        // AX and AppKit both use points. Only the origin and vertical direction differ.
+        let window = CGRect(x: target.minX, y: primary.maxY - target.maxY, width: target.width, height: target.height)
+        guard let screen = displays.max(by: {
+            area($0.frame.intersection(window)) < area($1.frame.intersection(window))
+        }) else { return nil }
+
+        let usable = screen.visibleFrame.intersection(window)
+        guard !usable.isNull else { return nil }
+        let width = min(560, usable.width - 20)
+        let height = CGFloat(57 + 26 * rows)
+        guard width >= 160, usable.height >= height + 20 else { return nil }
+        return CGRect(x: usable.midX - width / 2, y: usable.minY + 12, width: width, height: height)
+    }
+
+    private static func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }
 }
 
 @MainActor
@@ -136,7 +161,7 @@ final class GhostBarHUD {
         panel.isReleasedWhenClosed = false
         panel.level = .floating
         panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        surface.material = .hudWindow
+        surface.material = .popover
         surface.blendingMode = .behindWindow
         surface.state = .active
         surface.wantsLayer = true
@@ -163,15 +188,12 @@ final class GhostBarHUD {
             hide()
             return
         }
-        guard let primary = NSScreen.screens.first else {
-            hide()
-            return
-        }
-        let rect = CGRect(x: frame.minX, y: primary.frame.maxY - frame.maxY, width: frame.width, height: frame.height)
-        guard
-            let screen = NSScreen.screens.max(by: {
-                area($0.frame.intersection(rect)) < area($1.frame.intersection(rect))
-            }), area(screen.frame.intersection(rect)) > 0
+        let screens = NSScreen.screens
+        let rows = library != nil ? library?.entries?.count ?? 0
+            : (continuation == nil ? value?.nextPrompts.count ?? 0 : 0)
+        let displays = screens.map { HUDPlacement.Display(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        guard let primary = screens.first,
+            let placement = HUDPlacement.frame(for: frame, primary: primary.frame, displays: displays, rows: rows)
         else {
             hide()
             return
@@ -189,23 +211,9 @@ final class GhostBarHUD {
             self.mode = mode
             refreshContent()
         }
-        let usable = screen.visibleFrame
-        let width = min(560, rect.width - 20, usable.width - 20)
-        let rows =
-            library != nil ? library?.entries?.count ?? 0 : (continuation == nil ? value?.nextPrompts.count ?? 0 : 0)
-        let height = CGFloat(57 + 26 * rows)
-        guard width >= 180, usable.height >= height else {
-            hide()
-            return
-        }
-        let x = max(usable.minX + 8, min(rect.midX - width / 2, usable.maxX - width - 8))
-        let y = max(usable.minY + 8, min(rect.minY + 12, usable.maxY - height))
-        let placement = CGRect(x: x, y: y, width: width, height: height)
         if panel.frame != placement { panel.setFrame(placement, display: true) }
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
-
-    private func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }
 
     private func refreshContent() {
         let content = HUDContent(
