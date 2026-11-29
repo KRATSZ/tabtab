@@ -47,6 +47,9 @@ app: require-bun
 	cp engine/src/*.ts "$$stage/Contents/Resources/engine/src/"; \
 	cp config.example.json "$$stage/Contents/Resources/"; \
 	cp -L "$$bun" "$$stage/Contents/Helpers/bun"; \
+	"$$bun" build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
+		--outfile "$$stage/Contents/Helpers/PromptTabEngine" engine/src/index.ts; \
+	codesign --force --sign - "$$stage/Contents/Helpers/PromptTabEngine"; \
 	if ! codesign --verify "$$stage/Contents/Helpers/bun" 2>/dev/null; then \
 		codesign --force --sign - "$$stage/Contents/Helpers/bun"; \
 	fi; \

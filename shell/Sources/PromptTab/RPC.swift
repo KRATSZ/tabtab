@@ -450,33 +450,8 @@ final class EngineClient: @unchecked Sendable {
     private func launchIfNeeded() throws {
         guard !stopped else { throw RPCProblem.unavailable }
         guard child == nil, restart == nil else { return }
-        let cwd = FileManager.default.currentDirectoryPath
-        let resources = Bundle.main.resourceURL
-        let entry =
-            config.engineEntry ?? environment["PROMPT_TAB_ENGINE"]
-            ?? [
-                resources?.appendingPathComponent("engine/src/index.ts").path,
-                cwd + "/engine/src/index.ts", cwd + "/../engine/src/index.ts",
-            ].compactMap { $0 }.first(where: FileManager.default.isReadableFile(atPath:))
-        let search = (environment["PATH"] ?? "").split(separator: ":").map { String($0) + "/bun" }
-        let bun =
-            config.bunPath ?? environment["PROMPT_TAB_BUN"]
-            ?? ([Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/bun").path] + search + [
-                NSHomeDirectory() + "/.bun/bin/bun", "/opt/homebrew/bin/bun", "/usr/local/bin/bun",
-            ]).first(where: FileManager.default.isExecutableFile(atPath:))
-        func expand(_ path: String) -> URL { URL(fileURLWithPath: NSString(string: path).expandingTildeInPath) }
-        guard let bun, FileManager.default.isExecutableFile(atPath: expand(bun).path) else {
-            throw RPCProblem.bunNotFound
-        }
-        guard let entry, FileManager.default.isReadableFile(atPath: expand(entry).path) else {
-            throw RPCProblem.engineNotFound
-        }
-        let script = expand(entry)
-        let process = Process()
+        let process = try engineProcess()
         let pipe = Pipe()
-        process.executableURL = expand(bun)
-        process.arguments = ["--no-env-file", script.path, "--parent-stdin"]
-        process.currentDirectoryURL = script.deletingLastPathComponent().deletingLastPathComponent()
         process.environment = environment
         process.standardInput = pipe
         process.standardOutput = FileHandle.nullDevice
@@ -494,5 +469,47 @@ final class EngineClient: @unchecked Sendable {
         launchedAt = .now()
         child = process
         launchedChild = true
+    }
+
+    private func engineProcess() throws -> Process {
+        let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers")
+        let packagedEngine = helpers.appendingPathComponent("PromptTabEngine")
+        let entryOverride = config.engineEntry ?? environment["PROMPT_TAB_ENGINE"]
+        let bunOverride = config.bunPath ?? environment["PROMPT_TAB_BUN"]
+        let process = Process()
+        // The packaged engine can start even when the app is stored inside a TCC-protected folder.
+        if entryOverride == nil, bunOverride == nil, FileManager.default.isExecutableFile(atPath: packagedEngine.path) {
+            process.executableURL = packagedEngine
+            process.arguments = ["--parent-stdin"]
+            process.currentDirectoryURL = URL(fileURLWithPath: "/", isDirectory: true)
+            return process
+        }
+
+        let cwd = FileManager.default.currentDirectoryPath
+        let resources = Bundle.main.resourceURL
+        let entry =
+            entryOverride
+            ?? [
+                resources?.appendingPathComponent("engine/src/index.ts").path,
+                cwd + "/engine/src/index.ts", cwd + "/../engine/src/index.ts",
+            ].compactMap { $0 }.first(where: FileManager.default.isReadableFile(atPath:))
+        let search = (environment["PATH"] ?? "").split(separator: ":").map { String($0) + "/bun" }
+        let bun =
+            bunOverride
+            ?? ([helpers.appendingPathComponent("bun").path] + search + [
+                NSHomeDirectory() + "/.bun/bin/bun", "/opt/homebrew/bin/bun", "/usr/local/bin/bun",
+            ]).first(where: FileManager.default.isExecutableFile(atPath:))
+        func expand(_ path: String) -> URL { URL(fileURLWithPath: NSString(string: path).expandingTildeInPath) }
+        guard let bun, FileManager.default.isExecutableFile(atPath: expand(bun).path) else {
+            throw RPCProblem.bunNotFound
+        }
+        guard let entry, FileManager.default.isReadableFile(atPath: expand(entry).path) else {
+            throw RPCProblem.engineNotFound
+        }
+        let script = expand(entry)
+        process.executableURL = expand(bun)
+        process.arguments = ["--no-env-file", script.path, "--parent-stdin"]
+        process.currentDirectoryURL = script.deletingLastPathComponent().deletingLastPathComponent()
+        return process
     }
 }
