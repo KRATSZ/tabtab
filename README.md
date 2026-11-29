@@ -58,7 +58,7 @@ open build/PromptTab.app
 
 `make test` 运行 Bun 和 XCTest，包含真实跨进程 UDS 和本地 HTTP mock。工具链缺少 XCTest 时改用 `PromptTabSelfCheck` 执行功能自检。Makefile 默认将 `SWIFT_FLAGS` 设为 `--disable-sandbox`，可按环境覆盖。开发时可用 `make run` 从源码启动宿主，或用 `make engine` 启动独立引擎。独立引擎由启动它的终端管理。
 
-首次运行时，Prompt Tab 会向 macOS 请求缺失的权限，并记录已请求状态。之后可以从菜单的 **Grant Accessibility…** 或 **Grant Input Monitoring…** 主动请求。权限不齐全时，Prompt Tab 只显示菜单栏状态，所有按键交给前台应用。授权后若系统要求重启应用，请先从菜单退出再打开。重新构建或移动 ad-hoc 应用后，macOS 可能要求重新授权，可通过菜单里的 Grant 项处理。
+首次运行时，Prompt Tab 会向 macOS 请求缺失的权限，并记录已请求状态。菜单跟随应用语言，支持英文、简体中文和繁体中文。之后可以主动从菜单授权辅助功能或输入监控。权限不齐全时，Prompt Tab 只显示菜单栏状态，所有按键交给前台应用。授权后若系统要求重启应用，请先从菜单退出再打开。重新构建或移动 ad-hoc 应用后，macOS 可能要求重新授权，可通过菜单里的 Grant 项处理。
 
 | 权限 | 用途 |
 | --- | --- |
@@ -67,9 +67,9 @@ open build/PromptTab.app
 
 ## 配置
 
-菜单中的 **Open Configuration…** 打开 `~/Library/Application Support/PromptTab/config.json`，首次会创建权限为 `0600` 的文件。也可使用 [config.example.json](config.example.json)。填写服务地址 `BASE_URL`、key 对应的 `API_KEY`、用于简报的 `MODEL` 和续写的 `COMPLETION_MODEL`，重启应用后生效。四个字段均可省略，同名环境变量优先。无 key、服务失败或简报格式无效时，P0 使用 Git 和项目 Markdown 兜底。P1 在缺少 key 或请求失败时返回空续写。
+菜单中的 **打开配置…**（Open Configuration…）打开 `~/Library/Application Support/PromptTab/config.json`，首次会创建权限为 `0600` 的文件。也可使用 [config.example.json](config.example.json)。填写服务地址 `BASE_URL`、key 对应的 `API_KEY`、用于简报的 `MODEL` 和续写的 `COMPLETION_MODEL`，重启应用后生效。四个字段均可省略，同名环境变量优先。示例中的 `_help` 是字段说明。配置错误时菜单会提示检查相应字段或 JSON。无 key、服务失败或简报格式无效时，P0 使用 Git 和项目 Markdown 兜底。P1 在缺少 key 或请求失败时返回空续写。
 
-- `BASE_URL` 填写 API 根路径。简报需要支持 `/chat/completions` 和 `response_format: {"type":"json_object"}`。续写使用同端点的 SSE 流。
+- `BASE_URL` 填写 HTTP(S) API 根路径，由应用追加 `/chat/completions`。简报需要支持 `/chat/completions` 和 `response_format: {"type":"json_object"}`。续写使用同端点的 SSE 流。
 - `desktopBundleIDs` 替换 Codex 和 Cursor 的默认 bundle ID。终端仍须通过独立的进程组检查。
 - `repositories` 提供候选 Git 根路径，适用于窗口标题只包含项目名的桌面客户端。宿主也会检查窗口文档路径、窗口标题和本机近期项目。候选名称重复时保持静默。
 - 宿主按 `bunPath`、`PROMPT_TAB_BUN`、应用包内的 Bun、PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun`、`/usr/local/bin/bun` 查找。找不到时，菜单显示 “Bun not found. Install Bun or set bunPath in Prompt Tab config.”
@@ -123,4 +123,4 @@ JSON 模板需要字符串 `text`，可另设 `name`、`description` 和 `trigge
 
 粘贴通过短暂替换系统剪贴板完成。宿主先备份全部条目和类型。提示词库回填会先模拟与缓冲区中触发符和查询词等长的退格，再模拟 ⌘V，约 450 毫秒后恢复剪贴板。期间检测到新复制操作时会保留后者。延迟读取剪贴板的应用可能错过回填，系统剪贴板历史工具也可能记录短暂出现的草稿。
 
-[路线图](docs/ROADMAP.md) · [人工验收](docs/MANUAL_TEST.md) · [性能与冒烟](docs/PERF.md) · [MIT License](LICENSE)
+[路线图](docs/ROADMAP.md) · [人工验收](docs/MANUAL_TEST.md) · [第 2 轮用户测试](docs/USER_TEST_REPORT.md) · [性能与冒烟](docs/PERF.md) · [MIT License](LICENSE)
