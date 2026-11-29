@@ -21,6 +21,8 @@ package func runPromptTab() {
 
 @MainActor
 final class AppController: NSObject, NSApplicationDelegate {
+    private let text: AppText
+    private let configurationIssue: ShellConfig.Issue?
     private let detector: ActiveTargetDetector
     private let engine: EngineClient
     private let permissions = InputPermissions()
@@ -49,13 +51,17 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var terminating = false
     private var engineStatus = "Connecting to engine…"
     private var engineFailed = false
-    private var configurationError: String?
+    private var engineConfigurationIssue: String?
+    private var cloudEnabled: Bool?
+    private var configurationOpenFailed = false
     private var statusSymbol: String?
 
     init(
-        config: ShellConfig, engine: EngineClient? = nil,
+        config: ShellConfig, engine: EngineClient? = nil, text: AppText = AppText(),
         requestTermination: @escaping @MainActor (AppController) -> Void = { _ in NSApp.terminate(nil) }
     ) {
+        self.text = text
+        configurationIssue = config.issue
         detector = ActiveTargetDetector(config: config)
         self.engine = engine ?? EngineClient(config: config)
         self.requestTermination = requestTermination
@@ -168,7 +174,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             engine.request("context.watch", repo: repo, as: WatchResult.self) { [weak self] response in
                 guard let self, !self.terminating else { return }
                 switch response {
-                case .success:
+                case .success(let status):
+                    self.updateCloudStatus(status)
                     self.engine.request("context.get", repo: repo, as: ContextResult.self) { [weak self] response in
                         guard let self, !self.terminating else { return }
                         self.fetching = false
@@ -193,7 +200,9 @@ final class AppController: NSObject, NSApplicationDelegate {
                 guard let self, !self.terminating else { return }
                 self.fetching = false
                 switch result {
-                case .success: self.updateEngineStatus()
+                case .success(let status):
+                    self.updateCloudStatus(status)
+                    self.updateEngineStatus()
                 case .failure(let error): self.updateEngineStatus(error)
                 }
             }
@@ -202,22 +211,50 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func updateEngineStatus(_ error: Error? = nil) {
         let starting = error as? RPCProblem == .starting
-        engineStatus = error?.localizedDescription ?? "Engine connected"
+        if let error {
+            engineStatus = error.localizedDescription
+        } else if cloudEnabled == false {
+            engineStatus = "Engine connected · Local suggestions"
+        } else {
+            engineStatus = "Engine connected"
+        }
         engineFailed = error != nil && !starting
         if starting { nextFetch = .distantPast }
         updateStatusItem()
     }
 
+    private func updateCloudStatus(_ status: EngineCloudStatus) {
+        cloudEnabled = status.cloudEnabled
+        engineConfigurationIssue = status.configurationIssue
+    }
+
+    private var configurationMessages: [String] {
+        var messages: [String] = []
+        if let configurationIssue { messages.append(configurationIssue.message(text)) }
+        switch engineConfigurationIssue {
+        case "base_url":
+            messages.append(text("BASE_URL must be an HTTP(S) API root, such as https://api.openai.com/v1."))
+        case "api_key", "model", "completion_model":
+            if let field = engineConfigurationIssue {
+                messages.append(text.format("Check the type of %@ in config.json.", field.uppercased()))
+            }
+        default: break
+        }
+        if !messages.isEmpty { messages.append(text("Save your changes and restart Prompt Tab.")) }
+        if configurationOpenFailed { messages.append(text("Unable to open Prompt Tab configuration")) }
+        return messages
+    }
+
     private func updateStatusItem() {
-        let needsAttention = !permissionStatus.allGranted || engineFailed || configurationError != nil
+        let needsAttention = !permissionStatus.allGranted || engineFailed || !configurationMessages.isEmpty
         let symbol = needsAttention ? "exclamationmark.bubble" : "text.bubble"
         guard let button = statusItem?.button else { return }
         if statusSymbol != symbol {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Prompt Tab")
             statusSymbol = symbol
         }
-        button.toolTip = ["Prompt Tab", permissionStatus.allGranted ? nil : "Permissions required",
-                          engineStatus, configurationError].compactMap { $0 }.joined(separator: "\n")
+        button.toolTip = (["Prompt Tab", permissionStatus.allGranted ? nil : text("Permissions required"),
+                           text(engineStatus)].compactMap { $0 } + configurationMessages).joined(separator: "\n")
     }
 
     private func render() {
@@ -334,7 +371,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func makeQuitItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "Quit Prompt Tab", action: #selector(quit), keyEquivalent: "q")
+        let item = NSMenuItem(title: text("Quit Prompt Tab"), action: #selector(quit), keyEquivalent: "q")
         item.target = self
         return item
     }
@@ -365,9 +402,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard attributes.isRegularFile == true, attributes.isSymbolicLink == false,
                 ShellConfig.hasSafeConfigPath(file), NSWorkspace.shared.open(file)
             else { throw CocoaError(.fileReadUnknown) }
-            configurationError = nil
+            configurationOpenFailed = false
         } catch {
-            configurationError = "Unable to open Prompt Tab configuration"
+            configurationOpenFailed = true
         }
         updateStatusItem()
     }
@@ -398,22 +435,23 @@ extension AppController: NSMenuDelegate {
             item.isEnabled = action != nil
             menu.addItem(item)
         }
-        add(
-            input.mode == .coexist ? "Use Tab (exclusive)" : "Use ⌥Tab (coexistence)", action: #selector(toggleShortcut)
-        )
-        add(paused ? "Resume Prompt Tab" : "Pause Prompt Tab", action: #selector(togglePause))
-        add("Open Configuration…", action: #selector(openConfiguration))
-        menu.addItem(.separator())
         let status = permissionStatus
+        if !status.allGranted {
+            add(text("Allow both permissions to show suggestions and use shortcuts."))
+        }
         add(
-            status.accessibility ? "Accessibility ✓" : "Grant Accessibility…",
+            text(status.accessibility ? "Accessibility ✓" : "Grant Accessibility…"),
             action: status.accessibility ? nil : #selector(accessibilityHelp))
         add(
-            status.inputMonitoring ? "Input Monitoring ✓" : "Grant Input Monitoring…",
+            text(status.inputMonitoring ? "Input Monitoring ✓" : "Grant Input Monitoring…"),
             action: status.inputMonitoring ? nil : #selector(inputMonitoringHelp))
-        if !paused, status.allGranted, !input.isListening { add("Keyboard shortcut unavailable") }
-        add(engineStatus)
-        if let configurationError { add(configurationError) }
+        if !paused, status.allGranted, !input.isListening { add(text("Keyboard shortcut unavailable")) }
+        add(text(engineStatus))
+        configurationMessages.forEach { add($0) }
+        menu.addItem(.separator())
+        add(text("Open Configuration…"), action: #selector(openConfiguration))
+        add(text(input.mode == .coexist ? "Use Tab (exclusive)" : "Use ⌥Tab (coexistence)"), action: #selector(toggleShortcut))
+        add(text(paused ? "Resume Prompt Tab" : "Pause Prompt Tab"), action: #selector(togglePause))
         menu.addItem(.separator())
         menu.addItem(makeQuitItem())
     }

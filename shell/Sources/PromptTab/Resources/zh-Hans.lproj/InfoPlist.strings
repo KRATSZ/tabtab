@@ -1,0 +1,2 @@
+"NSAccessibilityUsageDescription" = "Prompt Tab 需要识别当前 AI 输入框，并粘贴你选中的草稿。";
+"NSInputMonitoringUsageDescription" = "Prompt Tab 需要在支持的 AI 输入框中检测输入和快捷键，以提供续写和提示词建议。";

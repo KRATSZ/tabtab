@@ -18,8 +18,22 @@ package struct ContextResult: Codable {
     package let brief: Brief?
 }
 
-struct WatchResult: Codable { let watching: Bool }
-struct HealthResult: Codable { let ok: Bool }
+protocol EngineCloudStatus {
+    var cloudEnabled: Bool? { get }
+    var configurationIssue: String? { get }
+}
+
+struct WatchResult: Codable, EngineCloudStatus {
+    let watching: Bool
+    let cloudEnabled: Bool?
+    let configurationIssue: String?
+}
+
+struct HealthResult: Codable, EngineCloudStatus {
+    let ok: Bool
+    let cloudEnabled: Bool?
+    let configurationIssue: String?
+}
 struct CompletionResult: Decodable { let suffix: String }
 struct LibraryResult: Decodable { let entries: [LibraryPrompt] }
 private struct FeedbackResult: Decodable { let recorded: Bool }

@@ -65,33 +65,6 @@ package struct ActiveTarget {
     }
 }
 
-struct ShellConfig: Decodable {
-    var desktopBundleIDs: [String]?
-    var repositories: [String]?
-    var bunPath: String?
-    var engineEntry: String?
-
-    static let support = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/PromptTab", isDirectory: true)
-
-    static let file = support.appendingPathComponent("config.json")
-
-    static func hasSafeConfigPath(_ url: URL) -> Bool {
-        !url.resolvingSymlinksInPath().pathComponents.contains { $0.lowercased().hasPrefix(".env") }
-    }
-
-    static func load() -> ShellConfig {
-        guard hasSafeConfigPath(file),
-            let attributes = try? file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]),
-            attributes.isRegularFile == true, attributes.isSymbolicLink == false,
-            let size = attributes.fileSize, size <= 64 * 1024,
-            let data = try? Data(contentsOf: file),
-            let config = try? JSONDecoder().decode(Self.self, from: data)
-        else { return Self() }
-        return config
-    }
-}
-
 @MainActor
 final class ActiveTargetDetector {
     private let policy: TargetPolicy

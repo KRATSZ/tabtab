@@ -1,4 +1,12 @@
 {
+  "_help": [
+    "All settings are optional. Leave API_KEY empty for local suggestions.",
+    "BASE_URL is the API root. Prompt Tab adds /chat/completions.",
+    "MODEL is for project briefs. COMPLETION_MODEL is for draft continuations.",
+    "各字段均可省略。API_KEY 留空时使用本地建议。",
+    "BASE_URL 填 API 根地址，Prompt Tab 会追加 /chat/completions。",
+    "MODEL 用于项目简报，COMPLETION_MODEL 用于草稿续写。"
+  ],
   "BASE_URL": "https://api.openai.com/v1",
   "API_KEY": "",
   "MODEL": "gpt-4o-mini",

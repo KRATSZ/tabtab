@@ -1,0 +1,2 @@
+"NSAccessibilityUsageDescription" = "Prompt Tab 需要辨識目前的 AI 輸入欄位，並貼上你選擇的草稿。";
+"NSInputMonitoringUsageDescription" = "Prompt Tab 需要在支援的 AI 輸入欄位中偵測輸入和快速鍵，以提供續寫和提示詞建議。";

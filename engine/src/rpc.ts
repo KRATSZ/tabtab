@@ -24,7 +24,10 @@ const identifier = (value: unknown): value is string =>
   typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\p{Cc}]/u.test(value);
 
 export function router(precompute: Precompute, completion = new Completion(),
-                       { habits, library }: { habits?: HabitStore; library?: PromptLibrary } = {}) {
+                       { habits, library, configurationIssue, cloudEnabled }: {
+                         habits?: HabitStore; library?: PromptLibrary; configurationIssue?: string; cloudEnabled?: boolean;
+                       } = {}) {
+  const cloudState = { cloud_enabled: cloudEnabled, configuration_issue: configurationIssue };
   const active = new WeakMap<AbortSignal, AbortController>();
   const standalone = new AbortController().signal;
   const error = (code: number, message: string, id: unknown = null) =>
@@ -42,13 +45,13 @@ export function router(precompute: Precompute, completion = new Completion(),
     let result: unknown;
     switch (method) {
       case "health":
-        result = { ok: true };
+        result = { ok: true, ...cloudState };
         break;
       case "context.get":
       case "context.watch": {
         const repo = repoPath(params?.repoPath);
         if (!repo) return fail(-32602, "Expected an absolute repoPath");
-        result = method === "context.get" ? precompute.get(repo) : precompute.watch(repo);
+        result = method === "context.get" ? precompute.get(repo) : { ...precompute.watch(repo), ...cloudState };
         break;
       }
       case "library.search": {

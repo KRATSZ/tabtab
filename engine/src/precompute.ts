@@ -1,5 +1,6 @@
 import { GitAdapter, watchStamp, type ContextAdapter, type ContextChunk } from "./adapters";
 import { SecretScrubber } from "./scrubber";
+import { chatCompletionsURL, type CloudConfig } from "./config";
 
 export interface Brief {
   status_line: string;
@@ -7,12 +8,6 @@ export interface Brief {
   compact_brief: string;
 }
 
-export interface CloudConfig {
-  BASE_URL?: string;
-  API_KEY?: string;
-  MODEL?: string;
-  COMPLETION_MODEL?: string;
-}
 type Entry = {
   brief?: Brief;
   stamp?: string;
@@ -182,10 +177,10 @@ export class Precompute {
   }
 
   private async cloudBrief(chunks: ContextChunk[]): Promise<Brief | undefined> {
-    const { API_KEY, BASE_URL = "https://api.openai.com/v1", MODEL = "gpt-4o-mini" } = this.cloud;
+    const { API_KEY, BASE_URL, MODEL = "gpt-4o-mini" } = this.cloud;
     if (!API_KEY) return;
-    const endpoint = new URL(BASE_URL.replace(/\/+$/, "") + "/chat/completions");
-    if (!["https:", "http:"].includes(endpoint.protocol)) return;
+    const endpoint = chatCompletionsURL(BASE_URL);
+    if (!endpoint) return;
     const response = await this.fetcher(endpoint, {
       method: "POST",
       headers: { Authorization: "Bearer " + API_KEY, "Content-Type": "application/json" },

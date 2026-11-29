@@ -68,3 +68,34 @@ final class AppLifecycleTests: XCTestCase {
         XCTAssertEqual(quits, 1)
     }
 }
+
+extension AppLifecycleTests {
+    @MainActor
+    func testConfigurationSyntaxErrorAppearsInMenuWithRepairAction() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("config.json")
+        XCTAssertNil(ShellConfig.load(from: file).issue)
+        try Data("{}".utf8).write(to: file)
+        XCTAssertNil(ShellConfig.load(from: file).issue)
+        try Data("{ trailing".utf8).write(to: file)
+        let controller = AppController(config: ShellConfig.load(from: file), text: AppText(language: "en"))
+        let menu = NSMenu()
+        controller.menuNeedsUpdate(menu)
+        XCTAssertTrue(menu.items.contains { $0.title.contains("config.json") && $0.title.contains("valid JSON") })
+        XCTAssertEqual(menu.item(withTitle: "Open Configuration…")?.isEnabled, true)
+        XCTAssertEqual(menu.item(withTitle: "Quit Prompt Tab")?.isEnabled, true)
+    }
+
+    @MainActor
+    func testChineseMenuExplainsPermissionsAndKeepsQuitAvailable() async {
+        let controller = AppController(config: ShellConfig(), text: AppText(language: "zh-Hans"))
+        let menu = NSMenu()
+        controller.menuNeedsUpdate(menu)
+        XCTAssertEqual(menu.item(withTitle: "授权辅助功能…")?.isEnabled, true)
+        XCTAssertEqual(menu.item(withTitle: "授权输入监控…")?.isEnabled, true)
+        XCTAssertEqual(menu.item(withTitle: "退出 Prompt Tab")?.isEnabled, true)
+        XCTAssertTrue(menu.items.contains { $0.title.contains("显示建议") && $0.title.contains("快捷键") })
+    }
+}

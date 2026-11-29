@@ -1,4 +1,4 @@
-import type { CloudConfig } from "./precompute";
+import { chatCompletionsURL, type CloudConfig } from "./config";
 import { SecretScrubber } from "./scrubber";
 
 const maxStreamBytes = 64 * 1024;
@@ -12,8 +12,10 @@ export class Completion {
   }
 
   async suggest(compactBrief: string, prefix: string, examples: string[], cancellation: AbortSignal): Promise<string> {
-    const { API_KEY, BASE_URL = "https://api.openai.com/v1", COMPLETION_MODEL = "gpt-4o-mini" } = this.cloud;
+    const { API_KEY, BASE_URL, COMPLETION_MODEL = "gpt-4o-mini" } = this.cloud;
     if (!API_KEY || cancellation.aborted) return "";
+    const endpoint = chatCompletionsURL(BASE_URL);
+    if (!endpoint) return "";
     const controller = new AbortController();
     const cancel = () => controller.abort();
     cancellation.addEventListener("abort", cancel, { once: true });
@@ -21,7 +23,7 @@ export class Completion {
     try {
       // Race the entire operation, including providers that stall while streaming.
       return await Promise.race([
-        this.fetchSuffix(BASE_URL, API_KEY, COMPLETION_MODEL, compactBrief, prefix, examples, controller.signal),
+        this.fetchSuffix(endpoint, API_KEY, COMPLETION_MODEL, compactBrief, prefix, examples, controller.signal),
         new Promise<string>(resolve => {
           if (controller.signal.aborted) resolve("");
           else controller.signal.addEventListener("abort", () => resolve(""), { once: true });
@@ -36,10 +38,8 @@ export class Completion {
     }
   }
 
-  private async fetchSuffix(baseURL: string, key: string, model: string, compactBrief: string,
+  private async fetchSuffix(endpoint: URL, key: string, model: string, compactBrief: string,
                             prefix: string, examples: string[], signal: AbortSignal): Promise<string> {
-    const endpoint = new URL(baseURL.replace(/\/+$/, "") + "/chat/completions");
-    if (!["https:", "http:"].includes(endpoint.protocol)) return "";
     const scrub = (text: string) => this.scrubber.scrub(text);
     const response = await this.fetcher(endpoint, {
       method: "POST",

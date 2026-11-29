@@ -1,7 +1,8 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { ClaudeCodeAdapter, CodexAdapter, GitAdapter, ProgressAdapter, readPart } from "./adapters";
-import { Precompute, type CloudConfig } from "./precompute";
+import { Precompute } from "./precompute";
+import { cloudConfig } from "./config";
 import { Completion } from "./completion";
 import { router, serve } from "./rpc";
 import { HabitStore } from "./habits";
@@ -10,13 +11,9 @@ import { PromptLibrary } from "./library";
 
 const home = homedir();
 const support = join(home, "Library/Application Support/PromptTab");
-let config: CloudConfig = {};
-try { config = JSON.parse(await readPart(join(support, "config.json"), 64 * 1024)); } catch { /* No valid config. */ }
-const cloud: CloudConfig = {};
-for (const key of ["BASE_URL", "API_KEY", "MODEL", "COMPLETION_MODEL"] as const) {
-  const value = process.env[key] ?? config?.[key];
-  if (typeof value === "string" && value.trim()) cloud[key] = value.trim();
-}
+let config: unknown;
+try { config = JSON.parse(await readPart(join(support, "config.json"), 64 * 1024)); } catch { /* The host reports config file errors. */ }
+const { cloud, configurationIssue, cloudEnabled } = cloudConfig(config, process.env);
 const scrubber = new SecretScrubber(cloud.API_KEY);
 const compute = new Precompute([
   new GitAdapter(scrubber), new ClaudeCodeAdapter(home, 8, scrubber), new CodexAdapter(home, 8, scrubber), new ProgressAdapter(scrubber),
@@ -26,7 +23,7 @@ let library: PromptLibrary | undefined;
 try {
   habits = new HabitStore(join(support, "habits.sqlite"), Date.now, scrubber);
   library = new PromptLibrary(home, habits);
-  const server = await serve(join(support, "engine.sock"), router(compute, new Completion(cloud), { habits, library }));
+  const server = await serve(join(support, "engine.sock"), router(compute, new Completion(cloud), { habits, library, configurationIssue, cloudEnabled }));
   let stopping = false;
   const stop = async () => {
     if (stopping) return;
