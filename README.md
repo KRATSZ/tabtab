@@ -11,7 +11,7 @@ Prompt Tab 是一个 macOS 菜单栏工具。切回已识别的 Git 项目时，
 ```mermaid
 flowchart LR
     Git[Git 工作区] --> A[TypeScript / Bun 适配器]
-    Logs[Claude Code / Codex JSONL] --> A
+    Logs[本地 AI 会话] --> A
     Notes[progress.md / TODO.md] --> A
     A --> S[SecretScrubber]
     S --> P[后台预计算]
@@ -70,7 +70,7 @@ open build/PromptTab.app
 菜单中的 **打开配置…**（Open Configuration…）打开 `~/Library/Application Support/PromptTab/config.json`，首次会创建权限为 `0600` 的文件。也可使用 [config.example.json](config.example.json)。填写服务地址 `BASE_URL`、key 对应的 `API_KEY`、用于简报的 `MODEL` 和续写的 `COMPLETION_MODEL`，重启应用后生效。四个字段均可省略，同名环境变量优先。示例中的 `_help` 是字段说明。配置错误时菜单会提示检查相应字段或 JSON。无 key、服务失败或简报格式无效时，P0 使用 Git 和项目 Markdown 兜底。P1 在缺少 key 或请求失败时返回空续写。
 
 - `BASE_URL` 填写 HTTP(S) API 根路径，由应用追加 `/chat/completions`。简报需要支持 `/chat/completions` 和 `response_format: {"type":"json_object"}`。续写使用同端点的 SSE 流。
-- `desktopBundleIDs` 替换 Codex 和 Cursor 的默认 bundle ID。终端仍须通过独立的进程组检查。
+- `desktopBundleIDs` 替换默认桌面白名单，默认包含 Codex、Cursor、Devin 和 DeepSeek Harness。可从示例复制列表并移除要停用的 bundle ID。移除 Devin 或 DeepSeek Harness 也会停用对应的会话适配器。已有自定义列表需显式加入新 bundle ID。终端仍须通过独立的进程组检查。
 - `repositories` 提供候选 Git 根路径，适用于窗口标题只包含项目名的桌面客户端。宿主也会检查窗口文档路径、窗口标题和本机近期项目。候选名称重复时保持静默。
 - 宿主按 `bunPath`、`PROMPT_TAB_BUN`、应用包内的 Bun、PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun`、`/usr/local/bin/bun` 查找。找不到时，菜单显示 “Bun not found. Install Bun or set bunPath in Prompt Tab config.”
 - 宿主按 `engineEntry`、`PROMPT_TAB_ENGINE`、应用包内脚本、当前和上一级源码目录的顺序定位引擎。二进制和脚本的显式配置都支持 `~`。
@@ -116,6 +116,15 @@ JSON 模板需要字符串 `text`，可另设 `name`、`description` 和 `trigge
 ## 目标检测和数据范围
 
 终端白名单包括 Terminal、iTerm2、Ghostty 和 WezTerm。宿主从控制 TTY 读取内核的前台进程组，要求组长和组内同 TTY 的进程均可识别为 Claude Code、Codex、Aider 或 OpenCode。普通 shell、Vim、无法确认的 TTY 和没有 Git 根的目录保持静默。若终端未通过 AX 暴露选中的 TTY，只在单窗口且仅关联一个 TTY 时启用。多标签、tmux、后台服务式终端和自定义 CLI 包装器可能无法识别。桌面应用的回填依赖 AX 暴露的 AI 输入提示，界面版本或语言差异可能影响匹配。
+
+| 桌面应用 | 项目和输入识别 | 本地会话上下文 |
+| --- | --- | --- |
+| Codex | 窗口文档、标题和候选仓库，AX 识别 AI 输入 | `~/.codex/sessions` JSONL |
+| Cursor | 窗口文档、标题和候选仓库，AX 识别 AI 输入 | Git、项目 Markdown 和已有会话适配器 |
+| Devin（`com.exafunction.windsurf`） | 仅明确标记的 AI 输入。通过窗口路径、项目名、`workspaceStorage` 和近期窗口记录定位 Git 根 | 通过工作区标签和全局索引关联的本地 ACP v6 文本。未关联的会话、仅在 WAL 中的更新、Cascade `.pb` 和云会话使用通用兜底 |
+| DeepSeek Harness（`com.deepseek.dsh`） | 仅明确标记的对话输入。通过窗口路径、项目名和 `~/.dsh/storages/workspace.json` 中的工作区名定位 Git 根 | `~/.dsh/sessions` 的 zstd v4 JSONL。按日志中的工作目录分段，跳过 fork 继承历史和工具块 |
+
+Devin 和 Harness 可用 `repositories` 补充通过窗口标题匹配的 Git 根。窗口只有会话名、应用名或出现重名且无法关联路径时保持静默。两个适配器从最近的可用会话各取至多八条脱敏文本，单条最多 700 个 UTF-16 码元。扫描和解码均有上限。Harness 压缩文件限 2 MiB、解压后限 8 MiB，Devin 消息库主文件限 8 MiB。遇到不支持的格式或读取超时，简报继续使用 Git、项目 Markdown 和可用的其他适配器。
 
 上下文包括 Git 分支、工作区状态和 diff 统计，最近会话的用户／助手文本，以及两份 Markdown 的受限片段。引擎跳过 `.env*`，限定会话所属仓库，并在发送上下文前过滤已配置的 key、常见凭证格式和具有随机字符特征的长串。脱敏属于启发式过滤。启用 BYOK 后，过滤后的项目内容会发送到配置的服务，服务商的数据保留规则适用。
 
