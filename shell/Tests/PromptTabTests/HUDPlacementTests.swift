@@ -35,3 +35,28 @@ final class HUDPlacementTests: XCTestCase {
         XCTAssertEqual(fullScreen.minY, left.visibleFrame.minY + 12)
     }
 }
+
+extension HUDPlacementTests {
+    func testLayoutMeasuresLoadingContinuationAndAtMostThreeNavigationRows() {
+        let brief = Brief(statusLine: "进度", nextPrompts: ["A 中文", "B", "C", "D"], compactBrief: "")
+        XCTAssertEqual(HUDPlacement.rows(brief: nil, continuation: nil, library: nil), 0)
+        XCTAssertEqual(HUDPlacement.rows(brief: brief, continuation: nil, library: nil), 3)
+        XCTAssertEqual(HUDPlacement.rows(brief: brief, continuation: "append", library: nil), 0)
+        let query = LibraryQuery("/", startsAtBoundary: true)!
+        XCTAssertEqual(HUDPlacement.rows(brief: brief, continuation: nil, library: .init(query: query, entries: nil)), 0)
+    }
+}
+
+
+extension HUDPlacementTests {
+    func testMouseHitsOnlyRenderedSuggestionRowsAndDismissButton() {
+        let size = CGSize(width: 560, height: 116)
+        XCTAssertEqual(HUDLayout.hit(at: .init(x: 120, y: 75), size: size, suggestions: 3), .suggestion(0))
+        XCTAssertEqual(HUDLayout.hit(at: .init(x: 120, y: 48), size: size, suggestions: 3), .suggestion(1))
+        XCTAssertEqual(HUDLayout.hit(at: .init(x: 120, y: 20), size: size, suggestions: 3), .suggestion(2))
+        XCTAssertNil(HUDLayout.hit(at: .init(x: 120, y: 48), size: size, suggestions: 1))
+        XCTAssertNil(HUDLayout.hit(at: .init(x: 120, y: 48), size: size, suggestions: 0))
+        XCTAssertNil(HUDLayout.hit(at: .init(x: 1, y: 48), size: size, suggestions: 3))
+        XCTAssertEqual(HUDLayout.hit(at: .init(x: 539, y: 98), size: size, suggestions: 0), .dismiss)
+    }
+}

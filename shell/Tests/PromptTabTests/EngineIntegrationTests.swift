@@ -176,6 +176,34 @@ final class EngineIntegrationTests: XCTestCase {
         }
     }
 
+    func testSettingsConnectionWithLocalHTTPMock() async throws {
+        let fixture = try await Fixture()
+        defer { fixture.cleanUp() }
+        var fields = ServiceFields(base: fixture.baseURL, brief: "test-brief", continuation: "test-continuation")
+        let empty = await ServiceConnection.test(fields, key: "")
+        XCTAssertEqual(empty, .failed("Enter an API key to test the connection.", nil))
+        let before = try await fixture.observations()
+        XCTAssertEqual(before.count, 0)
+        let success = await ServiceConnection.test(fields, key: "test-connection")
+        guard case .success(let duration) = success else { return XCTFail("Expected both models to connect") }
+        XCTAssertGreaterThanOrEqual(duration, 0)
+        let after = try await fixture.observations()
+        XCTAssertEqual(after.count, 2)
+
+        let denied = await ServiceConnection.test(fields, key: "test-denied")
+        guard case .failed(let message, .some) = denied else { return XCTFail("Expected a timed key error") }
+        XCTAssertEqual(message, "The AI service rejected the key. Check your API key in Settings → AI Service.")
+        let quota = await ServiceConnection.test(fields, key: "test-quota")
+        XCTAssertEqual(quota.message, "The AI service is limiting requests. Check your quota or try again shortly.")
+
+        fields.continuation = "missing-model"
+        let wrongModel = await ServiceConnection.test(fields, key: "test-connection")
+        XCTAssertEqual(wrongModel.message, "The service rejected the continuation model. Check that it supports streaming.")
+        fields.base += "/chat/completions"
+        let invalid = await ServiceConnection.test(fields, key: "test-connection")
+        XCTAssertEqual(invalid, .failed(SettingsFailure.invalidAddress.message, nil))
+    }
+
     func testHealthDistinguishesEngineStartupFromFailure() async throws {
         let fixture = try await Fixture(engineKind: .gated)
         defer { fixture.cleanUp() }

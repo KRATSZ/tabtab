@@ -1,28 +1,20 @@
 import ApplicationServices
 import Foundation
-import os
 
 struct InputPermissions {
     static let firstRequestKey = "PromptTab.permissionRequestMade"
 
-    struct Status {
+    struct Status: Equatable {
         let accessibility: Bool
         let inputMonitoring: Bool
         var allGranted: Bool { accessibility && inputMonitoring }
     }
 
-    private static let log = Logger(subsystem: "com.prompttab.app", category: "Permissions")
     var defaults: UserDefaults = .standard
     var accessibilityAllowed: () -> Bool = AXIsProcessTrusted
     var inputMonitoringAllowed: () -> Bool = CGPreflightListenEventAccess
-    var requestAccessibility: () -> Void = {
-        Self.log.notice("Requesting Accessibility permission")
-        _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
-    }
-    var requestInputMonitoring: () -> Void = {
-        Self.log.notice("Requesting Input Monitoring permission")
-        _ = CGRequestListenEventAccess()
-    }
+    var requestAccessibility: () -> Void = {}
+    var requestInputMonitoring: () -> Void = {}
 
     func check() -> Status {
         Status(accessibility: accessibilityAllowed(), inputMonitoring: inputMonitoringAllowed())

@@ -3,6 +3,39 @@ import ApplicationServices
 import Carbon
 import ProcessProbe
 
+enum RepositorySource: String, Codable {
+    case terminal, window, session
+
+    var title: String {
+        switch self {
+        case .terminal: return "Terminal working directory"
+        case .window: return "Window title or document"
+        case .session: return "Session"
+        }
+    }
+}
+
+struct RecentRepository: Codable, Equatable, Identifiable {
+    let path: String
+    let source: RepositorySource
+    var id: String { path }
+
+    static let defaultsKey = "PromptTab.recentRepositories"
+
+    static func load(_ defaults: UserDefaults) -> [Self] {
+        guard let data = defaults.data(forKey: defaultsKey) else { return [] }
+        return (try? JSONDecoder().decode([Self].self, from: data)) ?? []
+    }
+
+    static func record(_ item: Self, in defaults: UserDefaults) -> [Self] {
+        let existing = load(defaults)
+        guard existing.first != item else { return existing }
+        let updated = [item] + existing.filter { $0.path != item.path }.prefix(11)
+        defaults.set(try? JSONEncoder().encode(updated), forKey: defaultsKey)
+        return updated
+    }
+}
+
 package struct ActiveTarget {
     let pid: pid_t
     let window: AXUIElement
@@ -12,10 +45,20 @@ package struct ActiveTarget {
     let acceptsPaste: Bool
     let secureInput: Bool
     let terminalSession: TTYSession?
+    let repositorySource: RepositorySource
 
     package init(
         pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
         acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?
+    ) {
+        self.init(pid: pid, window: window, focus: focus, repo: repo, frame: frame, acceptsPaste: acceptsPaste,
+                  secureInput: secureInput, terminalSession: terminalSession,
+                  repositorySource: terminalSession == nil ? .window : .terminal)
+    }
+
+    init(
+        pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
+        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?, repositorySource: RepositorySource
     ) {
         self.pid = pid
         self.window = window
@@ -25,12 +68,15 @@ package struct ActiveTarget {
         self.acceptsPaste = acceptsPaste
         self.secureInput = secureInput
         self.terminalSession = terminalSession
+        self.repositorySource = repositorySource
+    }
+
+    func sameSwitch(as other: ActiveTarget) -> Bool {
+        pid == other.pid && repo == other.repo && CFEqual(window, other.window) && terminalSession == other.terminalSession
     }
 
     func sameDestination(as other: ActiveTarget) -> Bool {
-        pid == other.pid && repo == other.repo && CFEqual(window, other.window)
-            && sameFocus(as: other)
-            && terminalSession == other.terminalSession
+        sameSwitch(as: other) && sameFocus(as: other)
     }
 
     // Terminal AX ranges can refer to scrollback, not the agent's composer.
@@ -67,8 +113,8 @@ package struct ActiveTarget {
 
 @MainActor
 final class ActiveTargetDetector {
-    private let policy: TargetPolicy
-    private let configuredRepos: [String]
+    private var policy: TargetPolicy
+    private var configuredRepos: [String]
     private let defaults: UserDefaults
     private var memory: [String: [String]] = [:]
     private var desktopWorkspaces: [String: (updated: TimeInterval, values: [DesktopWorkspace])] = [:]
@@ -76,7 +122,17 @@ final class ActiveTargetDetector {
 
     init(config: ShellConfig, defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        policy = TargetPolicy(desktopBundles: config.desktopBundleIDs.map(Set.init) ?? TargetPolicy.desktopDefaults)
+        policy = Self.policy(config)
+        configuredRepos = config.repositories ?? []
+    }
+
+    private static func policy(_ config: ShellConfig) -> TargetPolicy {
+        TargetPolicy(desktopBundles: config.desktopBundleIDs.map(Set.init) ?? TargetPolicy.desktopDefaults,
+                     terminalBundles: config.terminalBundleIDs.map(Set.init) ?? TargetPolicy.terminalBundles)
+    }
+
+    func configure(_ config: ShellConfig) {
+        policy = Self.policy(config)
         configuredRepos = config.repositories ?? []
     }
 
@@ -84,7 +140,7 @@ final class ActiveTargetDetector {
         guard AXIsProcessTrusted(),
             let app = NSWorkspace.shared.frontmostApplication,
             let bundle = app.bundleIdentifier,
-            policy.desktopBundles.contains(bundle) || TargetPolicy.terminalBundles.contains(bundle)
+            policy.desktopBundles.contains(bundle) || policy.enabledTerminalBundles.contains(bundle)
         else { return nil }
         return app
     }
@@ -122,13 +178,13 @@ final class ActiveTargetDetector {
         let chatOnly = DesktopInputPolicy.requiresChatFocus(bundle)
         guard policy.kind(bundle: bundle, foregroundCommand: nil) == .desktop,
             !chatOnly || (!secureInput && isAIInput(bundle, focus: focus, role: role, window: window)),
-            let repo = desktopRepo(document: document, title: title, bundle: bundle)
+            let (repo, source) = desktopRepo(document: document, title: title, bundle: bundle)
         else { return nil }
         if !chatOnly { remember(repo, for: bundle) }
         return ActiveTarget(
             pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
             acceptsPaste: !secureInput && (chatOnly || isAIInput(bundle, focus: focus, role: role, window: window)),
-            secureInput: secureInput, terminalSession: nil)
+            secureInput: secureInput, terminalSession: nil, repositorySource: source)
     }
 
     private func foregroundSession(
@@ -209,16 +265,15 @@ final class ActiveTargetDetector {
         }
     }
 
-    private func desktopRepo(document: String?, title: String, bundle: String) -> String? {
+    private func desktopRepo(document: String?, title: String, bundle: String) -> (String, RepositorySource)? {
         if DesktopInputPolicy.requiresChatFocus(bundle) {
-            if let direct = DesktopWorkspaces.directRepo(document: document, title: title) { return direct }
+            if let direct = DesktopWorkspaces.directRepo(document: document, title: title) { return (direct, .window) }
             let cached = desktopWorkspaces[bundle]
             let now = ProcessInfo.processInfo.systemUptime
             if (cached == nil || now - (cached?.updated ?? 0) > 5), loadingWorkspaces.insert(bundle).inserted {
                 let home = FileManager.default.homeDirectoryForCurrentUser
-                let configured = configuredRepos
                 DispatchQueue.global(qos: .utility).async {
-                    let values = DesktopWorkspaces.read(bundle: bundle, home: home) + DesktopWorkspaces.configured(configured)
+                    let values = DesktopWorkspaces.read(bundle: bundle, home: home)
                     DispatchQueue.main.async { [weak self] in
                         self?.desktopWorkspaces[bundle] = (ProcessInfo.processInfo.systemUptime, values)
                         self?.loadingWorkspaces.remove(bundle)
@@ -226,14 +281,20 @@ final class ActiveTargetDetector {
                 }
             }
             guard let cached else { return nil }
-            return DesktopWorkspaces.matchingRepo(title: title, candidates: cached.values)
+            let configured = DesktopWorkspaces.configured(configuredRepos)
+            let sessions = cached.values
+            guard let match = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions + configured)
+            else { return nil }
+            let source: RepositorySource = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions) == match
+                ? .session : .window
+            return (match, source)
         }
         let segments = title.components(separatedBy: " — ").flatMap { $0.components(separatedBy: " - ") }
         for value in [document].compactMap({ $0 }) + segments + [title] {
             let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
             let expanded = NSString(string: raw).expandingTildeInPath
             let path = URL(string: expanded).flatMap { $0.isFileURL ? $0.path : nil } ?? expanded
-            if FileManager.default.fileExists(atPath: path), let repo = Self.repoRoot(path) { return repo }
+            if FileManager.default.fileExists(atPath: path), let repo = Self.repoRoot(path) { return (repo, .window) }
         }
         let history = recent(bundle)
         let candidates = Set(
@@ -242,11 +303,11 @@ final class ActiveTargetDetector {
             })
         let names = Set(segments.map { $0.trimmingCharacters(in: .whitespaces).lowercased() })
         let matches = candidates.filter { names.contains(URL(fileURLWithPath: $0).lastPathComponent.lowercased()) }
-        if matches.count == 1 { return matches.first }
+        if matches.count == 1, let match = matches.first { return (match, .window) }
         // An unmatched named project may be a different repo. Reuse history only for generic titles.
         let genericTitles = ["", "codex", "cursor", "new chat"]
         if matches.isEmpty, genericTitles.contains(title.lowercased()), history.count == 1 {
-            return history.first.flatMap(Self.repoRoot)
+            return history.first.flatMap(Self.repoRoot).map { ($0, .session) }
         }
         return nil
     }

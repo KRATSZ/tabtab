@@ -55,6 +55,20 @@ final class AppLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testMainMenuHasAppOnlySettingsAndWindowCloseShortcuts() async throws {
+        _ = NSApplication.shared
+        let controller = AppController(config: ShellConfig(), text: AppText(language: "en"))
+        let appMenu = try XCTUnwrap(controller.makeMainMenu().items.first?.submenu)
+        XCTAssertEqual(appMenu.item(withTitle: "Settings…")?.keyEquivalent, ",")
+        XCTAssertEqual(appMenu.item(withTitle: "Settings…")?.keyEquivalentModifierMask, .command)
+        XCTAssertEqual(appMenu.item(withTitle: "Close Window")?.keyEquivalent, "w")
+        let statusMenu = NSMenu()
+        controller.menuNeedsUpdate(statusMenu)
+        XCTAssertEqual(statusMenu.item(withTitle: "Settings…")?.keyEquivalent, "")
+        XCTAssertTrue(statusMenu.items.contains { $0.title == "Show Welcome Guide…" })
+    }
+
+    @MainActor
     func testMainMenuHandlesCommandQ() async throws {
         _ = NSApplication.shared
         var quits = 0

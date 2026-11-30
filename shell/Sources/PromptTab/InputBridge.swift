@@ -56,6 +56,14 @@ package struct RecentInput {
     }
 }
 
+enum NumberShortcut {
+    static func index(code: Int64, flags: CGEventFlags, repeating: Bool, count: Int, enabled: Bool, targetActive: Bool) -> Int? {
+        guard enabled, targetActive, flags == .maskAlternate, !repeating, (18...20).contains(code) else { return nil }
+        let index = Int(code - 18)
+        return index < count ? index : nil
+    }
+}
+
 package final class InputBridge {
     package typealias Cancel = () -> Void
     package typealias Schedule = (Int, @escaping () -> Void) -> Cancel
@@ -74,6 +82,11 @@ package final class InputBridge {
     package var feedback: ((LibraryPrompt, FeedbackEvent, String, String?) -> Void)?
     package var libraryVisible: (() -> Bool)?
     package var currentTarget: (() -> ActiveTarget?)?
+    var numberShortcuts = true
+    var suggestionCount: (() -> Int)?
+    var applyNumber: ((Int) -> Bool)?
+    var dismissHUD: (() -> Bool)?
+    var hudContainsPointer: ((CGPoint) -> Bool)?
     var suggestionChanged: (() -> Void)?
     package private(set) var suffix: String?
     private var library: LibraryList?
@@ -417,6 +430,7 @@ package final class InputBridge {
             return event
         }
         guard type == .keyDown else {
+            if hudContainsPointer?(event.location) == true { return event }
             clear(startsAtBoundary: false)
             return event
         }
@@ -429,7 +443,16 @@ package final class InputBridge {
         }
         let target = currentTarget?()
         updateTarget(target)
-        guard let target, target.acceptsPaste, !target.secureInput else { return event }
+        guard let target, !target.secureInput else { return event }
+        let flags = shortcutFlags(event)
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
+        if code == 53, flags.isEmpty, !repeating, libraryVisible?() != true, dismissHUD?() == true { return nil }
+        guard target.acceptsPaste else { return event }
+        if let index = NumberShortcut.index(code: code, flags: flags, repeating: repeating,
+            count: suggestionCount?() ?? 0, enabled: numberShortcuts, targetActive: true) {
+            return applyNumber?(index) == true ? nil : event
+        }
         let key = key(for: event)
         if case .text(let text) = key, prefix.isEmpty, text.first == "/" || text.first == "$",
             let position = target.textBeforeCursor(utf16Length: 1)
@@ -437,11 +460,16 @@ package final class InputBridge {
             startsAtBoundary = !position.selecting && (position.text.isEmpty || position.text == " ")
         }
         let handled = receive(key, repo: target.repo, secure: target.secureInput)
+        if case .escape = key, handled { _ = dismissHUD?() }
         return handled ? nil : event
     }
 
+    private func shortcutFlags(_ event: CGEvent) -> CGEventFlags {
+        event.flags.intersection([.maskAlternate, .maskControl, .maskShift, .maskCommand, .maskSecondaryFn])
+    }
+
     private func key(for event: CGEvent) -> Key {
-        let flags = event.flags.intersection([.maskAlternate, .maskControl, .maskShift, .maskCommand, .maskSecondaryFn])
+        let flags = shortcutFlags(event)
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         switch code {
         case 48 where flags == (mode == .coexist ? .maskAlternate : []):

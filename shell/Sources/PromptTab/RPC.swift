@@ -311,11 +311,13 @@ final class EngineClient: @unchecked Sendable {
 
     init(
         config: ShellConfig, support: URL = ShellConfig.support,
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        environment: [String: String] = ProcessInfo.processInfo.environment, managed: Bool = false
     ) {
         self.config = config
-        self.environment = environment
-        socketPath = support.appendingPathComponent("engine.sock").path
+        socketPath = support.appendingPathComponent(managed ? "app.sock" : "engine.sock").path
+        var childEnvironment = environment
+        if managed { childEnvironment["PROMPT_TAB_APP_SOCKET"] = "1" }
+        self.environment = childEnvironment
         connection = UnixConnection(path: socketPath)
     }
 

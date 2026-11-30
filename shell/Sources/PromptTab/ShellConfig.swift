@@ -2,6 +2,7 @@ import Foundation
 
 struct ShellConfig: Decodable {
     var desktopBundleIDs: [String]?
+    var terminalBundleIDs: [String]?
     var repositories: [String]?
     var bunPath: String?
     var engineEntry: String?
@@ -20,7 +21,7 @@ struct ShellConfig: Decodable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case desktopBundleIDs, repositories, bunPath, engineEntry
+        case desktopBundleIDs, terminalBundleIDs, repositories, bunPath, engineEntry
     }
 
     static let support = FileManager.default.homeDirectoryForCurrentUser

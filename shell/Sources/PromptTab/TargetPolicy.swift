@@ -11,14 +11,18 @@ package struct TargetPolicy {
     ]
     private static let agents: Set<String> = ["claude", "codex", "aider", "opencode"]
     let desktopBundles: Set<String>
+    let enabledTerminalBundles: Set<String>
 
-    package init(desktopBundles: Set<String>) { self.desktopBundles = desktopBundles }
+    package init(desktopBundles: Set<String>, terminalBundles: Set<String> = TargetPolicy.terminalBundles) {
+        self.desktopBundles = desktopBundles
+        enabledTerminalBundles = terminalBundles
+    }
 
     package enum Kind: Equatable { case desktop, terminal }
 
     package func kind(bundle: String, foregroundCommand: String?) -> Kind? {
         if Self.terminalBundles.contains(bundle) {
-            guard let foregroundCommand, Self.agents.contains(foregroundCommand) else { return nil }
+            guard enabledTerminalBundles.contains(bundle), let foregroundCommand, Self.agents.contains(foregroundCommand) else { return nil }
             return .terminal
         }
         return desktopBundles.contains(bundle) ? .desktop : nil

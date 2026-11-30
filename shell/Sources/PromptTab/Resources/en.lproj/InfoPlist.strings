@@ -1,0 +1,2 @@
+"NSAccessibilityUsageDescription" = "Prompt Tab identifies the active AI input field and pastes the draft you choose.";
+"NSInputMonitoringUsageDescription" = "Prompt Tab detects typing and shortcuts for continuations and prompt library suggestions in supported AI inputs.";

@@ -4,105 +4,188 @@ import SwiftUI
 private final class GhostPanel: NSPanel {
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    var hit: ((CGPoint) -> HUDLayout.Hit?)?
+    var activateHit: ((HUDLayout.Hit) -> Void)?
+    private var pressed: HUDLayout.Hit?
+
+    func cancelPress() { pressed = nil }
+
+    override func sendEvent(_ event: NSEvent) {
+        // Handle clicks in the nonactivating panel without SwiftUI's key-window button tracking.
+        switch event.type {
+        case .leftMouseDown:
+            pressed = hit?(event.locationInWindow)
+            if pressed != nil { return }
+        case .leftMouseUp:
+            if let pressed {
+                self.pressed = nil
+                if hit?(event.locationInWindow) == pressed { activateHit?(pressed) }
+                return
+            }
+        default: break
+        }
+        super.sendEvent(event)
+    }
 }
 
 private final class HUDHostingView: NSHostingView<HUDContent> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-private struct HUDContent: View {
+struct HUDContent: View {
     let brief: Brief?
     let continuation: String?
     let library: LibraryList?
-    let selection: Int
+    let project: String
+    let loading: Bool
     let pasteEnabled: Bool
     let mode: ShortcutMode
-    let select: (Int) -> Void
+    let numberShortcuts: Bool
+    let text: AppText
+    let select: ((Int) -> Void)?
+    let dismiss: (() -> Void)?
+
+    private var shortcut: String { mode == .coexist ? "⌥Tab" : "Tab" }
+    private var prompts: ArraySlice<String> { brief?.nextPrompts.prefix(3) ?? [] }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: HUDLayout.spacing) {
+            header
             if let library {
                 libraryResults(library)
             } else if let continuation {
-                Text(continuation)
-                    .font(.system(size: 13))
-                    .lineLimit(1)
-                    .help(continuation)
-                Text((mode == .coexist ? "⌥Tab" : "Tab") + " to append")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-            } else if let brief {
-                navigation(brief)
+                line(continuation).font(.system(size: 13))
+            } else {
+                ForEach(prompts.indices, id: \.self, content: row)
+                if !pasteEnabled, !prompts.isEmpty {
+                    line(text("Focus the AI input to paste a draft")).font(.system(size: 11)).foregroundStyle(.secondary)
+                }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, HUDLayout.horizontalInset)
+        .padding(.vertical, HUDLayout.verticalInset)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var header: some View {
+        HStack(spacing: 7) {
+            line(project).font(.system(size: 12, weight: .semibold))
+                .frame(maxWidth: 150, alignment: .leading).layoutPriority(1)
+            if library == nil, continuation == nil {
+                if loading {
+                    ProgressView().controlSize(.mini)
+                    line(text("Updating…")).foregroundStyle(.secondary)
+                } else if let brief {
+                    line(brief.statusLine).foregroundStyle(.secondary)
+                }
+            }
+            Spacer(minLength: 2)
+            if pasteEnabled, !prompts.isEmpty || continuation != nil || library?.entries?.isEmpty == false {
+                Text(shortcut)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .padding(.horizontal, 5).padding(.vertical, 2)
+                    .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
+                    .fixedSize()
+            }
+            if let dismiss {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                        .frame(width: HUDLayout.closeSize, height: HUDLayout.closeSize).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(text("Close suggestions"))
+                .help(text("Close suggestions (Esc)"))
+            }
+        }
+        .font(.system(size: 12))
+        .frame(height: HUDLayout.headerHeight)
+    }
+
+    private func line(_ value: String) -> some View {
+        Text(value).lineLimit(1).truncationMode(.tail).help(value)
+    }
+
+    private func row(_ index: Int) -> some View {
+        let label = HStack(spacing: 8) {
+            Text(String(index + 1))
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(index == 0 ? Color.accentColor : Color.secondary)
+                .frame(width: 17, height: 17)
+                .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                .accessibilityHidden(true)
+            line(prompts[index]).font(.system(size: 12))
+            Spacer(minLength: 0)
+            if numberShortcuts, pasteEnabled {
+                Text("⌥" + String(index + 1)).font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary).fixedSize()
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(height: HUDLayout.rowHeight)
+        .background(index == 0 ? Color.accentColor.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 5))
+        .contentShape(Rectangle())
+
+        return Group {
+            if let select, pasteEnabled {
+                Button { select(index) } label: { label }.buttonStyle(.plain)
+            } else {
+                label
+            }
+        }
     }
 
     @ViewBuilder
     private func libraryResults(_ list: LibraryList) -> some View {
         if let entries = list.entries {
             if entries.isEmpty {
-                Text("No matches").font(.system(size: 13))
+                line(text("No matches")).font(.system(size: 13))
             }
             ForEach(entries.indices, id: \.self) { index in
                 let prompt = entries[index]
                 HStack(spacing: 7) {
                     Image(systemName: index == list.selection ? "largecircle.fill.circle" : "circle")
-                        .font(.system(size: 10))
-                        .accessibilityHidden(true)
-                    Text(prompt.name).fontWeight(.semibold)
-                    Text(prompt.description).foregroundStyle(.secondary)
+                        .font(.system(size: 10)).accessibilityHidden(true)
+                    line(prompt.name).fontWeight(.semibold)
+                    line(prompt.description).foregroundStyle(.secondary)
                 }
                 .font(.system(size: 12))
-                .lineLimit(1)
                 .frame(maxWidth: .infinity, minHeight: 21, alignment: .leading)
                 .accessibilityAddTraits(index == list.selection ? .isSelected : [])
             }
             if !entries.isEmpty {
-                Text("↑/↓ to select · " + (mode == .coexist ? "⌥Tab" : "Tab") + " to paste · Esc to close")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                line(text("↑/↓ to select · Esc to close")).font(.system(size: 11)).foregroundStyle(.secondary)
             }
         } else {
-            Text("Searching prompts…").font(.system(size: 13))
+            line(text("Searching prompts…")).font(.system(size: 13))
         }
     }
+}
 
-    @ViewBuilder
-    private func navigation(_ brief: Brief) -> some View {
-        Text(brief.statusLine)
-            .font(.system(size: 13, weight: .semibold))
-            .lineLimit(1)
-            .help(brief.statusLine)
-        ForEach(brief.nextPrompts.indices, id: \.self) { index in
-            Button {
-                select(index)
-            } label: {
-                HStack(spacing: 7) {
-                    Image(systemName: index == selection ? "largecircle.fill.circle" : "circle")
-                        .font(.system(size: 10))
-                        .accessibilityHidden(true)
-                    Text(brief.nextPrompts[index]).lineLimit(1)
-                }
-                .font(.system(size: 12))
-                .frame(maxWidth: .infinity, minHeight: 21, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help(brief.nextPrompts[index])
-            .accessibilityAddTraits(index == selection ? .isSelected : [])
+enum HUDLayout {
+    static let horizontalInset: CGFloat = 13
+    static let verticalInset: CGFloat = 9
+    static let spacing: CGFloat = 5
+    static let headerHeight: CGFloat = 19
+    static let rowHeight: CGFloat = 21
+    static let closeSize: CGFloat = 16
+
+    enum Hit: Equatable { case suggestion(Int), dismiss }
+
+    static func hit(at point: CGPoint, size: CGSize, suggestions: Int) -> Hit? {
+        let y = size.height - point.y
+        let right = size.width - horizontalInset
+        guard point.x >= horizontalInset, point.x <= right else { return nil }
+        if (verticalInset..<(verticalInset + headerHeight)).contains(y), point.x >= right - closeSize {
+            return .dismiss
         }
-        Text(
-            pasteEnabled
-                ? (mode == .coexist ? "⌥Tab" : "Tab") + " to paste draft"
-                : "Focus the AI input to paste a draft"
-        )
-        .font(.system(size: 11))
-        .foregroundStyle(.secondary)
-        .lineLimit(1)
+        let firstRow = verticalInset + headerHeight + spacing
+        for index in 0..<min(3, max(0, suggestions)) {
+            let top = firstRow + CGFloat(index) * (rowHeight + spacing)
+            if (top..<(top + rowHeight)).contains(y) { return .suggestion(index) }
+        }
+        return nil
     }
 }
 
@@ -112,17 +195,23 @@ struct HUDPlacement {
         let visibleFrame: CGRect
     }
 
-    static func frame(for target: CGRect, primary: CGRect, displays: [Display], rows: Int) -> CGRect? {
+    static func rows(brief: Brief?, continuation: String?, library: LibraryList?) -> Int {
+        if let library { return library.entries?.count ?? 0 }
+        return continuation == nil ? min(3, brief?.nextPrompts.count ?? 0) : 0
+    }
+
+    static func frame(
+        for target: CGRect, primary: CGRect, displays: [Display], rows: Int, showsFooter: Bool = true
+    ) -> CGRect? {
         // AX and AppKit both use points. Only the origin and vertical direction differ.
         let window = CGRect(x: target.minX, y: primary.maxY - target.maxY, width: target.width, height: target.height)
-        guard let screen = displays.max(by: {
+        guard rows >= 0, let screen = displays.max(by: {
             area($0.frame.intersection(window)) < area($1.frame.intersection(window))
         }) else { return nil }
-
         let usable = screen.visibleFrame.intersection(window)
         guard !usable.isNull else { return nil }
         let width = min(560, usable.width - 20)
-        let height = CGFloat(57 + 26 * rows)
+        let height = CGFloat((showsFooter ? 57 : 38) + 26 * rows)
         guard width >= 160, usable.height >= height + 20 else { return nil }
         return CGRect(x: usable.midX - width / 2, y: usable.minY + 12, width: width, height: height)
     }
@@ -132,25 +221,31 @@ struct HUDPlacement {
 
 @MainActor
 final class GhostBarHUD {
-    var selectedPrompt: String? {
-        guard let brief, brief.nextPrompts.indices.contains(selection) else { return nil }
-        return brief.nextPrompts[selection]
-    }
-    var isVisible: Bool { panel.isVisible }
+    var isVisible: Bool { visible && panel.isVisible }
     var isLibraryVisible: Bool { isVisible && library != nil }
     var visibleContinuation: String? { isVisible ? continuation : nil }
+    var suggestionCount: Int {
+        isVisible && library == nil && continuation == nil ? min(3, brief?.nextPrompts.count ?? 0) : 0
+    }
 
     private let panel = GhostPanel(
         contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
         backing: .buffered, defer: false)
     private let surface = NSVisualEffectView()
     private var hosting: HUDHostingView?
-    private var selection = 0
     private var brief: Brief?
     private var continuation: String?
     private var library: LibraryList?
+    private var project = ""
+    private var loading = false
     private var pasteEnabled = false
     private var mode: ShortcutMode = .coexist
+    private var numberShortcuts = true
+    private var visible = false
+    private var visibilityRevision = 0
+    var text = AppText()
+    var select: ((Int) -> Void)?
+    var dismiss: (() -> Void)?
 
     init() {
         panel.isOpaque = false
@@ -168,62 +263,107 @@ final class GhostBarHUD {
         surface.layer?.cornerRadius = 12
         surface.layer?.masksToBounds = true
         panel.contentView = surface
+        panel.hit = { [weak self] point in
+            guard let self, self.isVisible else { return nil }
+            return HUDLayout.hit(at: point, size: self.panel.frame.size, suggestions: self.pasteEnabled ? self.suggestionCount : 0)
+        }
+        panel.activateHit = { [weak self] hit in
+            switch hit {
+            case .suggestion(let index): self?.select?(index)
+            case .dismiss: self?.dismiss?()
+            }
+        }
+    }
+
+    func prompt(at index: Int) -> String? {
+        guard (0..<suggestionCount).contains(index) else { return nil }
+        return brief?.nextPrompts[index]
+    }
+
+    func containsPointer(_ point: CGPoint) -> Bool {
+        guard isVisible, let primary = NSScreen.screens.first else { return false }
+        return panel.frame.contains(CGPoint(x: point.x, y: primary.frame.maxY - point.y))
     }
 
     func hide() {
-        panel.orderOut(nil)
-        brief = nil
-        continuation = nil
-        library = nil
-        selection = 0
-        hosting?.removeFromSuperview()
-        hosting = nil
+        guard visible else { return }
+        visible = false
+        panel.cancelPress()
+        visibilityRevision += 1
+        let revision = visibilityRevision
+        panel.ignoresMouseEvents = true
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.orderOut(nil)
+            return
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = 0.10
+            panel.animator().alphaValue = 0
+        } completionHandler: { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.visibilityRevision == revision else { return }
+                self.panel.orderOut(nil)
+            }
+        }
     }
 
     func show(
         _ value: Brief?, continuation: String?, library: LibraryList?, on frame: CGRect,
-        pasteEnabled: Bool, mode: ShortcutMode
+        pasteEnabled: Bool, mode: ShortcutMode, project: String = "", loading: Bool = false,
+        numberShortcuts: Bool = true
     ) {
-        guard library != nil || continuation != nil || value?.nextPrompts.isEmpty == false else {
+        guard loading || library != nil || continuation != nil || value?.nextPrompts.isEmpty == false else {
             hide()
             return
         }
         let screens = NSScreen.screens
-        let rows = library != nil ? library?.entries?.count ?? 0
-            : (continuation == nil ? value?.nextPrompts.count ?? 0 : 0)
+        let rows = HUDPlacement.rows(brief: value, continuation: continuation, library: library)
         let displays = screens.map { HUDPlacement.Display(frame: $0.frame, visibleFrame: $0.visibleFrame) }
+        let showsFooter = !pasteEnabled || continuation != nil || library != nil || value?.nextPrompts.isEmpty != false
         guard let primary = screens.first,
-            let placement = HUDPlacement.frame(for: frame, primary: primary.frame, displays: displays, rows: rows)
+            let placement = HUDPlacement.frame(
+                for: frame, primary: primary.frame, displays: displays, rows: rows, showsFooter: showsFooter)
         else {
             hide()
             return
         }
 
-        if value != brief || continuation != self.continuation || library != self.library
-            || pasteEnabled != self.pasteEnabled || mode != self.mode
+        if hosting == nil || value != brief || continuation != self.continuation || library != self.library
+            || pasteEnabled != self.pasteEnabled || mode != self.mode || project != self.project
+            || loading != self.loading || numberShortcuts != self.numberShortcuts
         {
-            let previous = selectedPrompt
-            selection = previous.flatMap { value?.nextPrompts.firstIndex(of: $0) } ?? 0
             brief = value
             self.continuation = continuation
             self.library = library
             self.pasteEnabled = pasteEnabled
             self.mode = mode
+            self.project = project
+            self.loading = loading
+            self.numberShortcuts = numberShortcuts
             refreshContent()
         }
         if panel.frame != placement { panel.setFrame(placement, display: true) }
-        if !panel.isVisible { panel.orderFrontRegardless() }
+        guard !visible else { return }
+        visible = true
+        visibilityRevision += 1
+        panel.ignoresMouseEvents = false
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !panel.isVisible {
+            panel.alphaValue = reduceMotion ? 1 : 0
+            panel.orderFrontRegardless()
+        }
+        NSAnimationContext.runAnimationGroup { context in
+            context.duration = reduceMotion ? 0 : 0.10
+            panel.animator().alphaValue = 1
+        }
     }
 
     private func refreshContent() {
+        panel.cancelPress()
         let content = HUDContent(
-            brief: brief, continuation: continuation, library: library, selection: selection,
-            pasteEnabled: pasteEnabled,
-            mode: mode
-        ) { [weak self] index in
-            self?.selection = index
-            self?.refreshContent()
-        }
+            brief: brief, continuation: continuation, library: library, project: project, loading: loading,
+            pasteEnabled: pasteEnabled, mode: mode, numberShortcuts: numberShortcuts, text: text,
+            select: { [weak self] index in self?.select?(index) }, dismiss: { [weak self] in self?.dismiss?() })
         if let hosting {
             hosting.rootView = content
             return
