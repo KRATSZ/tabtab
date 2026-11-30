@@ -30,7 +30,8 @@ let library: PromptLibrary | undefined;
 try {
   habits = new HabitStore(join(support, "habits.sqlite"), Date.now, scrubber);
   library = new PromptLibrary(home, habits);
-  const server = await serve(join(support, "engine.sock"), router(compute, new Completion(cloud), { habits, library, configurationIssue, cloudEnabled }));
+  const socket = process.env.PROMPT_TAB_APP_SOCKET === "1" ? "app.sock" : "engine.sock";
+  const server = await serve(join(support, socket), router(compute, new Completion(cloud), { habits, library, configurationIssue, cloudEnabled }));
   let stopping = false;
   const stop = async () => {
     if (stopping) return;

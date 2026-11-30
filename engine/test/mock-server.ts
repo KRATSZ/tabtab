@@ -13,6 +13,17 @@ export function startMock() {
       if (path !== "/v1/chat/completions" || request.method !== "POST") return new Response(null, { status: 404 });
       const payload = await request.json() as Chat;
       requests.push(payload);
+      if (payload.messages.length === 1) {
+        const key = request.headers.get("Authorization");
+        if (key === "Bearer test-denied") return new Response("mock rejected the key", { status: 401 });
+        if (key === "Bearer test-quota") return new Response("mock limited requests", { status: 429 });
+        const expectedModel = payload.stream ? "test-continuation" : "test-brief";
+        if (key !== "Bearer test-connection" || payload.model !== expectedModel) {
+          return new Response("mock rejected parameters", { status: 400 });
+        }
+        if (payload.stream) return new Response('data: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n');
+        return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
+      }
       const input = payload.messages[1].content;
       const user: string = payload.stream ? JSON.parse(input).prefix : input;
       if (user.includes("fixture-300ms")) await Bun.sleep(300);

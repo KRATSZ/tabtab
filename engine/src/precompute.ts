@@ -188,6 +188,7 @@ export class Precompute {
       redirect: "error",
       signal: AbortSignal.timeout(12_000),
       body: JSON.stringify({
+        ...(endpoint.hostname === "api.deepseek.com" ? { thinking: { type: "disabled" } } : {}),
         model: this.scrubber.scrub(MODEL),
         response_format: { type: "json_object" },
         messages: [

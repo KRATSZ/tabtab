@@ -120,3 +120,27 @@ test("version-one database migration clears existing draft bytes and preserves r
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("clearing habits removes persistent events and in-memory examples", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
+  const path = join(dir, "habits.sqlite");
+  const store = new HabitStore(path);
+  try {
+    const prompt = { source: "template", id: "daily" };
+    store.record({ ...prompt, repoPath, event: "adopted", text: "Fixture example" });
+    expect(HabitStore.scoreFor(store.scores([prompt], repoPath), prompt)).toBeGreaterThan(0);
+    expect(store.recentExamples(repoPath)).toEqual(["Fixture example"]);
+    store.clear();
+    store.clear();
+    expect(store.recentExamples(repoPath)).toEqual([]);
+    expect(HabitStore.scoreFor(store.scores([prompt], repoPath), prompt)).toBe(0);
+    const reopened = new HabitStore(path);
+    try {
+      expect(HabitStore.scoreFor(reopened.scores([prompt], repoPath), prompt)).toBe(0);
+      expect(reopened.recentExamples(repoPath)).toEqual([]);
+    } finally { reopened.close(); }
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -47,6 +47,7 @@ export class Completion {
       redirect: "error",
       signal,
       body: JSON.stringify({
+        ...(endpoint.hostname === "api.deepseek.com" ? { thinking: { type: "disabled" } } : {}),
         model: scrub(model),
         max_tokens: 60,
         stream: true,

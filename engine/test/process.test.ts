@@ -19,7 +19,7 @@ async function eventually<T>(action: () => Promise<T | undefined>): Promise<T> {
 async function withEngine(run: (fixture: {
   home: string; support: string; socket: string;
   launch: typeof launch;
-  rpc: (method: string, params?: object) => Promise<any>;
+  rpc: (method: string, params?: object, endpoint?: string) => Promise<any>;
   mock: ReturnType<typeof startMock>;
 }) => Promise<void>) {
   const home = await mkdtemp(join(tmpdir(), "pt-"));
@@ -37,9 +37,9 @@ async function withEngine(run: (fixture: {
     children.push(child);
     return child;
   }
-  function rpc(method: string, params?: object) {
+  function rpc(method: string, params?: object, endpoint = socket) {
     return new Promise<any>((resolve, reject) => {
-      const client = createConnection(socket);
+      const client = createConnection(endpoint);
       let buffer = "";
       client.setTimeout(3_000, () => { client.destroy(); reject(new Error("RPC timed out")); });
       client.once("error", reject);
@@ -186,3 +186,38 @@ test("real HTTP mock covers 300 ms and 1.2 s and recovers after rate limiting", 
     expect(mock.requests).toHaveLength(9);
   });
 }, 10_000);
+
+
+test("app-owned engine restarts with saved settings while standalone engine stays running", async () => {
+  await withEngine(async ({ home, support, launch, rpc, mock }) => {
+    const appSocket = join(support, "app.sock");
+    const appRPC = (method: string, params?: object) => rpc(method, params, appSocket);
+    const config = join(support, "config.json");
+    const repoPath = join(home, "fixture");
+    await mkdir(repoPath);
+    await writeFile(config, JSON.stringify({ BASE_URL: mock.baseURL, MODEL: "first", COMPLETION_MODEL: "second" }));
+    launch();
+    await ready(rpc);
+    const firstApp = launch(true, { PROMPT_TAB_APP_SOCKET: "1", API_KEY: "", MODEL: undefined, COMPLETION_MODEL: undefined });
+    await ready(appRPC);
+    expect((await appRPC("health")).result.cloud_enabled).toBe(false);
+    expect((await appRPC("feedback.record", { repoPath, source: "template", id: "test", event: "adopted" })).result.recorded).toBe(true);
+    expect((await appRPC("habits.clear")).result).toEqual({ ok: true });
+    const db = new Database(join(support, "habits.sqlite"), { readonly: true });
+    try { expect(db.query("SELECT COUNT(*) AS count FROM habit_events").get()).toEqual({ count: 0 }); }
+    finally { db.close(); }
+    firstApp.stdin.end();
+    expect(await firstApp.exited).toBe(0);
+    expect((await rpc("health")).result.ok).toBe(true);
+
+    await writeFile(config, JSON.stringify({ BASE_URL: mock.baseURL, MODEL: "updated", COMPLETION_MODEL: "updated-stream" }));
+    const secondApp = launch(true, { PROMPT_TAB_APP_SOCKET: "1", API_KEY: "fixture-keychain-env", MODEL: undefined, COMPLETION_MODEL: undefined });
+    await ready(appRPC);
+    expect((await appRPC("health")).result.cloud_enabled).toBe(true);
+    expect((await appRPC("complete.suggest", { repoPath, prefix: "fixture" })).result.suffix).toBe(" then verify ✅");
+    expect(mock.requests.at(-1)?.model).toBe("updated-stream");
+    secondApp.stdin.end();
+    expect(await secondApp.exited).toBe(0);
+    expect((await rpc("health")).result.ok).toBe(true);
+  });
+}, 8_000);

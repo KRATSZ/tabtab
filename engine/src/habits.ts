@@ -24,7 +24,7 @@ export class HabitStore {
   private inMemory: boolean;
   private readonly examples = new Map<string, string[]>();
 
-  constructor(path: string, private readonly clock = Date.now, private readonly scrubber = new SecretScrubber()) {
+  constructor(private readonly path: string, private readonly clock = Date.now, private readonly scrubber = new SecretScrubber()) {
     this.inMemory = path === ":memory:";
     try { this.db = this.open(path); }
     catch { this.db = this.open(":memory:"); this.inMemory = true; }
@@ -99,6 +99,16 @@ export class HabitStore {
       const clean = this.scrubber.scrub(text).slice(0, 1024);
       this.examples.set(repoHash, [clean, ...(this.examples.get(repoHash) ?? [])].slice(0, 3));
     }
+  }
+
+  clear() {
+    if (this.inMemory && this.path !== ":memory:") {
+      const persistent = this.open(this.path);
+      try { persistent.exec("DELETE FROM habit_events"); }
+      finally { persistent.close(); }
+    }
+    this.db.exec("DELETE FROM habit_events");
+    this.examples.clear();
   }
 
   recentExamples(repo: string): string[] {

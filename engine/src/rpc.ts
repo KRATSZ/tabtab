@@ -44,6 +44,12 @@ export function router(precompute: Precompute, completion = new Completion(),
     if (params !== undefined && !record(params)) return fail(-32602, "Invalid params");
     let result: unknown;
     switch (method) {
+      case "habits.clear":
+        if (!habits) return fail(-32603, "Habits unavailable");
+        try { habits.clear(); }
+        catch { return fail(-32603, "Could not clear habits"); }
+        result = { ok: true };
+        break;
       case "health":
         result = { ok: true, ...cloudState };
         break;
