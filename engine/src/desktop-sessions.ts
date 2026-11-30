@@ -1,0 +1,401 @@
+import { Database } from "bun:sqlite";
+import { constants } from "node:fs";
+import { lstat, open, opendir, realpath } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
+import { constants as zstd, zstdDecompress } from "node:zlib";
+import { isEnv, message, object, repoMatcher, sessionDirectory, type ContextAdapter } from "./adapters";
+import { SecretScrubber } from "./scrubber";
+
+const KiB = 1024;
+const MiB = KiB * KiB;
+const metadataLimit = 256 * KiB;
+const sessionLimit = 32;
+const maxEntries = 4096;
+const deadlineMs = 600;
+
+async function withinBudget<T>(fallback: T, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      new Promise<T>(resolve => {
+        timer = setTimeout(() => { controller.abort(); resolve(fallback); }, deadlineMs);
+      }),
+      work(controller.signal),
+    ]);
+  } catch {
+    return fallback;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function localPath(home: string, path: string) {
+  const [base, actual] = await Promise.all([realpath(home), realpath(path)]);
+  return !isEnv(actual) && actual === resolve(base, relative(home, path))
+    && (actual === base || actual.startsWith(base + sep));
+}
+
+async function readFile(home: string, path: string, limit: number, signal: AbortSignal) {
+  try {
+    if (signal.aborted || !await localPath(home, path) || signal.aborted) return;
+    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const before = await handle.stat();
+      if (signal.aborted || !before.isFile() || before.nlink !== 1 || before.size > limit) return;
+      const buffer = Buffer.alloc(before.size + 1);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      const after = await handle.stat();
+      if (!signal.aborted && bytesRead === before.size && after.size === before.size && after.ctimeMs === before.ctimeMs) {
+        return buffer.subarray(0, bytesRead);
+      }
+    } finally {
+      await handle.close();
+    }
+  } catch {
+    // The other application may replace the file while it is open.
+  }
+}
+
+function json(text: string) {
+  try { return object(JSON.parse(text)); } catch { return {}; }
+}
+
+async function readJSON(home: string, path: string, signal: AbortSignal) {
+  const buffer = await readFile(home, path, metadataLimit, signal);
+  return buffer ? json(buffer.toString("utf8")) : {};
+}
+
+type Entry = { path: string; modified: number; stamp: string };
+
+async function scan(home: string, root: string, depth: number, accept: (name: string) => boolean, signal: AbortSignal) {
+  const entries: Entry[] = [];
+  let remaining = maxEntries;
+  async function visit(path: string, level: number) {
+    try {
+      for await (const entry of await opendir(path)) {
+        if (--remaining < 0 || signal.aborted) break;
+        if (isEnv(entry.name)) continue;
+        const child = join(path, entry.name);
+        if (entry.isDirectory() && level > 0) await visit(child, level - 1);
+        if (!entry.isFile() || !accept(entry.name)) continue;
+        const info = await lstat(child).catch(() => undefined);
+        if (info?.isFile()) entries.push({
+          path: child, modified: info.mtimeMs, stamp: [info.ino, info.size, info.mtimeMs, info.ctimeMs].join(":"),
+        });
+      }
+    } catch {
+      // Missing, unreadable or rotated directory.
+    }
+  }
+
+  if (!signal.aborted && await localPath(home, root).catch(() => false)) await visit(root, depth);
+  return remaining < 0 || signal.aborted ? []
+    : entries.sort((a, b) => b.modified - a.modified || a.path.localeCompare(b.path));
+}
+
+function contents(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : [];
+}
+
+function lines(
+  candidates: Iterable<{ role: string; content: unknown }>, count: number, scrubber: SecretScrubber,
+): string {
+  const result: string[] = [];
+  for (const { role, content } of candidates) {
+    result.push(...message(scrubber, role, content));
+    if (result.length >= count) break;
+  }
+  return result.reverse().join("\n");
+}
+
+function diskPath(uri: unknown) {
+  if (typeof uri !== "string" || !uri.startsWith("file:")) return;
+  try { return sessionDirectory(fileURLToPath(uri)); } catch { return; }
+}
+
+async function devinWorkspaceFolders(home: string, path: string, signal: AbortSignal) {
+  const record = await readJSON(home, path, signal);
+  const folder = diskPath(record.folder);
+  if (folder) return [folder];
+  const workspace = diskPath(record.workspace);
+  // Devin's generated workspace documents live under its own data directory.
+  const workspaces = join(home, "Library/Application Support/Devin/Workspaces");
+  if (!workspace?.startsWith(workspaces + sep)) return [];
+  const folders = contents((await readJSON(home, workspace, signal)).folders).map(value => {
+    const entry = object(value);
+    if (typeof entry.path === "string" && !entry.path.includes("\0")) {
+      return sessionDirectory(isAbsolute(entry.path) ? entry.path : resolve(dirname(workspace), entry.path));
+    }
+    return diskPath(entry.uri);
+  });
+  return folders.every((value): value is string => Boolean(value)) ? folders : [];
+}
+
+async function database<T>(
+  home: string, path: string, limit: number, signal: AbortSignal, query: (db: Database) => T,
+): Promise<T | undefined> {
+  const journalPresent = () => lstat(path + "-journal").then(() => true, error => error.code !== "ENOENT");
+  if (signal.aborted || await journalPresent()) return;
+  const buffer = await readFile(home, path, limit, signal);
+  // Deserialize the main file in memory. SQLite never opens the live database or its WAL.
+  if (!buffer?.subarray(0, 16).equals(Buffer.from("SQLite format 3\0"))) return;
+  if (buffer[18] !== 1 || buffer[19] !== 1 || await journalPresent() || signal.aborted) return;
+  try {
+    using db = new Database(buffer, { readonly: true });
+    db.exec("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON");
+    return query(db);
+  } catch {
+    return;
+  }
+}
+
+const acpPrefix = "windsurf.acp.messageStore.session.";
+const localSession = /^acp\/devin-cli\/[a-z0-9-]{1,120}$/;
+
+function devinRoutes(db: Database) {
+  const row = db.query<{ value: string }, []>(
+    "SELECT value FROM ItemTable WHERE key = 'devin.desktopShell.tabs' AND length(CAST(value AS BLOB)) <= 262144",
+  ).get();
+  const tabs = json(row?.value ?? "");
+  const items = [...contents(tabs.tabs), ...contents(tabs.closed).map(value => object(value).tab)];
+  const sessions = new Set<string>();
+  for (const tab of items) {
+    for (const route of contents(object(tab).entries)) {
+      if (typeof route !== "string" || !route.startsWith("/sessions/")) continue;
+      try {
+        const key = decodeURIComponent(route.slice("/sessions/".length));
+        if (localSession.test(key)) sessions.add(key);
+      } catch {
+        // Invalid escaped route.
+      }
+    }
+  }
+  return sessions;
+}
+
+export class DevinAdapter implements ContextAdapter {
+  readonly id = "devin";
+  private readonly root: string;
+
+  constructor(private home: string, private count = 8, private scrubber = new SecretScrubber()) {
+    this.root = join(home, "Library/Application Support/Devin");
+  }
+
+  watchPaths() { return [this.root]; }
+
+  private workspaceStates(signal: AbortSignal) {
+    return scan(this.home, join(this.root, "User/workspaceStorage"), 1, name => name === "state.vscdb", signal);
+  }
+
+  watchStamp() {
+    return withinBudget("", async signal => {
+      const [workspaces, global, messages, folders] = await Promise.all([
+        scan(this.home, join(this.root, "User/workspaceStorage"), 1,
+          name => ["state.vscdb", "state.vscdb-journal", "workspace.json"].includes(name), signal),
+        scan(this.home, join(this.root, "User/globalStorage"), 0,
+          name => name === "state.vscdb" || name === "state.vscdb-journal", signal),
+        scan(this.home, join(this.root, "User/acp-messages"), 0,
+          name => name.endsWith(".db") || name.endsWith(".db-journal"), signal),
+        scan(this.home, join(this.root, "Workspaces"), 1, name => name === "workspace.json", signal),
+      ]);
+      return stamp([...workspaces, ...global, ...messages, ...folders]);
+    });
+  }
+
+  async collect(repo: string) {
+    const text = await withinBudget("", signal => this.readSession(repo, signal));
+    return { id: this.id, text };
+  }
+
+  private async readSession(repo: string, signal: AbortSignal) {
+    if (this.count <= 0) return "";
+    const matches = repoMatcher(repo);
+    const scopes = new Map<string, boolean>();
+    const workspaces = await this.workspaceStates(signal);
+    // Ignoring older workspace state could hide a conflicting session association.
+    if (workspaces.length > 128) return "";
+    for (const { path } of workspaces) {
+      if (signal.aborted) return "";
+      const routes = await database(this.home, path, 4 * MiB, signal, devinRoutes);
+      if (!routes?.size) continue;
+      const folders = await devinWorkspaceFolders(this.home, join(dirname(path), "workspace.json"), signal);
+      let inRepo = folders.length > 0;
+      for (const folder of folders) {
+        if (signal.aborted || !await matches(folder)) { inRepo = false; break; }
+      }
+      for (const route of routes) scopes.set(route, inRepo && scopes.get(route) !== false);
+      if (scopes.size > 512) return "";
+    }
+    if (signal.aborted || ![...scopes.values()].some(Boolean)) return "";
+    const index = await database(this.home, join(this.root, "User/globalStorage/state.vscdb"), 8 * MiB, signal, db => {
+      const lookup = db.query<{ value: string }, [string]>(
+        "SELECT value FROM ItemTable WHERE key = ? AND length(CAST(value AS BLOB)) <= 4096",
+      );
+      const stores = new Map<string, { allowed: boolean; date: number }>();
+      for (const [key, allowed] of scopes) {
+        const entry = json(lookup.get(acpPrefix + key)?.value ?? "");
+        if (typeof entry.uuid !== "string" || !/^[a-f0-9]{40}$/.test(entry.uuid)
+          || typeof entry.lastUpdated !== "number" || !Number.isFinite(entry.lastUpdated)) continue;
+        const prior = stores.get(entry.uuid);
+        stores.set(entry.uuid, { allowed: allowed && prior?.allowed !== false, date: Math.max(entry.lastUpdated, prior?.date ?? 0) });
+      }
+      return [...stores].filter(([, record]) => record.allowed).sort((a, b) => b[1].date - a[1].date);
+    });
+    for (const [id] of index?.slice(0, sessionLimit) ?? []) {
+      if (signal.aborted) break;
+      const text = await database(this.home, join(this.root, "User/acp-messages", id + ".db"), 8 * MiB, signal, db => {
+        const version = db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'schema_version'").get();
+        if (version?.value !== "6") return "";
+        const rows = db.query<{ kind: string; payload: string }, [number]>(
+          "SELECT kind, payload FROM messages WHERE kind IN ('user_message', 'agent_message') " +
+          "AND length(CAST(payload AS BLOB)) <= 98304 ORDER BY position DESC LIMIT ?",
+        ).all(Math.min(Math.max(this.count * 4, 32), 128));
+        return lines(devinMessages(rows), this.count, this.scrubber);
+      });
+      if (text) return text;
+    }
+    return "";
+  }
+}
+
+function* devinMessages(rows: { kind: string; payload: string }[]) {
+  for (const { kind, payload } of rows) {
+    const row = json(payload);
+    if (row.kind !== kind) continue;
+    const content = contents(row.content).map(value => object(value).content).filter(value => object(value).type === "text");
+    yield { role: kind === "user_message" ? "user" : "assistant", content };
+  }
+}
+
+function stamp(entries: Entry[]) {
+  return JSON.stringify(entries.map(entry => [entry.path, entry.stamp]).sort((a, b) => a[0].localeCompare(b[0])));
+}
+
+const dshFile = "session.v4.jsonl.zstd";
+const dshId = /^session-[a-z0-9-]{1,100}$/i;
+
+function decompress(buffer: Buffer) {
+  return new Promise<Buffer | undefined>(resolve => {
+    zstdDecompress(buffer, { maxOutputLength: 8 * MiB, params: { [zstd.ZSTD_d_windowLogMax]: 23 } },
+      (error, result) => resolve(error ? undefined : result));
+  });
+}
+
+export class DeepSeekHarnessAdapter implements ContextAdapter {
+  readonly id = "deepseek-harness";
+  private readonly sessions: string;
+  private readonly storage: string;
+
+  constructor(private home: string, private count = 8, private scrubber = new SecretScrubber()) {
+    this.sessions = join(home, ".dsh/sessions");
+    this.storage = join(home, ".dsh/storages");
+  }
+
+  watchPaths() { return [this.sessions, this.storage]; }
+
+  private sessionFiles(signal: AbortSignal) {
+    return scan(this.home, this.sessions, 2, name => name === dshFile, signal);
+  }
+
+  private sessionMetadata(signal: AbortSignal) {
+    return scan(this.home, this.storage, 2, name => name.startsWith("session-") && name.endsWith(".json"), signal);
+  }
+
+  watchStamp(path: string) {
+    return withinBudget("", async signal => stamp(await (
+      path === this.storage ? this.sessionMetadata(signal) : this.sessionFiles(signal)
+    )));
+  }
+
+  async collect(repo: string) {
+    const text = await withinBudget("", signal => this.readSession(repo, signal));
+    return { id: this.id, text };
+  }
+
+  private async readSession(repo: string, signal: AbortSignal) {
+    if (this.count <= 0) return "";
+    const [files, records] = await Promise.all([this.sessionFiles(signal), this.sessionMetadata(signal)]);
+    const sidecars = new Map<string, Entry[]>();
+    for (const entry of records) {
+      if (basename(dirname(entry.path)) !== "sessions") continue;
+      const id = basename(entry.path, ".json");
+      sidecars.set(id, [...(sidecars.get(id) ?? []), entry]);
+    }
+    const matches = repoMatcher(repo);
+    let decompressions = 0;
+    for (const { path } of files) {
+      if (signal.aborted || decompressions >= sessionLimit) break;
+      const id = basename(dirname(path));
+      if (!dshId.test(id)) continue;
+      const metadata = sidecars.get(id) ?? [];
+      if (metadata.length > 1) continue;
+      let indexedCwd: string | undefined;
+      let current: string | undefined;
+      if (metadata[0]) {
+        const record = object((await readJSON(this.home, metadata[0].path, signal)).record);
+        indexedCwd = sessionDirectory(object(record.identity).cwd);
+        current = sessionDirectory(object(object(record.rows).workingDirectory).val);
+        if (indexedCwd && !current && !await matches(indexedCwd)) continue;
+      }
+      const buffer = await readFile(this.home, path, 2 * MiB, signal);
+      if (!buffer || signal.aborted) continue;
+      decompressions++;
+      const data = await decompress(buffer);
+      if (!data || signal.aborted) continue;
+      const source = data.toString("utf8").split("\n");
+      const header = json(source[0]);
+      const cwd = sessionDirectory(header.cwd);
+      if (header.type !== "session" || header.version !== 4 || header.id !== id || (indexedCwd && indexedCwd !== cwd)) continue;
+      const scope = await dshScope(source, cwd, header.isSeeded === true, matches, signal);
+      if (!scope || (current && current !== scope.cwd)) continue;
+      const text = lines(dshMessages(source, scope.ranges, scope.seedEnd), this.count, this.scrubber);
+      if (text) return text;
+    }
+    return "";
+  }
+}
+
+async function dshScope(
+  source: string[], initial: string | undefined, seeded: boolean,
+  matches: ReturnType<typeof repoMatcher>, signal: AbortSignal,
+) {
+  const ranges: { start: number; end: number }[] = [];
+  let cwd = initial;
+  let inRepo = cwd !== undefined && await matches(cwd);
+  let start = 1;
+  let seedEnd = seeded ? source.length : 0;
+  let changes = 0;
+  for (let index = 1; index < source.length; index++) {
+    const line = source[index];
+    if (!line.includes("working-directory/change") && !line.includes("session/end-seed")) continue;
+    const row = json(line);
+    if (row.type === "working-directory/change") {
+      if (++changes > 128 || signal.aborted) return;
+      if (inRepo) ranges.push({ start, end: index });
+      cwd = sessionDirectory(object(row.data).cwd);
+      inRepo = cwd !== undefined && await matches(cwd);
+      start = index + 1;
+    }
+    if (seeded && row.type === "session/end-seed" && object(row.data).inherited === true) seedEnd = index;
+  }
+  if (inRepo) ranges.push({ start, end: source.length });
+  return { ranges, seedEnd, cwd };
+}
+
+function* dshMessages(source: string[], ranges: { start: number; end: number }[], seedEnd: number) {
+  for (const { start, end } of ranges.reverse()) {
+    for (let index = end - 1; index >= start && index > seedEnd; index--) {
+      const row = json(source[index]);
+      const data = object(row.data);
+      if (row.type === "user/message" && data.role === "user") {
+        yield { role: "user", content: contents(data.content).filter(value => object(value).type === "text") };
+      }
+      const assistant = object(data.message);
+      if (row.type === "assistant/message" && assistant.role === "assistant") {
+        yield { role: "assistant", content: contents(assistant.content).filter(value => object(value).type === "text") };
+      }
+    }
+  }
+}

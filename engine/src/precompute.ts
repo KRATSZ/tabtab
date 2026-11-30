@@ -142,8 +142,9 @@ export class Precompute {
   private async fingerprint(repo: string, stamps = new Map<string, Promise<string>>()) {
     const parts = await Promise.all(this.adapters.map(async adapter => {
       const files = await Promise.all(adapter.watchPaths(repo).map(path => {
-        const pending = stamps.get(path) ?? watchStamp(path);
-        stamps.set(path, pending);
+        const key = adapter.watchStamp ? adapter.id + "\0" + path : path;
+        const pending = stamps.get(key) ?? (adapter.watchStamp ? adapter.watchStamp(path) : watchStamp(path));
+        stamps.set(key, pending);
         return pending;
       }));
       return [files, adapter instanceof GitAdapter ? await adapter.fingerprint(repo) : ""];

@@ -8,10 +8,11 @@ export interface ContextAdapter {
   id: string;
   collect(repoPath: string): Promise<ContextChunk>;
   watchPaths(repoPath: string): string[];
+  watchStamp?(path: string): Promise<string>;
 }
 
 const logLimit = 512 * 1024;
-const isEnv = (path: string) => path.split(sep).some(part => part.toLowerCase().startsWith(".env"));
+export const isEnv = (path: string) => path.split(sep).some(part => part.toLowerCase().startsWith(".env"));
 
 export async function readPart(path: string, limit: number, tail = false): Promise<string> {
   if (isEnv(path)) return "";
@@ -58,7 +59,7 @@ async function recentFiles(root: string, depth: number) {
 }
 
 type Row = Record<string, unknown>;
-const object = (value: unknown): Row =>
+export const object = (value: unknown): Row =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 
 function records(source: string): Row[] {
@@ -67,7 +68,7 @@ function records(source: string): Row[] {
   });
 }
 
-function message(scrubber: SecretScrubber, role: unknown, content: unknown): string[] {
+export function message(scrubber: SecretScrubber, role: unknown, content: unknown): string[] {
   if (role !== "user" && role !== "assistant") return [];
   const text = typeof content === "string" ? content : Array.isArray(content)
     ? content.flatMap(part => {
@@ -173,11 +174,11 @@ async function pathStamp(path: string): Promise<string> {
   } catch { return ""; }
 }
 
-function sessionDirectory(value: unknown): string | undefined {
+export function sessionDirectory(value: unknown): string | undefined {
   return typeof value === "string" && isAbsolute(value) && !value.includes("\0") && !isEnv(value) ? value : undefined;
 }
 
-function repoMatcher(repo: string) {
+export function repoMatcher(repo: string) {
   const matches = new Map<string, Promise<boolean>>();
   return (cwd: string) => {
     const result = matches.get(cwd) ?? belongsToRepo(cwd, repo);
@@ -244,6 +245,7 @@ export class CodexAdapter implements ContextAdapter {
 async function belongsToRepo(cwd: string, repo: string) {
   const root = await realpath(repo).catch(() => resolve(repo));
   let directory = await realpath(cwd).catch(() => resolve(cwd));
+  if (isEnv(root) || isEnv(directory)) return false;
   const subpath = relative(root, directory);
   if (subpath === ".." || subpath.startsWith(".." + sep) || isAbsolute(subpath)) return false;
   while (directory !== root) {

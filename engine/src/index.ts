@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { ClaudeCodeAdapter, CodexAdapter, GitAdapter, ProgressAdapter, readPart } from "./adapters";
+import { ClaudeCodeAdapter, CodexAdapter, GitAdapter, ProgressAdapter, object, readPart } from "./adapters";
+import { DeepSeekHarnessAdapter, DevinAdapter } from "./desktop-sessions";
 import { Precompute } from "./precompute";
 import { cloudConfig } from "./config";
 import { Completion } from "./completion";
@@ -15,8 +16,14 @@ let config: unknown;
 try { config = JSON.parse(await readPart(join(support, "config.json"), 64 * 1024)); } catch { /* The host reports config file errors. */ }
 const { cloud, configurationIssue, cloudEnabled } = cloudConfig(config, process.env);
 const scrubber = new SecretScrubber(cloud.API_KEY);
+const allowlist = object(config).desktopBundleIDs;
+const desktopEnabled = (bundle: string) =>
+  !Array.isArray(allowlist) || !allowlist.every(id => typeof id === "string") || allowlist.includes(bundle);
 const compute = new Precompute([
-  new GitAdapter(scrubber), new ClaudeCodeAdapter(home, 8, scrubber), new CodexAdapter(home, 8, scrubber), new ProgressAdapter(scrubber),
+  new GitAdapter(scrubber), new ClaudeCodeAdapter(home, 8, scrubber), new CodexAdapter(home, 8, scrubber),
+  ...(desktopEnabled("com.exafunction.windsurf") ? [new DevinAdapter(home, 8, scrubber)] : []),
+  ...(desktopEnabled("com.deepseek.dsh") ? [new DeepSeekHarnessAdapter(home, 8, scrubber)] : []),
+  new ProgressAdapter(scrubber),
 ], cloud);
 let habits: HabitStore | undefined;
 let library: PromptLibrary | undefined;
