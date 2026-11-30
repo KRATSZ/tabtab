@@ -1,10 +1,23 @@
 # Prompt Tab
 
-Prompt Tab 是一个 macOS 菜单栏工具。切回已识别的 Git 项目时，窗口底部会显示一句当前进度和最多三条续做建议。点击建议切换选中项，聚焦 AI 输入框后用 **⌥Tab** 把建议贴入草稿。菜单里可切换为 **Tab** 独占模式。提交草稿由用户完成。
+Prompt Tab 是一个 macOS 菜单栏工具。切回已识别的 Git 项目时，窗口底部会显示项目进度和最多三条续做建议。将焦点放在 AI 输入框，按 **⌥Tab** 回填首条建议，按 **⌥1、⌥2、⌥3** 回填对应建议，也可以点击该条建议。使用 **Esc** 或 **×** 关闭本次提示。何时提交草稿由你决定。
 
-在已识别的 AI 输入框中打字并停顿 180 毫秒后，GhostBar 会显示可接在当前输入后的续写。用同一个快捷键追加这段文字。续写需要配置 API key。请求进行中或暂无续写时，快捷键在有打字前缀的情况下交还给前台应用。
+## 快速上手
 
-在激活的 AI 输入框开头或空格之后键入 `/` 或 `$`，GhostBar 会显示提示词库。可继续键入查询词，用 **↑/↓** 选择，用 **⌥Tab** 或独占模式下的 **Tab** 替换刚键入的触发符和查询词，用 **Esc** 关闭列表。回填通过粘贴完成，由用户决定何时提交。
+1. 安装 [Bun](https://bun.com/docs/installation)，运行 `make app`，打开 `build/PromptTab.app`。
+2. 跟随欢迎引导，到系统设置开启辅助功能和输入监控，然后重启 Prompt Tab。保留默认 **⌥Tab 共存**，或选择 **Tab 独占**。
+3. 在受支持的 AI 应用里打开 Git 仓库，切回对话窗口即可看到建议。默认可离线使用。在 **设置 → AI 服务** 选择服务商、输入密钥并测试连接，即可启用云端简报和续写。
+
+| 设置与引导 | 建议 HUD |
+| --- | --- |
+| [![AI 服务设置](docs/screenshots/settings-service.png)](docs/screenshots/settings-service.png) | [![浅色建议](docs/screenshots/hud-light.png)](docs/screenshots/hud-light.png) |
+| [![首次使用引导](docs/screenshots/onboarding-1.png)](docs/screenshots/onboarding-1.png) | [![深色建议](docs/screenshots/hud-dark.png)](docs/screenshots/hud-dark.png) |
+
+[通用](docs/screenshots/settings-general.png) · [应用](docs/screenshots/settings-applications.png) · [项目](docs/screenshots/settings-projects.png) · [权限](docs/screenshots/settings-permissions.png) · [关于](docs/screenshots/settings-about.png) · [引导第 2 步](docs/screenshots/onboarding-2.png) · [引导第 3 步](docs/screenshots/onboarding-3.png)
+
+在已识别的 AI 输入框中打字并停顿 180 毫秒后，配置了 API 密钥时还可看到续写。用当前回填快捷键追加文字。请求进行中或暂无续写时，应用会将快捷键交给前台应用。
+
+在 AI 输入框开头或空格之后键入 `/` 或 `$` 可打开提示词库。继续输入可筛选，按 **↑/↓** 选择，用当前回填快捷键替换触发符和查询词，或按 **Esc** 关闭。
 
 ## 架构
 
@@ -32,7 +45,7 @@ flowchart LR
     Shell --> Paste[EventTap / 剪贴板回填]
 ```
 
-两个进程通过 `~/Library/Application Support/PromptTab/engine.sock` 通信。socket 权限为 `0600`，每条 JSON-RPC 消息以换行分隔。宿主会连接现有引擎或启动 Bun。宿主拥有的引擎崩溃后按 0.25 秒起步、最长 8 秒的退避重启。菜单退出、应用内 ⌘Q 和 SIGTERM 都会停止监督、关闭子进程，并清理失效的 socket。若子进程在 0.9 秒后仍未退出，宿主会强制结束它。
+宿主通过 `~/Library/Application Support/PromptTab/app.sock` 连接由应用管理的引擎。独立运行的引擎使用 `engine.sock`。socket 权限为 `0600`，每条 JSON-RPC 消息以换行分隔。应用管理的引擎崩溃后按 0.25 秒起步、最长 8 秒的退避重启，也可在菜单中选择 **重新启动引擎**。菜单退出、应用内 ⌘Q 和 SIGTERM 都会停止监督、关闭子进程，并清理失效的 socket。若子进程在 0.9 秒后仍未退出，宿主会强制结束它。
 
 `context.get` 立即返回 `ready` 与缓存简报，或返回 `pending` 并启动第一次计算。`context.watch` 开始监视会话、Markdown 和 Git 状态。文件变化轮询约 1.5 秒，检测后合并 3 秒的连续修改。刷新时继续使用已有缓存。简报包含 `status_line`、最多三条 `next_prompts` 和 `compact_brief`，其 UTF-8 字节上限为 300，作为常见字节级 tokenizer 的保守预算。`health` 用于连通性检测。
 
@@ -58,7 +71,7 @@ open build/PromptTab.app
 
 `make test` 运行 Bun 和 XCTest，包含真实跨进程 UDS 和本地 HTTP mock。工具链缺少 XCTest 时改用 `PromptTabSelfCheck` 执行功能自检。Makefile 默认将 `SWIFT_FLAGS` 设为 `--disable-sandbox`，可按环境覆盖。开发时可用 `make run` 从源码启动宿主，或用 `make engine` 启动独立引擎。独立引擎由启动它的终端管理。
 
-首次运行时，Prompt Tab 会向 macOS 请求缺失的权限，并记录已请求状态。菜单跟随应用语言，支持英文、简体中文和繁体中文。之后可以主动从菜单授权辅助功能或输入监控。权限不齐全时，Prompt Tab 只显示菜单栏状态，所有按键交给前台应用。授权后若系统要求重启应用，请先从菜单退出再打开。重新构建或移动 ad-hoc 应用后，macOS 可能要求重新授权，可通过菜单里的 Grant 项处理。
+首次运行时显示欢迎引导，也可以从菜单再次打开。权限状态实时更新，点 **打开系统设置** 可定位对应开关。开好两项后点 **立即重启**。权限不齐全时，Prompt Tab 将按键交给前台应用。重新构建或移动 ad-hoc 签名的应用后，macOS 可能要求重新授权。
 
 | 权限 | 用途 |
 | --- | --- |
@@ -67,13 +80,22 @@ open build/PromptTab.app
 
 ## 配置
 
-菜单中的 **打开配置…**（Open Configuration…）打开 `~/Library/Application Support/PromptTab/config.json`，首次会创建权限为 `0600` 的文件。也可使用 [config.example.json](config.example.json)。填写服务地址 `BASE_URL`、key 对应的 `API_KEY`、用于简报的 `MODEL` 和续写的 `COMPLETION_MODEL`，重启应用后生效。四个字段均可省略，同名环境变量优先。示例中的 `_help` 是字段说明。配置错误时菜单会提示检查相应字段或 JSON。无 key、服务失败或简报格式无效时，P0 使用 Git 和项目 Markdown 兜底。P1 在缺少 key 或请求失败时返回空续写。
+从菜单打开 **设置…**，或者在 Prompt Tab 处于前台时按 **⌘,**。菜单跟随系统语言，支持简体中文、繁体中文和英文。设置保存后即时应用，需要时会自动重启引擎。
 
-- `BASE_URL` 填写 HTTP(S) API 根路径，由应用追加 `/chat/completions`。简报需要支持 `/chat/completions` 和 `response_format: {"type":"json_object"}`。续写使用同端点的 SSE 流。
-- `desktopBundleIDs` 替换默认桌面白名单，默认包含 Codex、Cursor、Devin 和 DeepSeek Harness。可从示例复制列表并移除要停用的 bundle ID。移除 Devin 或 DeepSeek Harness 也会停用对应的会话适配器。已有自定义列表需显式加入新 bundle ID。终端仍须通过独立的进程组检查。
-- `repositories` 提供候选 Git 根路径，适用于窗口标题只包含项目名的桌面客户端。宿主也会检查窗口文档路径、窗口标题和本机近期项目。候选名称重复时保持静默。
-- 宿主按 `bunPath`、`PROMPT_TAB_BUN`、应用包内的 Bun、PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun`、`/usr/local/bin/bun` 查找。找不到时，菜单显示 “Bun not found. Install Bun or set bunPath in Prompt Tab config.”
-- 宿主按 `engineEntry`、`PROMPT_TAB_ENGINE`、应用包内脚本、当前和上一级源码目录的顺序定位引擎。二进制和脚本的显式配置都支持 `~`。
+- **通用** 可暂停、选择快捷键模式、关闭 ⌥数字快捷键，并在系统支持时设置开机启动。
+- **应用** 可单独关闭桌面客户端或终端。终端需要在前台运行 Claude Code、Codex、Aider 或 OpenCode。
+- **AI 服务** 提供 DeepSeek、OpenAI、OpenRouter 和自定义兼容地址。预计算与续写模型分别设置。连接测试用固定示例检查 JSON 简报和流式续写。
+- **项目** 可查看最近识别的仓库及来源、添加 Git 目录、查看数据范围并清除习惯记录。
+- **权限** 展示实时状态。**关于** 可打开「控制台」查看日志，或导出只有版本和状态的诊断信息。
+
+### 兼容现有配置
+
+旧的 `~/Library/Application Support/PromptTab/config.json` 继续兼容。首次迁移时，先在同目录创建权限为 `0600` 的 `config.before-keychain.json`，备份除明文密钥以外的配置。密钥存入 macOS 钥匙串后，从原文件删除。密钥按服务地址的协议、主机和端口分开保存。
+
+[配置示例](config.example.json) 仍可用于高级配置。原同名环境变量仍优先。手工编辑配置后重新打开应用。引擎为 `BASE_URL` 追加 `/chat/completions`。简报需要 JSON 输出，续写使用流式文本。独立启动 `make engine` 时可通过环境变量提供密钥。
+
+- `desktopBundleIDs`、`terminalBundleIDs` 是对应应用的白名单。`repositories` 补充仅从窗口名称无法定位的 Git 根目录。
+- `bunPath`、`engineEntry` 可覆盖启动配置。未设置时优先使用应用包内编译好的引擎。显式路径支持 `~`。
 
 ## 提示词库
 
@@ -128,7 +150,7 @@ Devin 和 Harness 可用 `repositories` 补充通过窗口标题匹配的 Git �
 
 上下文包括 Git 分支、工作区状态和 diff 统计，最近会话的用户／助手文本，以及两份 Markdown 的受限片段。引擎跳过 `.env*`，限定会话所属仓库，并在发送上下文前过滤已配置的 key、常见凭证格式和具有随机字符特征的长串。脱敏属于启发式过滤。启用 BYOK 后，过滤后的项目内容会发送到配置的服务，服务商的数据保留规则适用。
 
-续写用的单行环形缓冲区最多保存 512 个字符，仅驻留在内存中。回车、焦点或应用切换会清空，列表打开时 Esc 关闭列表并保留已键入的内容。密码框、macOS 安全输入和输入法候选键保持原有行为。续写模型收到缓存的 `compact_brief`、当前前缀和内存中同一仓库最近至多三条采纳例句，发送前再次脱敏。
+续写用的单行环形缓冲区最多保存 512 个字符，仅驻留在内存中。回车、焦点或应用切换会清空，列表打开时 Esc 关闭本次 HUD 并保留已键入的内容。密码框、macOS 安全输入和输入法候选键保持原有行为。续写模型收到缓存的 `compact_brief`、当前前缀和内存中同一仓库最近至多三条采纳例句，发送前再次脱敏。
 
 粘贴通过短暂替换系统剪贴板完成。宿主先备份全部条目和类型。提示词库回填会先模拟与缓冲区中触发符和查询词等长的退格，再模拟 ⌘V，约 450 毫秒后恢复剪贴板。期间检测到新复制操作时会保留后者。延迟读取剪贴板的应用可能错过回填，系统剪贴板历史工具也可能记录短暂出现的草稿。
 
