@@ -71,6 +71,8 @@ final class ActiveTargetDetector {
     private let configuredRepos: [String]
     private let defaults: UserDefaults
     private var memory: [String: [String]] = [:]
+    private var desktopWorkspaces: [String: (updated: TimeInterval, values: [DesktopWorkspace])] = [:]
+    private var loadingWorkspaces: Set<String> = []
 
     init(config: ShellConfig, defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -117,13 +119,15 @@ final class ActiveTargetDetector {
                 acceptsPaste: acceptsPaste, secureInput: secureInput, terminalSession: session)
         }
 
+        let chatOnly = DesktopInputPolicy.requiresChatFocus(bundle)
         guard policy.kind(bundle: bundle, foregroundCommand: nil) == .desktop,
+            !chatOnly || (!secureInput && isAIInput(bundle, focus: focus, role: role, window: window)),
             let repo = desktopRepo(document: document, title: title, bundle: bundle)
         else { return nil }
-        remember(repo, for: bundle)
+        if !chatOnly { remember(repo, for: bundle) }
         return ActiveTarget(
             pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
-            acceptsPaste: !secureInput && isAIInput(focus, role: role, window: window),
+            acceptsPaste: !secureInput && (chatOnly || isAIInput(bundle, focus: focus, role: role, window: window)),
             secureInput: secureInput, terminalSession: nil)
     }
 
@@ -195,7 +199,7 @@ final class ActiveTargetDetector {
         return result != 0 ? String(validatingUTF8: buffer) : nil
     }
 
-    static func repoRoot(_ path: String) -> String? {
+    nonisolated static func repoRoot(_ path: String) -> String? {
         guard path.hasPrefix("/") else { return nil }
         var url = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL
         while true {
@@ -206,6 +210,24 @@ final class ActiveTargetDetector {
     }
 
     private func desktopRepo(document: String?, title: String, bundle: String) -> String? {
+        if DesktopInputPolicy.requiresChatFocus(bundle) {
+            if let direct = DesktopWorkspaces.directRepo(document: document, title: title) { return direct }
+            let cached = desktopWorkspaces[bundle]
+            let now = ProcessInfo.processInfo.systemUptime
+            if (cached == nil || now - (cached?.updated ?? 0) > 5), loadingWorkspaces.insert(bundle).inserted {
+                let home = FileManager.default.homeDirectoryForCurrentUser
+                let configured = configuredRepos
+                DispatchQueue.global(qos: .utility).async {
+                    let values = DesktopWorkspaces.read(bundle: bundle, home: home) + DesktopWorkspaces.configured(configured)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.desktopWorkspaces[bundle] = (ProcessInfo.processInfo.systemUptime, values)
+                        self?.loadingWorkspaces.remove(bundle)
+                    }
+                }
+            }
+            guard let cached else { return nil }
+            return DesktopWorkspaces.matchingRepo(title: title, candidates: cached.values)
+        }
         let segments = title.components(separatedBy: " — ").flatMap { $0.components(separatedBy: " - ") }
         for value in [document].compactMap({ $0 }) + segments + [title] {
             let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -257,26 +279,26 @@ final class ActiveTargetDetector {
         }
     }
 
-    private func isAIInput(_ focus: AXUIElement?, role: String?, window: AXUIElement) -> Bool {
+    private func isAIInput(_ bundle: String, focus: AXUIElement?, role: String?, window: AXUIElement) -> Bool {
         guard let focus, let role, [kAXTextFieldRole, kAXTextAreaRole].contains(role) else { return false }
+        let strict = DesktopInputPolicy.requiresChatFocus(bundle)
         var cursor: AXUIElement? = focus
-        for _ in 0..<8 {
-            guard let element = cursor, !CFEqual(element, window) else { break }
-            let context = [kAXIdentifierAttribute, kAXDescriptionAttribute, "AXPlaceholderValue", kAXTitleAttribute]
-                .compactMap { attribute(element, $0) as String? }.joined(separator: " ").lowercased()
-            if ["search", "find in", "command palette", "code editor", "message list"].contains(where: context.contains)
-            {
-                return false
+        var remaining = 8
+        let chain = AnySequence<DesktopFocus> {
+            AnyIterator { [self] in
+                guard remaining > 0, let element = cursor, !CFEqual(element, window) else { return nil }
+                remaining -= 1
+                cursor = attribute(element, kAXParentAttribute)
+                return DesktopFocus(
+                    role: CFEqual(element, focus) ? role : (strict ? attribute(element, kAXRoleAttribute) : nil),
+                    subrole: strict ? attribute(element, kAXSubroleAttribute) : nil,
+                    identifier: attribute(element, kAXIdentifierAttribute),
+                    description: attribute(element, kAXDescriptionAttribute),
+                    placeholder: attribute(element, "AXPlaceholderValue"),
+                    title: attribute(element, kAXTitleAttribute))
             }
-            if [
-                "composer", "chat input", "chatinput", "prompt", "ask anything", "ask codex",
-                "ask cursor", "message input", "chat panel", "ai chat",
-            ].contains(where: context.contains) {
-                return true
-            }
-            cursor = attribute(element, kAXParentAttribute)
         }
-        return false
+        return DesktopInputPolicy.accepts(bundle, chain: chain)
     }
 
     private func attribute<T>(_ element: AXUIElement, _ key: String) -> T? {

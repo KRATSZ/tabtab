@@ -1,7 +1,11 @@
 import Foundation
 
 package struct TargetPolicy {
-    package static let desktopDefaults: Set<String> = ["com.openai.codex", "com.todesktop.230313mzl4w4u92"]
+    static let devin = "com.exafunction.windsurf"
+    static let deepSeekHarness = "com.deepseek.dsh"
+    package static let desktopDefaults: Set<String> = [
+        "com.openai.codex", "com.todesktop.230313mzl4w4u92", devin, deepSeekHarness,
+    ]
     package static let terminalBundles: Set<String> = [
         "com.apple.Terminal", "com.googlecode.iterm2", "com.mitchellh.ghostty", "com.github.wez.wezterm",
     ]
@@ -22,6 +26,64 @@ package struct TargetPolicy {
 
     package func acceptsForegroundGroup(bundle: String, commands: [String?]) -> Bool {
         !commands.isEmpty && commands.allSatisfy { kind(bundle: bundle, foregroundCommand: $0) == .terminal }
+    }
+}
+
+struct DesktopFocus {
+    var role: String? = nil
+    var subrole: String? = nil
+    var identifier: String? = nil
+    var description: String? = nil
+    var placeholder: String? = nil
+    var title: String? = nil
+
+    var labels: [String] { [identifier, description, placeholder, title].compactMap { $0?.lowercased() } }
+}
+
+enum DesktopInputPolicy {
+    static func requiresChatFocus(_ bundle: String) -> Bool {
+        bundle == TargetPolicy.devin || bundle == TargetPolicy.deepSeekHarness
+    }
+
+    static func accepts(_ bundle: String, chain: some Sequence<DesktopFocus>) -> Bool {
+        var iterator = chain.makeIterator()
+        guard let focus = iterator.next(), let role = focus.role,
+            ["AXTextField", "AXTextArea"].contains(role) else { return false }
+        let elements = sequence(first: focus) { _ in iterator.next() }
+        let exclusions = ["search", "find in", "command palette", "code editor", "message list"]
+        if !requiresChatFocus(bundle) {
+            for element in elements {
+                let context = element.labels.joined(separator: " ")
+                if exclusions.contains(where: context.contains) { return false }
+                if [
+                    "composer", "chat input", "chatinput", "prompt", "ask anything", "ask codex",
+                    "ask cursor", "message input", "chat panel", "ai chat",
+                ].contains(where: context.contains) { return true }
+            }
+            return false
+        }
+
+        let editorMarkers = ["editor content", "editor textarea", "monaco-editor", "view-lines", "quick input", "terminal", "xterm"]
+        guard !elements.contains(where: { element in
+            element.role == "AXSearchField" || element.role == "AXSecureTextField"
+                || element.subrole == "AXSearchField" || element.subrole == "AXSecureTextField"
+                || element.labels.contains { label in
+                    (exclusions + editorMarkers).contains(where: label.contains)
+                }
+        }) else { return false }
+        let inputMarkers = [
+            "chat input", "chat-input", "chatinput", "message input", "message-input", "chat composer", "chat-composer",
+            "send a message", "type a message", "ask anything", "ask a question", "输入消息", "輸入訊息",
+        ]
+        let appMarkers = bundle == TargetPolicy.devin
+            ? ["cascade input", "cascade-input", "ask cascade", "ask devin", "message devin"]
+            : [
+                "composer-input", "message or run a task", "describe what you want to build",
+                "发消息或创建任务", "描述你想要构建的内容", "ask deepseek", "message deepseek",
+            ]
+        return focus.labels.contains { label in
+            (inputMarkers + appMarkers).contains(where: label.contains)
+        }
     }
 }
 

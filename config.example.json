@@ -11,5 +11,11 @@
   "API_KEY": "",
   "MODEL": "gpt-4o-mini",
   "COMPLETION_MODEL": "gpt-4o-mini",
+  "desktopBundleIDs": [
+    "com.openai.codex",
+    "com.todesktop.230313mzl4w4u92",
+    "com.exafunction.windsurf",
+    "com.deepseek.dsh"
+  ],
   "repositories": []
 }

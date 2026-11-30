@@ -8,10 +8,57 @@ final class TargetPolicyTests: XCTestCase {
     func testDesktopWhitelistAndOverride() {
         XCTAssertEqual(policy.kind(bundle: "com.openai.codex", foregroundCommand: nil), .desktop)
         XCTAssertEqual(policy.kind(bundle: "com.todesktop.230313mzl4w4u92", foregroundCommand: nil), .desktop)
+        XCTAssertEqual(policy.kind(bundle: "com.exafunction.windsurf", foregroundCommand: nil), .desktop)
+        XCTAssertEqual(policy.kind(bundle: "com.deepseek.dsh", foregroundCommand: nil), .desktop)
         XCTAssertNil(policy.kind(bundle: "com.example.editor", foregroundCommand: "codex"))
         let customized = TargetPolicy(desktopBundles: ["com.example.cursor", "com.apple.Terminal"])
         XCTAssertEqual(customized.kind(bundle: "com.example.cursor", foregroundCommand: nil), .desktop)
+        XCTAssertNil(customized.kind(bundle: "com.exafunction.windsurf", foregroundCommand: nil))
+        XCTAssertNil(customized.kind(bundle: "com.deepseek.dsh", foregroundCommand: nil))
         XCTAssertNil(customized.kind(bundle: "com.apple.Terminal", foregroundCommand: "zsh"))
+    }
+
+    func testDevinOnlyAcceptsAnExplicitChatInput() {
+        let cascade = DesktopFocus(role: "AXGroup", identifier: "cascade-chat-panel")
+        let composer = DesktopFocus(role: "AXTextArea", identifier: "cascade-input", description: "Ask Devin")
+        XCTAssertTrue(DesktopInputPolicy.accepts(TargetPolicy.devin, chain: [composer, cascade]))
+        let editor = DesktopFocus(role: "AXTextArea", description: "Editor content; Press Option+F1")
+        let monaco = DesktopFocus(role: "AXGroup", identifier: "monaco-editor")
+        XCTAssertFalse(DesktopInputPolicy.accepts(TargetPolicy.devin, chain: [editor, cascade]))
+        XCTAssertFalse(DesktopInputPolicy.accepts(TargetPolicy.devin, chain: [composer, monaco, cascade]))
+        XCTAssertFalse(DesktopInputPolicy.accepts(TargetPolicy.devin, chain: [.init(role: "AXTextArea"), cascade]))
+        XCTAssertFalse(DesktopInputPolicy.accepts(TargetPolicy.devin, chain: [.init(role: "AXTextArea", identifier: "prompt")]))
+    }
+
+    func testHarnessRejectsSearchSecureAndUnlabeledFields() {
+        for label in [
+            "Message or run a task, / commands, @ files or sessions",
+            "发消息或创建任务, / 调用指令, @ 文件或对话",
+            "Describe what you want to build, / commands, @ files or sessions",
+        ] {
+            XCTAssertTrue(DesktopInputPolicy.accepts(TargetPolicy.deepSeekHarness, chain: [
+                .init(role: "AXTextArea", description: label),
+            ]))
+        }
+        for focus in [
+            DesktopFocus(role: "AXTextField", subrole: "AXSearchField", placeholder: "Ask anything"),
+            DesktopFocus(role: "AXTextField", subrole: "AXSecureTextField", description: "Message input"),
+            DesktopFocus(role: "AXStaticText", identifier: "chat-input"),
+            DesktopFocus(role: "AXTextArea"),
+            DesktopFocus(role: "AXTextArea", description: "Choose workspace"),
+        ] {
+            XCTAssertFalse(DesktopInputPolicy.accepts(TargetPolicy.deepSeekHarness, chain: [focus]))
+        }
+    }
+
+    func testCursorKeepsItsChatAncestorHeuristic() {
+        let cursor = "com.todesktop.230313mzl4w4u92"
+        let field = DesktopFocus(role: "AXTextArea")
+        let composer = DesktopFocus(identifier: "composer")
+        XCTAssertTrue(DesktopInputPolicy.accepts(cursor, chain: [field, composer]))
+        XCTAssertFalse(DesktopInputPolicy.accepts(cursor, chain: [
+            .init(role: "AXTextField", description: "Search files"), composer,
+        ]))
     }
 
     func testTerminalsOnlyAcceptExactForegroundAgents() {
