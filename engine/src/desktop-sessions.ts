@@ -99,11 +99,11 @@ function contents(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }
 
-function lines(
-  candidates: Iterable<{ role: string; content: unknown }>, count: number, scrubber: SecretScrubber,
+function recentLines(
+  newestFirst: Iterable<{ role: string; content: unknown }>, count: number, scrubber: SecretScrubber,
 ): string {
   const result: string[] = [];
-  for (const { role, content } of candidates) {
+  for (const { role, content } of newestFirst) {
     result.push(...message(scrubber, role, content));
     if (result.length >= count) break;
   }
@@ -252,7 +252,7 @@ export class DevinAdapter implements ContextAdapter {
           "SELECT kind, payload FROM messages WHERE kind IN ('user_message', 'agent_message') " +
           "AND length(CAST(payload AS BLOB)) <= 98304 ORDER BY position DESC LIMIT ?",
         ).all(Math.min(Math.max(this.count * 4, 32), 128));
-        return lines(devinMessages(rows), this.count, this.scrubber);
+        return recentLines(devinMessages(rows), this.count, this.scrubber);
       });
       if (text) return text;
     }
@@ -363,7 +363,7 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
       if (uuid && (header.delegationDepth !== 0 || header.parentSession !== undefined)) continue;
       const scope = await dshScope(source, cwd, header.isSeeded === true, matches, signal);
       if (!scope || (current && current !== scope.cwd)) continue;
-      const text = lines(dshMessages(source, scope.ranges, scope.seedEnd), this.count, this.scrubber);
+      const text = recentLines(dshMessages(source, scope.ranges, scope.seedEnd), this.count, this.scrubber);
       if (text) return text;
     }
     return "";

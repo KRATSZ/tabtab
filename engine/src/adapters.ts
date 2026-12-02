@@ -77,7 +77,13 @@ export function message(scrubber: SecretScrubber, role: unknown, content: unknow
           ? [block.text] : [];
       }).join("\n")
     : "";
-  return text.trim() ? [role + ": " + scrubber.scrub(text.trim()).slice(0, 700)] : [];
+  const clean = scrubber.scrub(text.trim());
+  if (!clean) return [];
+  if (clean.length <= 700) return [role + ": " + clean];
+  // Preserve the opening request and the constraints or next step often stated at the end.
+  const head = clean.slice(0, 240).replace(/[\uD800-\uDBFF]$/, "").trimEnd();
+  const tail = clean.slice(-455).replace(/^[\uDC00-\uDFFF]/, "").trimStart();
+  return [role + ": " + head + " […] " + tail];
 }
 
 const pathspec = [
@@ -138,17 +144,21 @@ export class GitAdapter implements ContextAdapter {
   async collect(repo: string): Promise<ContextChunk> {
     const overrides = await withoutGitFilters(repo);
     const worktree = (args: string[]) => overrides ? git(repo, args, overrides) : "";
-    const [branch, status, diff, staged] = await Promise.all([
+    const [branch, status, diff, staged, history] = await Promise.all([
       git(repo, ["branch", "--show-current"]),
       worktree(["-c", "core.quotePath=false", "status", "--porcelain", "--no-renames", "--untracked-files=all", "--", ...pathspec]),
       worktree(["diff", "--stat", "--no-renames", "--no-ext-diff", "--no-textconv", "--", ...pathspec]),
       git(repo, ["diff", "--cached", "--stat", "--no-renames", "--no-ext-diff", "--no-textconv", "--", ...pathspec]),
+      git(repo, ["log", "-n", "5", "--no-show-signature", "--no-notes", "--no-patch", "--encoding=UTF-8", "--format=%h %s"]),
     ]);
+    const commits = history.trimEnd().split("\n").map(line =>
+      this.scrubber.scrub(line).slice(0, 240).replace(/[\uD800-\uDBFF]$/, ""));
     return { id: this.id, text: [
-      "branch: " + (branch.trim() || "(detached or unavailable)"),
+      "branch: " + (this.scrubber.scrub(branch.trim()) || "(detached or unavailable)"),
       "status:\n" + this.scrubber.scrub(status).trimEnd().slice(0, 1800),
       "diff --stat:\n" + this.scrubber.scrub(diff).trim().slice(0, 1000),
       "staged diff --stat:\n" + this.scrubber.scrub(staged).trim().slice(0, 1000),
+      "recent commits:\n" + commits.join("\n"),
     ].join("\n") };
   }
   async fingerprint(repo: string) {
@@ -192,6 +202,7 @@ export class ClaudeCodeAdapter implements ContextAdapter {
   constructor(private home: string, private count = 8, private scrubber = new SecretScrubber()) {}
   watchPaths(repo: string) { return [join(this.home, ".claude/projects", repo.replaceAll("/", "-"))]; }
   async collect(repo: string) {
+    if (this.count <= 0) return { id: this.id, text: "" };
     const matches = repoMatcher(repo);
     for (const file of await recentFiles(this.watchPaths(repo)[0], 0)) {
       const text: string[] = [];
@@ -213,30 +224,42 @@ export class CodexAdapter implements ContextAdapter {
   constructor(private home: string, private count = 8, private scrubber = new SecretScrubber()) {}
   watchPaths() { return [join(this.home, ".codex/sessions")]; }
   async collect(repo: string) {
+    if (this.count <= 0) return { id: this.id, text: "" };
     const matches = repoMatcher(repo);
     for (const { path } of await recentFiles(this.watchPaths()[0], 3)) {
       if (!basename(path).startsWith("rollout-")) continue;
       const source = await readPart(path, logLimit, true);
       const messages: string[] = [];
-      const fallback: string[] = [];
       let scoped = false;
+      let previousSource: string | undefined;
       // A truncated tail may start in a different turn from the original session.
       for (const row of records(source)) {
         const payload = object(row.payload);
         if (row.type === "session_meta" || row.type === "turn_context" || row.cwd !== undefined) {
           const cwd = sessionDirectory(payload.cwd ?? row.cwd);
           scoped = cwd !== undefined && await matches(cwd);
+          if (!scoped) previousSource = undefined;
         }
         if (!scoped) continue;
+        let role: unknown;
+        let content: unknown;
         if (row.type === "response_item" && payload.type === "message") {
-          messages.push(...message(this.scrubber, payload.role, payload.content));
-        } else if (row.type === "event_msg") {
-          if (payload.type === "user_message") fallback.push(...message(this.scrubber, "user", payload.message));
-          if (payload.type === "agent_message") fallback.push(...message(this.scrubber, "assistant", payload.message));
+          ({ role, content } = payload);
+        } else if (row.type === "event_msg" && (payload.type === "user_message" || payload.type === "agent_message")) {
+          role = payload.type === "user_message" ? "user" : "assistant";
+          content = payload.message;
+        } else continue;
+        const [line] = message(this.scrubber, role, content);
+        if (!line) continue;
+        // A turn can contain both representations, or only an event while it is still in progress.
+        if (previousSource && previousSource !== row.type && messages.at(-1) === line) {
+          previousSource = undefined;
+          continue;
         }
+        messages.push(line);
+        previousSource = row.type;
       }
-      const text = messages.length ? messages : fallback;
-      if (text.length) return { id: this.id, text: text.slice(-this.count).join("\n") };
+      if (messages.length) return { id: this.id, text: messages.slice(-this.count).join("\n") };
     }
     return { id: this.id, text: "" };
   }

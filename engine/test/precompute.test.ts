@@ -24,12 +24,12 @@ test("missing BYOK summarizes progress and suggests TODOs without making a netwo
     await until(() => compute.get(repo).state === "ready");
     const result = compute.get(repo);
     if (result.state !== "ready") throw new Error("Expected a cached brief");
-    expect(result.brief.status_line).toBe("fixture · 1 changed path · The shell connects to the engine.");
+    expect(result.brief.status_line).toBe("fixture 分支有 1 个改动文件 · 宿主已连上引擎。");
     expect(result.brief.next_prompts).toEqual([
-      "Continue this TODO: Verify clipboard restoration", "Continue this TODO: Test reconnect",
+      "请帮我继续处理待办：验证剪贴板恢复", "请帮我继续处理待办：测试断线重连",
     ]);
     expect(Buffer.byteLength(result.brief.compact_brief)).toBeLessThanOrEqual(300);
-    expect(result.brief.compact_brief).toContain("The shell connects to the engine.");
+    expect(result.brief.compact_brief).toContain("宿主已连上引擎。");
     expect(cloudCalls).toBe(0);
   } finally { compute.close(); }
 });
@@ -67,18 +67,20 @@ test("filesystem watch detects edits and coalesces bursts", async () => {
   }
 });
 
-test("BYOK request scrubs context and validates JSON limits", async () => {
+test("BYOK requests a grounded Simplified Chinese brief and validates JSON limits", async () => {
   const adapter: ContextAdapter = {
-    id: "fixture", watchPaths: () => [],
-    async collect() { return { id: this.id, text: "PASSWORD=weak\nContinue tests" }; },
+    id: "progress", watchPaths: () => [],
+    async collect() { return { id: this.id, text: "PASSWORD=weak\n队列已接通", tasks: ["验证并发重试"] }; },
   };
+  const drafts = ["请帮我补全队列逻辑", "请帮我验证并发重试", "请帮我整理测试命令"];
   let body = "";
   let endpoint = "";
   const fetcher = (async (input: URL, options: RequestInit) => {
     endpoint = input.toString();
     body = String(options.body);
     return Response.json({ choices: [{ message: { content: JSON.stringify({
-      status_line: "Tests pending", next_prompts: ["one", "two", "three", "four"], compact_brief: "界".repeat(150),
+      status_line: "重试队列已接通，\n等待验证", next_prompts: [null, drafts[0], drafts[0], " ", ...drafts.slice(1), "多余建议"],
+      compact_brief: "界".repeat(150),
     }) } }] });
   }) as typeof fetch;
   const compute = new Precompute([adapter], { BASE_URL: "https://example.test/v1/", API_KEY: "test-key", MODEL: "test" }, 30, 0, fetcher);
@@ -87,10 +89,18 @@ test("BYOK request scrubs context and validates JSON limits", async () => {
     const result = compute.get("/repo");
     if (result.state !== "ready") throw new Error("Expected cached cloud result");
     expect(endpoint).toBe("https://example.test/v1/chat/completions");
-    expect(JSON.parse(body).response_format).toEqual({ type: "json_object" });
+    const payload = JSON.parse(body);
+    expect(payload.response_format).toEqual({ type: "json_object" });
+    expect(payload.messages.map((message: { role: string }) => message.role)).toEqual(["system", "user"]);
+    for (const constraint of ["简体中文", "原样保留", "最近会话末尾几轮", "Git 当前改动、最近提交", "未完成待办",
+      "严禁编造", "第一人称", "1–3 条", "彼此互补", "单行", "12–28", "12–48", "80 个汉字", "300 个 UTF-8 字节"]) {
+      expect(payload.messages[0].content).toContain(constraint);
+    }
+    expect(payload.messages[1].content).toContain("未完成待办：\n- 验证并发重试");
     expect(body).toContain("[REDACTED]");
     expect(body).not.toContain("weak");
-    expect(result.brief.next_prompts).toEqual(["one", "two", "three"]);
+    expect(result.brief.status_line).toBe("重试队列已接通， 等待验证");
+    expect(result.brief.next_prompts).toEqual(drafts);
     expect(Buffer.byteLength(result.brief.compact_brief)).toBe(300);
   } finally { compute.close(); }
 });
@@ -127,8 +137,32 @@ test("a repo without TODOs still gets a draft grounded in changed files", async 
     await until(() => compute.get("/fixture").state === "ready");
     const result = compute.get("/fixture");
     if (result.state !== "ready") throw new Error("Expected a cached brief");
-    expect(result.brief.next_prompts[0]).toContain("src/scheduler.ts");
-    expect(result.brief.next_prompts[0]).toContain("test/retry burst.test.ts");
+    expect(result.brief.status_line).toBe("retry-queue 分支有 2 个改动文件");
+    expect(result.brief.next_prompts).toEqual([
+      "请帮我检查“src/scheduler.ts”、“test/retry burst.test.ts”的改动，确认剩余工作并运行对应测试。",
+    ]);
     expect(result.brief.compact_brief).toContain("src/scheduler.ts");
+  } finally { compute.close(); }
+});
+
+test("a clean repo gets a Chinese draft grounded in its latest commit when available", async () => {
+  const git: ContextAdapter = {
+    id: "git", watchPaths: () => [],
+    async collect(repo) {
+      const history = repo === "/new" ? "" : "a1b2c3d 添加并发重试测试\n0a1b2c3 初始化队列";
+      return { id: this.id, text: `branch: main\nstatus:\n\ndiff --stat:\n\nrecent commits:\n${history}` };
+    },
+  };
+  const compute = new Precompute([git], {}, 30, 0);
+  try {
+    await until(() => compute.get("/clean").state === "ready" && compute.get("/new").state === "ready");
+    expect(compute.get("/clean")).toEqual({ state: "ready", brief: {
+      status_line: "main 分支未检测到 Git 改动",
+      next_prompts: ["请帮我核对最新提交 a1b2c3d 的改动，确认需要运行哪些测试。"],
+      compact_brief: "main 分支未检测到 Git 改动 · 最新提交 a1b2c3d 添加并发重试测试",
+    } });
+    expect(compute.get("/new")).toMatchObject({ state: "ready", brief: {
+      next_prompts: ["请帮我查看项目的测试入口，确认可以先运行哪些检查。"],
+    } });
   } finally { compute.close(); }
 });

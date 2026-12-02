@@ -75,6 +75,10 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
     expect(payload.max_tokens).toBe(60);
     expect(payload.stream).toBe(true);
     expect(payload.messages.map((message: { role: string }) => message.role)).toEqual(["system", "user"]);
+    for (const constraint of ["跟随 prefix 的语言", "参考 compact_brief", "默认使用简体中文", "只返回", "不重复 prefix",
+      "衔接空格", "单行、简短", "外层引号、换行或解释"]) {
+      expect(payload.messages[0].content).toContain(constraint);
+    }
     expect(JSON.parse(payload.messages[1].content)).toEqual({
       compact_brief: "compact context [REDACTED]",
       prefix: "Fix [REDACTED]",
@@ -88,6 +92,26 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
     compute.close();
     habits.close();
     await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("continuations remove prefix echoes and wrapping while preserving meaningful spacing and quotes", async () => {
+  const client = new AbortController();
+  for (const [prefix, generated, expected] of [
+    ["请检查重试队列", "\n“请检查重试队列，并验证取消请求。”\r\n", "，并验证取消请求。"],
+    ["请检查重试队列", "「重试队列，并测试 `cancel()`。」", "，并测试 `cancel()`。"],
+    ["请检查重试队列，", "，确认是否会重复入队。", "确认是否会重复入队。"],
+    ["请更新“", "“重试策略”并验证。", "重试策略”并验证。"],
+    ["请检查重试队列", "，验证“并发”场景。", "，验证“并发”场景。"],
+    ["请检查重试队列", "，验证取消请求。\n另一行", ""],
+    ["请检查重试队列", "请检查重试队列", ""],
+    ["Review the queue", '" queue and rerun the checks."', " and rerun the checks."],
+    ["Run the test", " tests required by CI", " tests required by CI"],
+    ["Run the checks ", " and report failures.", "and report failures."],
+  ]) {
+    const fetcher = (async () => stream(generated.slice(0, 3), generated.slice(3))) as typeof fetch;
+    const completion = new Completion({ API_KEY: crypto.randomUUID() }, fetcher);
+    expect(await completion.suggest("重试队列等待验证。", prefix, [], client.signal)).toBe(expected);
   }
 });
 

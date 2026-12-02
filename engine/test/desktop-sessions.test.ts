@@ -56,6 +56,22 @@ test("Harness reads the latest repo-scoped v4 text, skipping tools and scrubbing
   expect((await adapter.collect(join(repo, "nested-other"))).text).toBe("");
 });
 
+test("Harness bounds the newest long message while preserving its final instruction", async () => {
+  const fragment = "fixture-private-marker";
+  const last = "请只补上取消请求的测试。";
+  await dsh("long-message", repo, 1000, [
+    user(text("旧的任务")), assistant(text("已完成第一轮检查")),
+    user(text("请继续验证重试队列。"), text("上下文。".repeat(250)), text(`${fragment} ${last}`)),
+  ]);
+  const { text: transcript } = await new DeepSeekHarnessAdapter(home, 2, new SecretScrubber(fragment)).collect(repo);
+  expect(transcript.startsWith("assistant: 已完成第一轮检查\nuser: 请继续验证重试队列。")).toBe(true);
+  expect(transcript).toContain(" […] ");
+  expect(transcript.endsWith(`[REDACTED] ${last}`)).toBe(true);
+  expect(transcript).not.toContain("旧的任务");
+  expect(transcript).not.toContain(fragment);
+  expect(transcript.split("\nuser: ")[1].length).toBeLessThanOrEqual(700);
+});
+
 test("Harness excludes inherited history and follows explicit working-directory changes", async () => {
   const cd = (cwd: string) => ({ type: "working-directory/change", data: { cwd } });
   await dsh("switch", repo, 1000, [

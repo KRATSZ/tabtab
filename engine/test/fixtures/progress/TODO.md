@@ -1,4 +1,4 @@
 # TODO
-- [x] Initialize packages
-- [ ] Verify clipboard restoration
-- Test reconnect
+- [x] 初始化包
+- [ ] 验证剪贴板恢复
+- 测试断线重连

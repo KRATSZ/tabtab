@@ -1,2 +1,2 @@
 # Progress
-The shell connects to the engine.
+宿主已连上引擎。
