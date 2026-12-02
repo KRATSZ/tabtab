@@ -72,6 +72,40 @@ test("Harness excludes inherited history and follows explicit working-directory 
   expect((await adapter.collect(other)).text).toBe("assistant: Other repo turn");
 });
 
+test("Harness accepts a standalone UUID session and excludes delegated UUID sessions", async () => {
+  const adapter = new DeepSeekHarnessAdapter(home);
+  async function uuidSession(index: number, directory: string, delegated: boolean, indexedAsDelegated: boolean) {
+    const id = "c3784700-8e72-4874-99e6-00000000000" + index;
+    const path = join(home, ".dsh/sessions/fixture-bucket", id, "session.v4.jsonl.zstd");
+    await put(path, Bun.zstdCompressSync([
+      { type: "session", version: 4, id, cwd: directory, delegationDepth: delegated ? 1 : 0,
+        ...(delegated ? { parentSession: "session-parent" } : {}) },
+      user(text(delegated ? "Delegated turn" : "Standalone turn")),
+    ].map(row => JSON.stringify(row)).join("\n")));
+    await utimes(path, index, index);
+
+    const sidecar = join(home, ".dsh/storages/fixture-store/sessions", id + ".json");
+    const metadata = {
+      version: 7,
+      record: { identity: { cwd: directory, formatVersion: 4 },
+        rows: { subagent: { val: indexedAsDelegated ? { identity: {} } : {} } } },
+    };
+    return { sidecar, metadata };
+  }
+
+  const standalone = await uuidSession(1, repo, false, false);
+  expect((await adapter.collect(repo)).text).toBe("");
+  const before = await adapter.watchStamp(adapter.watchPaths()[1]);
+  await put(standalone.sidecar, JSON.stringify(standalone.metadata));
+  expect(await adapter.watchStamp(adapter.watchPaths()[1])).not.toBe(before);
+  for (const [index, directory, delegationInSidecar] of [[2, repo, true], [3, repo, false], [4, other, false]] as const) {
+    const delegated = await uuidSession(index, directory, true, delegationInSidecar);
+    await put(delegated.sidecar, JSON.stringify(delegated.metadata));
+  }
+  expect((await adapter.collect(repo)).text).toBe("user: Standalone turn");
+  expect((await adapter.collect(other)).text).toBe("");
+});
+
 test("Harness skips invalid, oversized compressed and oversized expanded logs", async () => {
   await dsh("valid", repo, 1000, [assistant(text("Fallback text"))]);
   await dsh("expanded", repo, 2000, [user(text("x".repeat(8 * 1024 * 1024)))]);

@@ -275,6 +275,7 @@ function stamp(entries: Entry[]) {
 
 const dshFile = "session.v4.jsonl.zstd";
 const dshId = /^session-[a-z0-9-]{1,100}$/i;
+const dshUUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
 function decompress(buffer: Buffer) {
   return new Promise<Buffer | undefined>(resolve => {
@@ -300,7 +301,11 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
   }
 
   private sessionMetadata(signal: AbortSignal) {
-    return scan(this.home, this.storage, 2, name => name.startsWith("session-") && name.endsWith(".json"), signal);
+    return scan(this.home, this.storage, 2, name => {
+      if (!name.endsWith(".json")) return false;
+      const id = basename(name, ".json");
+      return dshId.test(id) || dshUUID.test(id);
+    }, signal);
   }
 
   watchStamp(path: string) {
@@ -328,15 +333,22 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
     for (const { path } of files) {
       if (signal.aborted || decompressions >= sessionLimit) break;
       const id = basename(dirname(path));
-      if (!dshId.test(id)) continue;
+      const uuid = dshUUID.test(id);
+      if (!uuid && !dshId.test(id)) continue;
       const metadata = sidecars.get(id) ?? [];
-      if (metadata.length > 1) continue;
+      if (metadata.length > 1 || (uuid && !metadata.length)) continue;
       let indexedCwd: string | undefined;
       let current: string | undefined;
       if (metadata[0]) {
-        const record = object((await readJSON(this.home, metadata[0].path, signal)).record);
-        indexedCwd = sessionDirectory(object(record.identity).cwd);
-        current = sessionDirectory(object(object(record.rows).workingDirectory).val);
+        const sidecar = await readJSON(this.home, metadata[0].path, signal);
+        const record = object(sidecar.record);
+        const identity = object(record.identity);
+        const rows = object(record.rows);
+        indexedCwd = sessionDirectory(identity.cwd);
+        current = sessionDirectory(object(rows.workingDirectory).val);
+        // Harness also uses bare UUIDs for delegated sessions. Skip them before spending a decompression.
+        if (uuid && (sidecar.version !== 7 || identity.formatVersion !== 4 || !indexedCwd
+          || Object.hasOwn(object(object(rows.subagent).val), "identity"))) continue;
         if (indexedCwd && !current && !await matches(indexedCwd)) continue;
       }
       const buffer = await readFile(this.home, path, 2 * MiB, signal);
@@ -348,6 +360,7 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
       const header = json(source[0]);
       const cwd = sessionDirectory(header.cwd);
       if (header.type !== "session" || header.version !== 4 || header.id !== id || (indexedCwd && indexedCwd !== cwd)) continue;
+      if (uuid && (header.delegationDepth !== 0 || header.parentSession !== undefined)) continue;
       const scope = await dshScope(source, cwd, header.isSeeded === true, matches, signal);
       if (!scope || (current && current !== scope.cwd)) continue;
       const text = lines(dshMessages(source, scope.ranges, scope.seedEnd), this.count, this.scrubber);

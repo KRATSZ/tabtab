@@ -267,7 +267,9 @@ final class ActiveTargetDetector {
 
     private func desktopRepo(document: String?, title: String, bundle: String) -> (String, RepositorySource)? {
         if DesktopInputPolicy.requiresChatFocus(bundle) {
-            if let direct = DesktopWorkspaces.directRepo(document: document, title: title) { return (direct, .window) }
+            if let direct = DesktopWorkspaces.directRepo(document: document, title: title, bundle: bundle) {
+                return (direct, .window)
+            }
             let cached = desktopWorkspaces[bundle]
             let now = ProcessInfo.processInfo.systemUptime
             if (cached == nil || now - (cached?.updated ?? 0) > 5), loadingWorkspaces.insert(bundle).inserted {
@@ -283,9 +285,9 @@ final class ActiveTargetDetector {
             guard let cached else { return nil }
             let configured = DesktopWorkspaces.configured(configuredRepos)
             let sessions = cached.values
-            guard let match = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions + configured)
+            guard let match = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions + configured, bundle: bundle)
             else { return nil }
-            let source: RepositorySource = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions) == match
+            let source: RepositorySource = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions, bundle: bundle) == match
                 ? .session : .window
             return (match, source)
         }

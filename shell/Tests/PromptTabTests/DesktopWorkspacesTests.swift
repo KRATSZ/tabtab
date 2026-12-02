@@ -62,4 +62,68 @@ final class DesktopWorkspacesTests: XCTestCase {
         XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "fixture - DeepSeek Harness", candidates: metadata + config))
         XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "DeepSeek Harness", candidates: metadata + config))
     }
+
+    private func putHarnessSidecar(_ id: String, title: String, initial: URL, current: URL? = nil,
+                                   bucket: String = "fixture-store") throws {
+        var rows: [String: Any] = ["title": ["val": title]]
+        if let current { rows["workingDirectory"] = ["val": current.path] }
+        try put(".dsh/storages/\(bucket)/sessions/\(id).json", [
+            "version": 7,
+            "record": ["identity": ["formatVersion": 4, "cwd": initial.path], "rows": rows],
+        ])
+    }
+
+    func testHarnessResolvesTheWholeSessionTitleThroughWorkspaceMembership() throws {
+        let project = try repo("projects/fixture")
+        let bundle = TargetPolicy.deepSeekHarness
+        let sessionTitle = "Review — fixture - release"
+        let title = sessionTitle + " — DeepSeek Harness"
+        try put(".dsh/storages/workspace.json", ["tables": ["workspaces": [
+            "fixture-id": ["path": project.path, "title": "Team Workspace", "sessionIds": ["session-fixture"]],
+        ]]])
+        try putHarnessSidecar("session-fixture", title: sessionTitle, initial: project)
+        // Chromium's JSON can contain an unpaired surrogate in an unused row.
+        let unrelated = #"{"version":7,"record":{"identity":{"formatVersion":4,"cwd":"/fixture"},"rows":{"title":{"val":{}},"turnOutline":{"val":"\ud800"}}}}"#
+        try Data(unrelated.utf8).write(to: home.appendingPathComponent(".dsh/storages/fixture-store/sessions/session-unlisted.json"))
+        let candidates = DesktopWorkspaces.read(bundle: bundle, home: home)
+        XCTAssertEqual(DesktopWorkspaces.matchingRepo(title: title, candidates: candidates, bundle: bundle), project.path)
+        XCTAssertNil(DesktopWorkspaces.matchingRepo(
+            title: "fixture — DeepSeek Harness", candidates: candidates, bundle: bundle))
+        let pathTitle = project.path + " — DeepSeek Harness"
+        XCTAssertNil(DesktopWorkspaces.directRepo(document: nil, title: pathTitle, bundle: bundle))
+        XCTAssertEqual(DesktopWorkspaces.directRepo(document: project.absoluteString, title: pathTitle, bundle: bundle), project.path)
+    }
+
+    func testHarnessSessionTitleIsSilentForConflictingMetadata() throws {
+        let project = try repo("projects/fixture")
+        let other = try repo("projects/other")
+        let nonRepo = home.appendingPathComponent("not-a-repo")
+        try FileManager.default.createDirectory(at: nonRepo, withIntermediateDirectories: true)
+        let bundle = TargetPolicy.deepSeekHarness
+        let title = "Fixture Session"
+        var workspaces: [String: [String: Any]] = [
+            "project": ["path": project.path, "sessionIds": ["session-fixture"]],
+            "other": ["path": nonRepo.path, "sessionIds": ["session-other"]],
+        ]
+        let metadataPath = ".dsh/storages/workspace.json"
+        func match() -> String? {
+            DesktopWorkspaces.matchingRepo(title: title + " — DeepSeek Harness",
+                candidates: DesktopWorkspaces.read(bundle: bundle, home: home), bundle: bundle)
+        }
+        try put(metadataPath, ["tables": ["workspaces": workspaces]])
+        try putHarnessSidecar("session-fixture", title: title, initial: project, current: other)
+        XCTAssertNil(match())
+        try putHarnessSidecar("session-fixture", title: title, initial: project, current: project)
+        XCTAssertEqual(match(), project.path)
+        try putHarnessSidecar("session-other", title: title, initial: nonRepo)
+        XCTAssertNil(match())
+        try putHarnessSidecar("session-other", title: "Other title", initial: nonRepo)
+        try putHarnessSidecar("session-fixture", title: "Unlisted duplicate ID", initial: project, bucket: "other-store")
+        XCTAssertNil(match())
+        try FileManager.default.removeItem(at: home.appendingPathComponent(".dsh/storages/other-store"))
+        XCTAssertEqual(match(), project.path)
+        workspaces["other"] = ["path": nonRepo.path, "sessionIds": ["session-other", "session-fixture"]]
+        try put(metadataPath, ["tables": ["workspaces": workspaces]])
+        XCTAssertNil(match())
+    }
 }
