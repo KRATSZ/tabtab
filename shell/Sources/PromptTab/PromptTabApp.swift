@@ -517,7 +517,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     @objc private func showSettings() { windows?.showSettings() }
     @objc private func showGuide() { windows?.showGuide() }
 
-    private func restartApp() {
+    @objc private func restartApp() {
         guard Bundle.main.bundleURL.pathExtension == "app" else { return }
         relaunch = true
         requestTermination(self)
@@ -588,11 +588,11 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func accessibilityHelp() {
-        PermissionKind.accessibility.open()
+        PermissionKind.accessibility.open(permissions: permissions)
     }
 
     @objc private func inputMonitoringHelp() {
-        PermissionKind.inputMonitoring.open()
+        PermissionKind.inputMonitoring.open(permissions: permissions)
     }
 
 
@@ -618,6 +618,9 @@ extension AppController: NSMenuDelegate {
         add(
             text(status.inputMonitoring ? "Input Monitoring ✓" : "Grant Input Monitoring…"),
             action: status.inputMonitoring ? nil : #selector(inputMonitoringHelp))
+        if Bundle.main.bundleURL.pathExtension == "app", !status.allGranted || settings?.restartNeeded == true {
+            add(text("Restart Now"), action: #selector(restartApp))
+        }
         if !paused, status.allGranted, !input.isListening { add(text("Keyboard shortcut unavailable")) }
         if paused { add(text("Suggestions paused")) }
         add(text(engineStatus))

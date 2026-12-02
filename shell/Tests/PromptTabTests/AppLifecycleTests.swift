@@ -4,11 +4,8 @@ import XCTest
 @testable import PromptTab
 
 final class AppLifecycleTests: XCTestCase {
-    func testPermissionPollingNeverRequestsAccess() throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        var permissions = InputPermissions(defaults: defaults)
+    func testPermissionPollingNeverRequestsAccess() {
+        var permissions = InputPermissions()
         var checks = 0
         permissions.accessibilityAllowed = { checks += 1; return false }
         permissions.inputMonitoringAllowed = { checks += 1; return false }
@@ -17,41 +14,40 @@ final class AppLifecycleTests: XCTestCase {
 
         for _ in 0..<20 { XCTAssertFalse(permissions.check().allGranted) }
         XCTAssertEqual(checks, 40)
-        XCTAssertFalse(defaults.bool(forKey: InputPermissions.firstRequestKey))
     }
 
-    func testFirstLaunchRequestsEachMissingPermissionOnlyOnceAcrossInstances() throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        var axRequests = 0
-        var inputRequests = 0
-        for _ in 0..<6 {
-            let permissions = InputPermissions(
-                defaults: try XCTUnwrap(UserDefaults(suiteName: suite)),
-                accessibilityAllowed: { false }, inputMonitoringAllowed: { false },
-                requestAccessibility: {
-                    XCTAssertTrue(defaults.bool(forKey: InputPermissions.firstRequestKey))
-                    axRequests += 1
-                },
-                requestInputMonitoring: { inputRequests += 1 })
-            permissions.requestOnFirstLaunch()
-        }
-        XCTAssertEqual(axRequests, 1)
-        XCTAssertEqual(inputRequests, 1)
-    }
-
-    func testFirstLaunchRequestsOnlyMissingPermissions() throws {
-        let suite = UUID().uuidString
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        var requests = 0
+    @MainActor
+    func testOpeningSettingsRequestsOnlyTheSelectedMissingPermissionFirst() {
+        var actions: [String] = []
         let permissions = InputPermissions(
-            defaults: defaults, accessibilityAllowed: { true }, inputMonitoringAllowed: { false },
+            accessibilityAllowed: { actions.append("check accessibility"); return false },
+            inputMonitoringAllowed: { actions.append("check input monitoring"); return false },
+            requestAccessibility: { actions.append("request accessibility") },
+            requestInputMonitoring: { actions.append("request input monitoring") })
+        let openSettings: (URL) -> Void = { actions.append($0.absoluteString) }
+        for (kind, name, page) in [
+            (PermissionKind.accessibility, "accessibility", "Privacy_Accessibility"),
+            (.inputMonitoring, "input monitoring", "Privacy_ListenEvent"),
+        ] {
+            actions.removeAll()
+            kind.open(permissions: permissions, openSettings: openSettings)
+            XCTAssertEqual(actions, [
+                "check \(name)", "request \(name)", "x-apple.systempreferences:com.apple.preference.security?\(page)",
+            ])
+        }
+    }
+
+    @MainActor
+    func testOpeningSettingsWithGrantedPermissionSkipsRequestAndStillOpensPane() {
+        let permissions = InputPermissions(
+            accessibilityAllowed: { true }, inputMonitoringAllowed: { true },
             requestAccessibility: { XCTFail("Already has Accessibility access") },
-            requestInputMonitoring: { requests += 1 })
-        permissions.requestOnFirstLaunch()
-        XCTAssertEqual(requests, 1)
+            requestInputMonitoring: { XCTFail("Already has Input Monitoring access") })
+        var pages: [String] = []
+        for kind in PermissionKind.allCases {
+            kind.open(permissions: permissions) { pages.append($0.query ?? "") }
+        }
+        XCTAssertEqual(pages, ["Privacy_Accessibility", "Privacy_ListenEvent"])
     }
 
     @MainActor

@@ -357,19 +357,23 @@ struct PermissionRows: View {
                             Detail(model.text(kind.explanation))
                         }
                         Spacer(minLength: 0)
-                        Button(model.text("Open System Settings"), action: kind.open)
+                        Button(model.text("Open System Settings")) { kind.open() }
+                            .accessibilityLabel(Text("\(model.text(kind.title)) — \(model.text("Open System Settings"))"))
                     }
                     if kind == .accessibility { Divider() }
                 }
             }
             if model.restartNeeded || !model.permissions.allGranted {
                 HStack {
-                    Detail(model.text(model.restartNeeded ? "Restart Prompt Tab to use the permissions you just enabled."
-                        : "Turn on both permissions in System Settings, then restart Prompt Tab."))
+                    Detail(model.text(model.permissions.allGranted ? "Restart Prompt Tab to use the permissions you just enabled."
+                        : "After turning on permissions, click Restart Now. Input Monitoring usually takes effect after a restart."))
                     Spacer()
                     Button(model.text("Restart Now"), action: model.restart)
                         .fixedSize()
                 }
+            }
+            if !model.permissions.allGranted {
+                Detail(model.text("If Prompt Tab is missing, use + to add the app you opened. If a switch is on but access is still missing after a restart, an update may have left an old entry. Select Prompt Tab, click −, then add it again and click Restart Now."))
             }
         }
     }

@@ -9,7 +9,10 @@ struct AppText {
     init(language: String? = nil) {
         let resources = Self.resources
         bundle = language
-            .flatMap { resources.url(forResource: $0, withExtension: "lproj") }
+            .flatMap {
+                resources.url(forResource: "Localizable", withExtension: "strings", subdirectory: nil, localization: $0)
+            }
+            .map { $0.deletingLastPathComponent() }
             .flatMap(Bundle.init(url:)) ?? resources
     }
 

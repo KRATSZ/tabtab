@@ -2,6 +2,7 @@
 BUN ?= $(shell command -v bun 2>/dev/null || for path in "$$HOME/.bun/bin/bun" /opt/homebrew/bin/bun; do if test -x "$$path"; then printf '%s\n' "$$path"; break; fi; done)
 SWIFT ?= swift
 SWIFT_FLAGS ?= --disable-sandbox
+SIGN_IDENTITY ?= -
 DEVELOPER_DIR ?= $(shell for app in /Applications/Xcode.app "$$HOME/Downloads/Xcode.app"; do if test -x "$$app/Contents/Developer/usr/bin/xcodebuild"; then printf '%s\n' "$$app/Contents/Developer"; break; fi; done)
 APP := build/PromptTab.app
 
@@ -9,7 +10,7 @@ ifneq ($(strip $(DEVELOPER_DIR)),)
 export DEVELOPER_DIR
 endif
 
-.PHONY: test run engine app require-bun
+.PHONY: test run engine app require-bun reset-permissions
 require-bun:
 	@if test -z "$(BUN)" || ! command -v "$(BUN)" >/dev/null 2>&1; then \
 		echo 'Bun not found in PATH, ~/.bun/bin, or /opt/homebrew/bin. Install Bun (see README.md) or set BUN=/path/to/bun.' >&2; exit 1; \
@@ -50,12 +51,15 @@ app: require-bun
 	cp -L "$$bun" "$$stage/Contents/Helpers/bun"; \
 	"$$bun" build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig \
 		--outfile "$$stage/Contents/Helpers/PromptTabEngine" engine/src/index.ts; \
-	codesign --force --sign - "$$stage/Contents/Helpers/PromptTabEngine"; \
+	codesign --force --sign "$(SIGN_IDENTITY)" "$$stage/Contents/Helpers/PromptTabEngine"; \
 	if ! codesign --verify "$$stage/Contents/Helpers/bun" 2>/dev/null; then \
-		codesign --force --sign - "$$stage/Contents/Helpers/bun"; \
+		codesign --force --sign "$(SIGN_IDENTITY)" "$$stage/Contents/Helpers/bun"; \
 	fi; \
-	codesign --force --sign - "$$stage"; \
+	codesign --force --sign "$(SIGN_IDENTITY)" "$$stage"; \
 	codesign --verify --deep --strict "$$stage"; \
 	rm -rf "$(APP)"; \
 	mv "$$stage" "$(APP)"; \
 	printf '%s\n' "Built $(APP)"
+
+reset-permissions:
+	tccutil reset Accessibility com.prompttab.app && tccutil reset ListenEvent com.prompttab.app

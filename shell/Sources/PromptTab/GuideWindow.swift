@@ -34,8 +34,8 @@ struct GuideView: View {
                 }
                 Detail(text("Choose a suggestion to insert it as a draft. You decide when to send it."))
             case 1:
-                heading("Allow keyboard shortcuts", subtitle: "Enable these two permissions in System Settings. The status below updates as you make changes.")
-                PermissionRows(model: model)
+                heading("Allow keyboard shortcuts", subtitle: "Open System Settings and turn on both permissions for Prompt Tab.")
+                ScrollView { PermissionRows(model: model) }
             default:
                 heading("Make it yours", subtitle: "Choose your shortcut and decide whether to connect an AI service.")
                 SettingsCard { ShortcutOptions(model: model) }

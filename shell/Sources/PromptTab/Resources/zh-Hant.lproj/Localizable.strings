@@ -105,7 +105,8 @@
 "Allowed" = "已允許";
 "Permission needed" = "需要權限";
 "Open System Settings" = "開啟系統設定";
-"Turn on both permissions in System Settings, then restart Prompt Tab." = "在系統設定中開啟這兩項權限，然後重新啟動 Prompt Tab。";
+"After turning on permissions, click Restart Now. Input Monitoring usually takes effect after a restart." = "開啟權限後，按一下「立即重新啟動」。輸入監控通常會在重新啟動後生效。";
+"If Prompt Tab is missing, use + to add the app you opened. If a switch is on but access is still missing after a restart, an update may have left an old entry. Select Prompt Tab, click −, then add it again and click Restart Now." = "如果列表中沒有 Prompt Tab，按一下「+」加入剛才開啟的 App。如果開關已開啟，重新啟動後仍顯示「需要權限」，可能是更新後留下了舊項目。選取 Prompt Tab，按一下左下角的「−」，重新加入，再按一下「立即重新啟動」。";
 "Restart Prompt Tab to use the permissions you just enabled." = "重新啟動 Prompt Tab，讓剛開啟的權限生效。";
 "Restart Now" = "立即重新啟動";
 "Couldn’t change startup. Check Login Items in System Settings." = "無法更改登入時開啟的設定。請檢查系統設定中的登入項目。";
@@ -129,7 +130,7 @@
 "Prompt Tab shows project progress and next steps when you return to a supported AI app." = "切回支援的 AI 應用程式時，Prompt Tab 會顯示專案進度與下一步建議。";
 "Choose a suggestion to insert it as a draft. You decide when to send it." = "選取建議即可填入草稿，由你決定何時送出。";
 "Allow keyboard shortcuts" = "啟用快速鍵";
-"Enable these two permissions in System Settings. The status below updates as you make changes." = "在系統設定中開啟這兩項權限。下方狀態會即時更新。";
+"Open System Settings and turn on both permissions for Prompt Tab." = "開啟系統設定，為 Prompt Tab 開啟這兩項權限。";
 "Make it yours" = "選擇適合你的設定";
 "Choose your shortcut and decide whether to connect an AI service." = "選擇快速鍵模式，並決定是否連線至 AI 服務。";
 "Open AI Service settings when I finish" = "完成後開啟 AI 服務設定";

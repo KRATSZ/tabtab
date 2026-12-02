@@ -38,10 +38,22 @@ enum PermissionKind: CaseIterable {
         self == .accessibility ? status.accessibility : status.inputMonitoring
     }
 
-    func open() {
-        let page = self == .accessibility ? "Privacy_Accessibility" : "Privacy_ListenEvent"
+    @MainActor
+    func open(
+        permissions: InputPermissions = InputPermissions(),
+        openSettings: (URL) -> Void = { _ = NSWorkspace.shared.open($0) }
+    ) {
+        let page: String
+        switch self {
+        case .accessibility:
+            if !permissions.accessibilityAllowed() { permissions.requestAccessibility() }
+            page = "Privacy_Accessibility"
+        case .inputMonitoring:
+            if !permissions.inputMonitoringAllowed() { permissions.requestInputMonitoring() }
+            page = "Privacy_ListenEvent"
+        }
         guard let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?" + page) else { return }
-        NSWorkspace.shared.open(url)
+        openSettings(url)
     }
 }
 

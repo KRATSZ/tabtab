@@ -196,4 +196,24 @@ final class SettingsTests: XCTestCase {
             }
         }
     }
+
+    func testPermissionInstructionsAndActionsAreLocalized() throws {
+        let keys = [
+            "Open System Settings and turn on both permissions for Prompt Tab.",
+            "After turning on permissions, click Restart Now. Input Monitoring usually takes effect after a restart.",
+            "If Prompt Tab is missing, use + to add the app you opened. If a switch is on but access is still missing after a restart, an update may have left an old entry. Select Prompt Tab, click −, then add it again and click Restart Now.",
+            "Open System Settings",
+            "Restart Now",
+        ] + PermissionKind.allCases.flatMap { [$0.title, $0.explanation] }
+        for language in ["en", "zh-Hans", "zh-Hant"] {
+            let strings = try AppText.strings(language: language)
+            let text = AppText(language: language)
+            for key in keys {
+                let value = try XCTUnwrap(strings[key], "Missing permission text in \(language): \(key)")
+                XCTAssertFalse(value.isEmpty)
+                XCTAssertEqual(text(key), value)
+                if language != "en" { XCTAssertNotEqual(value, key) }
+            }
+        }
+    }
 }
