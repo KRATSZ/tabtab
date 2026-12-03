@@ -45,6 +45,10 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let requestTermination: @MainActor (AppController) -> Void
     private let hud = GhostBarHUD()
     private let input = InputBridge()
+    private let summon = SummonHotkey()
+    private var triggerMode: HUDTriggerMode = .manual
+    private var hudRevealed = false
+    private var flashWork: DispatchWorkItem?
     private let injector = TextInjector()
     private var statusItem: NSStatusItem?
     private var timer: Timer?
@@ -96,12 +100,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.delegate = self
         item.menu = menu
         statusItem = item
+        summon.action = { [weak self] in self?.summonHUD() }
         syncGeneral()
         hud.text = text
-        hud.select = { [weak self] index in _ = self?.applyNumber(index) }
+        hud.select = { [weak self] index in _ = self?.applySuggestion(index) }
         hud.dismiss = { [weak self] in _ = self?.dismissHUD() }
         input.suggestionCount = { [weak self] in self?.hud.suggestionCount ?? 0 }
-        input.applyNumber = { [weak self] index in self?.applyNumber(index) ?? false }
+        input.selectedSuggestionIndex = { [weak self] in self?.hud.selectedSuggestionIndex }
+        input.moveSuggestionSelection = { [weak self] step in self?.hud.moveSelection(by: step) ?? false }
+        input.applySuggestion = { [weak self] index in self?.applySuggestion(index) ?? false }
         input.dismissHUD = { [weak self] in self?.dismissHUD() ?? false }
         input.hudContainsPointer = { [weak self] point in self?.hud.containsPointer(point) ?? false }
         settings?.generalChanged = { [weak self] in
@@ -120,7 +127,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             self.engine.request("habits.clear", as: HealthResult.self) { completion((try? $0.get().ok) == true) }
         }
         settings?.updatePermissions(permissions.check(), initial: true)
-        input.apply = { [weak self] suffix in self?.applyDraft(suffix: suffix) ?? false }
+        input.apply = { [weak self] suffix in self?.applyContinuation(suffix) ?? false }
         input.currentTarget = { [weak self] in
             guard let self, !self.terminating else { return nil }
             return self.detector.current()
@@ -212,10 +219,12 @@ final class AppController: NSObject, NSApplicationDelegate {
         permissionStatus = permissions.check()
         settings?.updatePermissions(permissionStatus)
         let enabled = !paused && permissionStatus.allGranted && !reloading
+        if !enabled { hudRevealed = false }
         input.setListening(enabled)
         updateStatusItem()
         observeFocus(of: enabled ? detector.watchedApplication()?.processIdentifier : nil)
         let current = enabled ? detector.current() : nil
+        if current == nil { hudRevealed = false }
         if let current { settings?.record(current) }
         if let dismissedTarget,
             (NSWorkspace.shared.frontmostApplication?.processIdentifier != dismissedTarget.pid
@@ -352,15 +361,23 @@ final class AppController: NSObject, NSApplicationDelegate {
             hud.hide()
             return
         }
+        let library = input.libraryList(for: target)
+        // Manual mode keeps the HUD out of the way until the user asks for it.
+        // Typing the library trigger is already an explicit request.
+        guard triggerMode == .automatic || hudRevealed || library != nil else {
+            hud.hide()
+            return
+        }
         hud.show(
-            brief, continuation: input.continuation(for: target),
-            library: input.libraryList(for: target), on: target.frame, pasteEnabled: target.acceptsPaste,
+            brief, continuation: input.continuation(for: target), library: library, on: target.frame,
+            anchor: target.inputFrame, pasteEnabled: target.acceptsPaste,
             mode: input.mode, project: URL(fileURLWithPath: target.repo).lastPathComponent,
             loading: contextLoading && !engineFailed, numberShortcuts: input.numberShortcuts)
     }
 
     private func destinationChanged() {
         guard !terminating else { return }
+        hudRevealed = false
         input.reset()
         update()
     }
@@ -414,29 +431,36 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func dismissHUD() -> Bool {
         guard hud.isVisible, let target, let fresh = detector.current(), fresh.sameSwitch(as: target) else { return false }
         dismissedTarget = target
+        hudRevealed = false
         hud.hide()
         return true
     }
 
-    private func applyNumber(_ index: Int) -> Bool {
+    private func applySuggestion(_ index: Int) -> Bool {
         guard let draft = hud.prompt(at: index) else { return false }
         return insertDraft(draft)
     }
 
-    private func applyDraft(suffix: String?) -> Bool {
-        guard hud.isVisible, suffix == hud.visibleContinuation, let draft = suffix ?? hud.prompt(at: 0) else { return false }
-        return insertDraft(draft)
+    private func applyContinuation(_ suffix: String?) -> Bool {
+        guard let suffix, suffix == hud.visibleContinuation else { return false }
+        return insertDraft(suffix)
     }
 
     private func insertDraft(_ draft: String) -> Bool {
         guard !terminating, !paused, permissionStatus.allGranted, let target, target.acceptsPaste else { return false }
-        return injector.insert(draft, into: target.pid) {
+        let inserted = injector.insert(draft, into: target.pid) {
             guard let fresh = self.detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target) else {
                 self.hud.hide()
                 return false
             }
             return true
         }
+        if inserted, triggerMode == .manual {
+            // One insertion per summon: get out of the way immediately.
+            hudRevealed = false
+            hud.hide()
+        }
+        return inserted
     }
 
     private func applyLibrary(_ prompt: LibraryPrompt, deleting count: Int) -> Bool {
@@ -455,6 +479,16 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func syncGeneral() {
+        let trigger = settings?.trigger ?? .manual
+        if trigger != triggerMode {
+            triggerMode = trigger
+            hudRevealed = false
+        }
+        if trigger == .manual {
+            if !summon.isRegistered, !summon.register() { log.notice("Summon shortcut unavailable") }
+        } else {
+            summon.unregister()
+        }
         input.mode = settings?.shortcut ?? .coexist
         input.numberShortcuts = settings?.numberShortcuts ?? true
         paused = settings?.paused ?? false
@@ -504,6 +538,40 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.update()
             }
         }
+    }
+
+    @objc private func summonHUD() {
+        guard !terminating else { return }
+        log.notice("Summon pressed")
+        permissionStatus = permissions.check()
+        settings?.updatePermissions(permissionStatus)
+        guard !paused, permissionStatus.allGranted else {
+            flashStatusItem()
+            return
+        }
+        update()
+        guard let target, target.focus != nil else {
+            flashStatusItem()
+            return
+        }
+        dismissedTarget = nil
+        hudRevealed = true
+        render()
+    }
+
+    /// A short icon blink is the only feedback when summoning cannot work.
+    private func flashStatusItem() {
+        log.notice("Summon blocked")
+        flashWork?.cancel()
+        guard let button = statusItem?.button else { return }
+        button.image = NSImage(systemSymbolName: "text.bubble.fill", accessibilityDescription: "Prompt Tab")
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.statusSymbol = nil
+            self.updateStatusItem()
+        }
+        flashWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
     @objc private func toggleShortcut() {
@@ -623,6 +691,7 @@ extension AppController: NSMenuDelegate {
         }
         if !paused, status.allGranted, !input.isListening { add(text("Keyboard shortcut unavailable")) }
         if paused { add(text("Suggestions paused")) }
+        if !paused, status.allGranted { add(text("Show Suggestions (⌥Space)"), action: #selector(summonHUD)) }
         add(text(engineStatus))
         if engineFailed { add(text("Restart Engine"), action: #selector(restartEngine)) }
         configurationMessages.forEach { add($0) }

@@ -28,7 +28,8 @@ struct GuideView: View {
                 SettingsCard(spacing: 0) {
                     HUDContent(brief: HUDExample.brief(text), continuation: nil, library: nil,
                                project: text("Demo Project"), loading: false, pasteEnabled: true,
-                               mode: model.shortcut, numberShortcuts: model.numberShortcuts, text: text,
+                               mode: model.shortcut, numberShortcuts: model.numberShortcuts,
+                               selectedIndex: 0, rowHeight: HUDLayout.compactRowHeight, hoveringClose: false, text: text,
                                select: nil, dismiss: nil)
                         .fixedSize(horizontal: false, vertical: true)
                 }

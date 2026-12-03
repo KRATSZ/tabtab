@@ -50,6 +50,18 @@ enum PromptTabSelfCheck {
         run(
             "ContinuationTests.testInputMethodAndDisabledTapsPassThroughAndDiscardTrackedInput",
             ContinuationChecks().testInputMethodAndDisabledTapsPassThroughAndDiscardTrackedInput)
+        run("HUDShortcutChecks.testOptionArrowsCycleVisibleSuggestions",
+            HUDShortcutChecks().testOptionArrowsCycleVisibleSuggestions)
+        run("HUDShortcutChecks.testOptionTabPrefersHighlightedSuggestion",
+            HUDShortcutChecks().testOptionTabPrefersHighlightedSuggestion)
+        run("HUDShortcutChecks.testInputMethodShortcutsAndSecureTarget",
+            HUDShortcutChecks().testInputMethodShortcutsAndSecureTarget)
+        run("HUDPlacementTests.testHUDAnchorsAboveFocusedInput",
+            HUDAnchorChecks().testHUDAnchorsAboveFocusedInput)
+        run("HUDPlacementTests.testHUDFlipsBelowInputWhenThereIsNoRoomAbove",
+            HUDAnchorChecks().testHUDFlipsBelowInputWhenThereIsNoRoomAbove)
+        run("HUDPlacementTests.testMissingAnchorKeepsWindowBottomPlacement",
+            HUDAnchorChecks().testMissingAnchorKeepsWindowBottomPlacement)
         run("LibraryTests.testTriggersOnlyAtStartOrAfterSpace", LibraryChecks().testTriggersOnlyAtStartOrAfterSpace)
         run(
             "LibraryTests.testListSwallowsNavigationOnlyWhenDisplayedAndRecordsDismissal",

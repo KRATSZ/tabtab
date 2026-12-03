@@ -42,6 +42,9 @@ package struct ActiveTarget {
     let focus: AXUIElement?
     let repo: String
     let frame: CGRect
+    /// Frame of the focused input element, in AX (top-left origin) coordinates.
+    /// Nil when the app does not expose one; the HUD then falls back to the window.
+    let inputFrame: CGRect?
     let acceptsPaste: Bool
     let secureInput: Bool
     let terminalSession: TTYSession?
@@ -49,22 +52,24 @@ package struct ActiveTarget {
 
     package init(
         pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
-        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?
+        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?, inputFrame: CGRect? = nil
     ) {
         self.init(pid: pid, window: window, focus: focus, repo: repo, frame: frame, acceptsPaste: acceptsPaste,
                   secureInput: secureInput, terminalSession: terminalSession,
-                  repositorySource: terminalSession == nil ? .window : .terminal)
+                  repositorySource: terminalSession == nil ? .window : .terminal, inputFrame: inputFrame)
     }
 
     init(
         pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
-        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?, repositorySource: RepositorySource
+        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?, repositorySource: RepositorySource,
+        inputFrame: CGRect? = nil
     ) {
         self.pid = pid
         self.window = window
         self.focus = focus
         self.repo = repo
         self.frame = frame
+        self.inputFrame = inputFrame
         self.acceptsPaste = acceptsPaste
         self.secureInput = secureInput
         self.terminalSession = terminalSession
@@ -150,10 +155,15 @@ final class ActiveTargetDetector {
         let root = AXUIElementCreateApplication(app.processIdentifier)
         AXUIElementSetMessagingTimeout(root, 0.08)
         guard let window: AXUIElement = attribute(root, kAXFocusedWindowAttribute),
-            let frame = windowFrame(window)
+            let frame = elementFrame(window)
         else { return nil }
         let focus: AXUIElement? = attribute(root, kAXFocusedUIElementAttribute)
         let role: String? = focus.flatMap { attribute($0, kAXRoleAttribute) }
+        // Anchor the HUD to a real text input, not to a web view that fills the window.
+        let textRole = role.map { [kAXTextFieldRole, kAXTextAreaRole, kAXScrollAreaRole].contains($0) } ?? false
+        let inputFrame = textRole ? focus.flatMap { elementFrame($0) }.flatMap {
+            frame.intersects($0) && $0.width >= 80 && $0.height >= 12 ? $0 : nil
+        } : nil
         let secureInput = IsSecureEventInputEnabled() || isSecureFocus(focus, role: role)
         let title: String = attribute(window, kAXTitleAttribute) ?? ""
         let document: String? = attribute(window, kAXDocumentAttribute)
@@ -172,7 +182,8 @@ final class ActiveTargetDetector {
             let acceptsPaste = !secureInput && (role == kAXTextAreaRole || role == kAXScrollAreaRole)
             return ActiveTarget(
                 pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
-                acceptsPaste: acceptsPaste, secureInput: secureInput, terminalSession: session)
+                acceptsPaste: acceptsPaste, secureInput: secureInput, terminalSession: session,
+                inputFrame: inputFrame)
         }
 
         let chatOnly = DesktopInputPolicy.requiresChatFocus(bundle)
@@ -184,7 +195,7 @@ final class ActiveTargetDetector {
         return ActiveTarget(
             pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
             acceptsPaste: !secureInput && (chatOnly || isAIInput(bundle, focus: focus, role: role, window: window)),
-            secureInput: secureInput, terminalSession: nil, repositorySource: source)
+            secureInput: secureInput, terminalSession: nil, repositorySource: source, inputFrame: inputFrame)
     }
 
     private func foregroundSession(
@@ -370,9 +381,9 @@ final class ActiveTargetDetector {
         return value as? T
     }
 
-    private func windowFrame(_ window: AXUIElement) -> CGRect? {
-        guard let position: CFTypeRef = attribute(window, kAXPositionAttribute),
-            let size: CFTypeRef = attribute(window, kAXSizeAttribute),
+    private func elementFrame(_ element: AXUIElement) -> CGRect? {
+        guard let position: CFTypeRef = attribute(element, kAXPositionAttribute),
+            let size: CFTypeRef = attribute(element, kAXSizeAttribute),
             CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
         else { return nil }
         var point = CGPoint.zero

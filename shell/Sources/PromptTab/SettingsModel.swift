@@ -66,6 +66,7 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var migration: MigrationState
 
     @Published private(set) var shortcut: ShortcutMode
+    @Published private(set) var trigger: HUDTriggerMode
     @Published private(set) var paused: Bool
     @Published private(set) var numberShortcuts: Bool
     @Published private(set) var preset: ServicePreset
@@ -120,6 +121,7 @@ final class SettingsModel: ObservableObject {
         preset = selected ?? (initialFields.base.isEmpty ? .openAI :
             ServicePreset.allCases.first { $0.fields.base == initialFields.base } ?? .custom)
         shortcut = store.shortcut
+        trigger = store.trigger
         paused = store.paused
         numberShortcuts = store.numberShortcuts
         repositories = config["repositories"] as? [String] ?? []
@@ -170,6 +172,12 @@ final class SettingsModel: ObservableObject {
     func setShortcut(_ selection: ShortcutMode) {
         shortcut = selection
         store.shortcut = selection
+        generalChanged()
+    }
+
+    func setTrigger(_ selection: HUDTriggerMode) {
+        trigger = selection
+        store.trigger = selection
         generalChanged()
     }
 
@@ -340,6 +348,7 @@ final class SettingsModel: ObservableObject {
             "engine": diagnosticState(),
             "paused": paused,
             "shortcut": shortcut.rawValue,
+            "trigger": trigger.rawValue,
             "accessibility": permissions.accessibility,
             "inputMonitoring": permissions.inputMonitoring,
             "cloudConfigured": hasKey,

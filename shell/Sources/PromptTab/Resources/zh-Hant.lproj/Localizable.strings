@@ -165,3 +165,9 @@
 "Copy" = "拷貝";
 "Paste" = "貼上";
 "Select All" = "全選";
+"When to show" = "什麼時候出現";
+"On ⌥Space" = "按 ⌥Space 喚起";
+"Automatically" = "自動顯示";
+"Press ⌥Space to slide suggestions above the AI input. They hide after one insert." = "按 ⌥Space 讓建議從 AI 輸入框上方滑出，回填一次後自動收起。";
+"Suggestions appear when a supported AI input has focus." = "辨識到 AI 輸入框時自動顯示建議。";
+"Show Suggestions (⌥Space)" = "顯示建議（⌥Space）";

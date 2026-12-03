@@ -1,10 +1,10 @@
 # Prompt Tab
 
-Prompt Tab 是一个 macOS 菜单栏工具。切回已识别的 Git 项目时，窗口底部会显示项目进度和最多三条续做建议。将焦点放在 AI 输入框，按 **⌥Tab** 回填首条建议，按 **⌥1、⌥2、⌥3** 回填对应建议，也可以点击该条建议。使用 **Esc** 或 **×** 关闭本次提示。何时提交草稿由你决定。
+Prompt Tab 是一个 macOS 菜单栏工具。在已识别的 Git 项目里把光标放进 AI 输入框，按 **⌥Space**，项目进度和最多三条续做建议会从输入框上方滑出；回填一条后自动收起。用 **⌥↑、⌥↓** 循环选择，按 **⌥Tab** 回填高亮建议，默认回填首条，也可以按 **⌥1、⌥2、⌥3** 或点击对应建议直接回填。**Esc** 或 **×** 关闭本次提示。想在识别到输入框时自动出现，把 **设置 → 通用 → 什么时候出现** 改成「自动显示」。何时提交草稿由你决定。
 
 ## 快速上手
 
-1. 安装 [Bun](https://bun.com/docs/installation)，运行 `make app`，打开 `build/PromptTab.app`。
+1. 安装 [Bun](https://bun.com/docs/installation)，先运行一次 `make cert`（生成本机签名证书，见下节），再运行 `make app`，打开 `build/PromptTab.app`。
 2. 跟随欢迎引导，到系统设置开启辅助功能和输入监控，然后重启 Prompt Tab。保留默认 **⌥Tab 共存**，或选择 **Tab 独占**。
 3. 在受支持的 AI 应用里打开 Git 仓库，切回对话窗口即可看到建议。默认可离线使用。在 **设置 → AI 服务** 选择服务商、输入密钥并测试连接，即可启用云端简报和续写。
 
@@ -15,7 +15,7 @@ Prompt Tab 是一个 macOS 菜单栏工具。切回已识别的 Git 项目时，
 
 [通用](docs/screenshots/settings-general.png) · [应用](docs/screenshots/settings-applications.png) · [项目](docs/screenshots/settings-projects.png) · [权限](docs/screenshots/settings-permissions.png) · [关于](docs/screenshots/settings-about.png) · [引导第 2 步](docs/screenshots/onboarding-2.png) · [引导第 3 步](docs/screenshots/onboarding-3.png)
 
-在已识别的 AI 输入框中打字并停顿 180 毫秒后，配置了 API 密钥时还可看到续写。用当前回填快捷键追加文字。请求进行中或暂无续写时，应用会将快捷键交给前台应用。
+按 ⌥Space 唤起后，在已识别的 AI 输入框中打字并停顿 180 毫秒，配置了 API 密钥时还可看到续写。手动模式下建议只在唤起后显示，切窗口、按 Esc、点 × 或回填一次即收起；识别不到输入框时，菜单栏图标会闪一下表示没有可用目标。用当前回填快捷键追加文字。请求进行中或暂无续写时，应用会将快捷键交给前台应用。
 
 在 AI 输入框开头或空格之后键入 `/` 或 `$` 可打开提示词库。继续输入可筛选，按 **↑/↓** 选择，用当前回填快捷键替换触发符和查询词，或按 **Esc** 关闭。
 
@@ -62,27 +62,43 @@ bun --version
 ```
 
 ```sh
+make cert      # 只需一次：生成本机固定签名证书
 make test
 make app
 open build/PromptTab.app
 ```
 
-`make app` 生成本机架构的 ad-hoc 签名应用，可在 Finder 直接双击。默认启动包内编译好的 Bun 引擎，因此应用放在「文稿」目录时也可以直接启动。包内的 Bun 和引擎脚本供显式指定引擎入口或 Bun 的配置使用。构建时 Makefile 按 PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun` 查找 Bun，可用 `BUN=/path/to/bun` 覆盖。找不到时会提示安装 Bun 或设置 `BUN`。未显式设置 `DEVELOPER_DIR` 时，依次探测 `/Applications/Xcode.app` 和 `~/Downloads/Xcode.app`。Xcode 在别处时，将 `DEVELOPER_DIR` 指向应用包内的 `Contents/Developer`。
+`make app` 生成本机架构、用本机证书签名的应用，可在 Finder 直接双击。默认启动包内编译好的 Bun 引擎，因此应用放在「文稿」目录时也可以直接启动。包内的 Bun 和引擎脚本供显式指定引擎入口或 Bun 的配置使用。构建时 Makefile 按 PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun` 查找 Bun，可用 `BUN=/path/to/bun` 覆盖。找不到时会提示安装 Bun 或设置 `BUN`。未显式设置 `DEVELOPER_DIR` 时，依次探测 `/Applications/Xcode.app` 和 `~/Downloads/Xcode.app`。Xcode 在别处时，将 `DEVELOPER_DIR` 指向应用包内的 `Contents/Developer`。
 
 `make test` 运行 Bun 和 XCTest，包含真实跨进程 UDS 和本地 HTTP mock。工具链缺少 XCTest 时改用 `PromptTabSelfCheck` 执行功能自检。Makefile 默认将 `SWIFT_FLAGS` 设为 `--disable-sandbox`，可按环境覆盖。开发时可用 `make run` 从源码启动宿主，或用 `make engine` 启动独立引擎。独立引擎由启动它的终端管理。
 
-首次运行时显示欢迎引导，也可以从菜单再次打开。权限状态实时更新，点 **打开系统设置** 可定位对应开关。开好两项后点 **立即重启**。权限不齐全时，Prompt Tab 将按键交给前台应用。重新构建或移动 ad-hoc 签名的应用后，macOS 可能要求重新授权。
+首次运行时显示欢迎引导，也可以从菜单再次打开。权限状态实时更新，点 **打开系统设置** 可定位对应开关。开好两项后点 **立即重启**。权限不齐全时，Prompt Tab 将按键交给前台应用。
 
 | 权限 | 用途 |
 | --- | --- |
 | 辅助功能 | 识别前台 AI 应用的窗口、项目和焦点，并在用户确认时发送粘贴按键 |
 | 输入监控 | 在已识别的 AI 输入中读取按键并处理回填和列表快捷键 |
 
+### 固定签名
+
+macOS 按代码签名的 designated requirement 认应用。ad-hoc 签名只认整个构建的哈希，所以每次重新打包都会被当成新应用：辅助功能与输入监控授权失效，钥匙串里的密钥也会重新询问。
+
+`make cert` 在 `~/Library/Keychains/prompttab-signing.keychain-db` 里创建一次自签名证书（`Prompt Tab Local Signing`，10 年，仅用于本机 code signing），并把它加入用户的钥匙串搜索列表。`make app` 会自动探测这个身份并签名；没有证书时回退 ad-hoc，并在构建结尾打印警告。脚本可重复执行，密钥不出钥匙串，密码随机生成并以 `0600` 保存在 `~/Library/Application Support/PromptTab/signing/`。
+
+从 ad-hoc 换成固定签名后，请做最后一次授权：`make reset-permissions`，打开应用，重新走一遍引导。此后修改代码、重新 `make app`、覆盖同一个路径都不再影响已授予的权限。用 `make sign-status` 可以核对当前身份与 designated requirement；正常输出形如：
+
+```
+identity: Prompt Tab Local Signing
+requirement: identifier "com.prompttab.app" and certificate leaf = H"…"
+```
+
+requirement 只含证书叶子哈希，重建不会改变它。应用被移动路径或修改包名时仍需重新授权，因此建议固定放在同一个位置。
+
 ## 配置
 
 从菜单打开 **设置…**，或者在 Prompt Tab 处于前台时按 **⌘,**。菜单跟随系统语言，支持简体中文、繁体中文和英文。设置保存后即时应用，需要时会自动重启引擎。
 
-- **通用** 可暂停、选择快捷键模式、关闭 ⌥数字快捷键，并在系统支持时设置开机启动。
+- **通用** 可暂停、选择建议出现方式（⌥Space 唤起／自动显示）、选择快捷键模式、关闭 ⌥数字快捷键，并在系统支持时设置开机启动。
 - **应用** 可单独关闭桌面客户端或终端。终端需要在前台运行 Claude Code、Codex、Aider 或 OpenCode。
 - **AI 服务** 提供 DeepSeek、OpenAI、OpenRouter 和自定义兼容地址。预计算与续写模型分别设置。连接测试用固定示例检查 JSON 简报和流式续写。
 - **项目** 可查看最近识别的仓库及来源、添加 Git 目录、查看数据范围并清除习惯记录。
@@ -150,7 +166,7 @@ Devin 和 Harness 可用 `repositories` 补充通过窗口标题匹配的 Git �
 
 上下文包括 Git 分支、工作区状态和 diff 统计，最近会话的用户／助手文本，以及两份 Markdown 的受限片段。引擎跳过 `.env*`，限定会话所属仓库，并在发送上下文前过滤已配置的 key、常见凭证格式和具有随机字符特征的长串。脱敏属于启发式过滤。启用 BYOK 后，过滤后的项目内容会发送到配置的服务，服务商的数据保留规则适用。
 
-续写用的单行环形缓冲区最多保存 512 个字符，仅驻留在内存中。回车、焦点或应用切换会清空，列表打开时 Esc 关闭本次 HUD 并保留已键入的内容。密码框、macOS 安全输入和输入法候选键保持原有行为。续写模型收到缓存的 `compact_brief`、当前前缀和内存中同一仓库最近至多三条采纳例句，发送前再次脱敏。
+续写用的单行环形缓冲区最多保存 512 个字符，仅驻留在内存中。回车、焦点或应用切换会清空，列表打开时 Esc 关闭本次 HUD 并保留已键入的内容。输入法启用时，可见 HUD 的 Option 快捷键和 Esc 优先由 Prompt Tab 处理，普通候选键交给输入法。密码框和 macOS 安全输入保持原有行为。续写模型收到缓存的 `compact_brief`、当前前缀和内存中同一仓库最近至多三条采纳例句，发送前再次脱敏。
 
 粘贴通过短暂替换系统剪贴板完成。宿主先备份全部条目和类型。提示词库回填会先模拟与缓冲区中触发符和查询词等长的退格，再模拟 ⌘V，约 450 毫秒后恢复剪贴板。期间检测到新复制操作时会保留后者。延迟读取剪贴板的应用可能错过回填，系统剪贴板历史工具也可能记录短暂出现的草稿。
 

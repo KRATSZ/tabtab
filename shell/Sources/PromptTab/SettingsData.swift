@@ -111,6 +111,14 @@ enum SettingsFailure: Error {
     }
 }
 
+/// How the suggestion HUD appears.
+package enum HUDTriggerMode: String, CaseIterable {
+    /// Hidden until the user presses the summon shortcut.
+    case manual
+    /// Shown as soon as a supported AI input has focus.
+    case automatic
+}
+
 enum MigrationState {
     case none, completed, failed
 }
@@ -132,6 +140,11 @@ struct SettingsStore {
     var shortcut: ShortcutMode {
         get { defaults.string(forKey: "PromptTab.shortcut").flatMap(ShortcutMode.init) ?? .coexist }
         nonmutating set { defaults.set(newValue.rawValue, forKey: "PromptTab.shortcut") }
+    }
+
+    var trigger: HUDTriggerMode {
+        get { defaults.string(forKey: "PromptTab.trigger").flatMap(HUDTriggerMode.init) ?? .manual }
+        nonmutating set { defaults.set(newValue.rawValue, forKey: "PromptTab.trigger") }
     }
 
     var paused: Bool {

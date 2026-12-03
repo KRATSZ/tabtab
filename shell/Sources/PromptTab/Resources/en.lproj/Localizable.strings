@@ -165,3 +165,9 @@
 "Copy" = "Copy";
 "Paste" = "Paste";
 "Select All" = "Select All";
+"When to show" = "When to show";
+"On ⌥Space" = "On ⌥Space";
+"Automatically" = "Automatically";
+"Press ⌥Space to slide suggestions above the AI input. They hide after one insert." = "Press ⌥Space to slide suggestions above the AI input. They hide after one insert.";
+"Suggestions appear when a supported AI input has focus." = "Suggestions appear when a supported AI input has focus.";
+"Show Suggestions (⌥Space)" = "Show Suggestions (⌥Space)";

@@ -326,6 +326,17 @@ struct ShortcutOptions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
+            Text(model.text("When to show")).font(.headline)
+            Picker(model.text("When to show"), selection: Binding(get: { model.trigger }, set: model.setTrigger)) {
+                Text(model.text("On ⌥Space")).tag(HUDTriggerMode.manual)
+                Text(model.text("Automatically")).tag(HUDTriggerMode.automatic)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            Detail(model.text(model.trigger == .manual
+                ? "Press ⌥Space to slide suggestions above the AI input. They hide after one insert."
+                : "Suggestions appear when a supported AI input has focus."))
+            Divider()
             Text(model.text("Shortcut mode")).font(.headline)
             Picker(model.text("Shortcut mode"), selection: Binding(get: { model.shortcut }, set: model.setShortcut)) {
                 Text(model.text("⌥Tab Coexistence")).tag(ShortcutMode.coexist)
