@@ -1,10 +1,12 @@
 import { Database } from "bun:sqlite";
-import { constants } from "node:fs";
-import { lstat, open, opendir, realpath } from "node:fs/promises";
+import { lstat, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { constants as zstd, zstdDecompress } from "node:zlib";
-import { isEnv, message, object, repoMatcher, sessionDirectory, type ContextAdapter } from "./adapters";
+import {
+  activeAppId, containsTitle, isEnv, mayReadSession, messageLine, object, parseObject, readBytes, repoMatcher, sessionDirectory,
+  sessionKeySuffix, titleHints, withOpeningGoal, withRegularFile, type ContextAdapter, type SessionContext,
+} from "./adapters";
 import { SecretScrubber } from "./scrubber";
 
 const KiB = 1024;
@@ -40,27 +42,20 @@ async function localPath(home: string, path: string) {
 async function readFile(home: string, path: string, limit: number, signal: AbortSignal) {
   try {
     if (signal.aborted || !await localPath(home, path) || signal.aborted) return;
-    const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const before = await handle.stat();
-      if (signal.aborted || !before.isFile() || before.nlink !== 1 || before.size > limit) return;
-      const buffer = Buffer.alloc(before.size + 1);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return await withRegularFile(path, async (handle, before) => {
+      if (signal.aborted || before.size > limit) return;
+      const buffer = await readBytes(handle, before.size + 1);
       const after = await handle.stat();
-      if (!signal.aborted && bytesRead === before.size && after.size === before.size && after.ctimeMs === before.ctimeMs) {
-        return buffer.subarray(0, bytesRead);
+      if (!signal.aborted && buffer.length === before.size && after.size === before.size && after.ctimeMs === before.ctimeMs) {
+        return buffer;
       }
-    } finally {
-      await handle.close();
-    }
+    });
   } catch {
     // The other application may replace the file while it is open.
   }
 }
 
-function json(text: string) {
-  try { return object(JSON.parse(text)); } catch { return {}; }
-}
+const json = (text: string) => parseObject(text) ?? {};
 
 async function readJSON(home: string, path: string, signal: AbortSignal) {
   const buffer = await readFile(home, path, metadataLimit, signal);
@@ -101,13 +96,14 @@ function contents(value: unknown): unknown[] {
 
 function recentLines(
   newestFirst: Iterable<{ role: string; content: unknown }>, count: number, scrubber: SecretScrubber,
-): string {
+): string[] {
   const result: string[] = [];
   for (const { role, content } of newestFirst) {
-    result.push(...message(scrubber, role, content));
+    const line = messageLine(scrubber, role, content);
+    if (line) result.push(line);
     if (result.length >= count) break;
   }
-  return result.reverse().join("\n");
+  return result.reverse();
 }
 
 function diskPath(uri: unknown) {
@@ -185,10 +181,6 @@ export class DevinAdapter implements ContextAdapter {
 
   watchPaths() { return [this.root]; }
 
-  private workspaceStates(signal: AbortSignal) {
-    return scan(this.home, join(this.root, "User/workspaceStorage"), 1, name => name === "state.vscdb", signal);
-  }
-
   watchStamp() {
     return withinBudget("", async signal => {
       const [workspaces, global, messages, folders] = await Promise.all([
@@ -204,32 +196,37 @@ export class DevinAdapter implements ContextAdapter {
     });
   }
 
-  async collect(repo: string) {
-    const text = await withinBudget("", signal => this.readSession(repo, signal));
+  async collect(repo: string, session?: SessionContext) {
+    const text = mayReadSession(this.id, this.count, activeAppId(session))
+      ? await withinBudget("", signal => this.readSession(repo, signal)) : "";
     return { id: this.id, text };
   }
 
-  private async readSession(repo: string, signal: AbortSignal) {
-    if (this.count <= 0) return "";
+  private async workspaceScopes(repo: string, signal: AbortSignal) {
     const matches = repoMatcher(repo);
     const scopes = new Map<string, boolean>();
-    const workspaces = await this.workspaceStates(signal);
+    const workspaces = await scan(this.home, join(this.root, "User/workspaceStorage"), 1, name => name === "state.vscdb", signal);
     // Ignoring older workspace state could hide a conflicting session association.
-    if (workspaces.length > 128) return "";
+    if (workspaces.length > 128) return;
     for (const { path } of workspaces) {
-      if (signal.aborted) return "";
+      if (signal.aborted) return;
       const routes = await database(this.home, path, 4 * MiB, signal, devinRoutes);
       if (!routes?.size) continue;
       const folders = await devinWorkspaceFolders(this.home, join(dirname(path), "workspace.json"), signal);
-      let inRepo = folders.length > 0;
+      let inRepo = false;
       for (const folder of folders) {
-        if (signal.aborted || !await matches(folder)) { inRepo = false; break; }
+        inRepo = !signal.aborted && await matches(folder);
+        if (!inRepo) break;
       }
       for (const route of routes) scopes.set(route, inRepo && scopes.get(route) !== false);
-      if (scopes.size > 512) return "";
+      if (scopes.size > 512) return;
     }
-    if (signal.aborted || ![...scopes.values()].some(Boolean)) return "";
-    const index = await database(this.home, join(this.root, "User/globalStorage/state.vscdb"), 8 * MiB, signal, db => {
+    if (!signal.aborted && [...scopes.values()].some(Boolean)) return scopes;
+  }
+
+
+  private messageStores(scopes: Map<string, boolean>, signal: AbortSignal) {
+    return database(this.home, join(this.root, "User/globalStorage/state.vscdb"), 8 * MiB, signal, db => {
       const lookup = db.query<{ value: string }, [string]>(
         "SELECT value FROM ItemTable WHERE key = ? AND length(CAST(value AS BLOB)) <= 4096",
       );
@@ -243,6 +240,12 @@ export class DevinAdapter implements ContextAdapter {
       }
       return [...stores].filter(([, record]) => record.allowed).sort((a, b) => b[1].date - a[1].date);
     });
+  }
+
+  private async readSession(repo: string, signal: AbortSignal) {
+    const scopes = await this.workspaceScopes(repo, signal);
+    if (!scopes) return "";
+    const index = await this.messageStores(scopes, signal);
     for (const [id] of index?.slice(0, sessionLimit) ?? []) {
       if (signal.aborted) break;
       const text = await database(this.home, join(this.root, "User/acp-messages", id + ".db"), 8 * MiB, signal, db => {
@@ -252,7 +255,7 @@ export class DevinAdapter implements ContextAdapter {
           "SELECT kind, payload FROM messages WHERE kind IN ('user_message', 'agent_message') " +
           "AND length(CAST(payload AS BLOB)) <= 98304 ORDER BY position DESC LIMIT ?",
         ).all(Math.min(Math.max(this.count * 4, 32), 128));
-        return recentLines(devinMessages(rows), this.count, this.scrubber);
+        return recentLines(devinMessages(rows), this.count, this.scrubber).join("\n");
       });
       if (text) return text;
     }
@@ -282,6 +285,40 @@ function decompress(buffer: Buffer) {
     zstdDecompress(buffer, { maxOutputLength: 8 * MiB, params: { [zstd.ZSTD_d_windowLogMax]: 23 } },
       (error, result) => resolve(error ? undefined : result));
   });
+}
+
+type DshSidecar = {
+  title?: string;
+  titleInput?: string;
+  cwd?: string;
+  workingDirectory?: string;
+  usable: boolean;
+  delegated: boolean;
+};
+const dshSidecarCache = new Map<string, { stamp: string; value: DshSidecar }>();
+
+// 「改简历」 is a valid exact title. Loose matches still need a longer hint.
+function dshMatch(info: DshSidecar, hints: string[]) {
+  const titles = titleHints([info.title, info.titleInput], 1);
+  if (hints.some(hint => titles.includes(hint))) return 2;
+  if (hints.some(hint => hint.length >= 4 && titles.some(title => containsTitle(title, hint)))) return 1;
+  return 0;
+}
+
+function parseDshSidecar(sidecar: Record<string, unknown>): DshSidecar {
+  const record = object(sidecar.record);
+  const identity = object(record.identity);
+  const rows = object(record.rows);
+  const title = object(rows.title).val;
+  const titleInput = object(object(object(rows.titleInput).val).first).text;
+  return {
+    title: typeof title === "string" ? title : undefined,
+    titleInput: typeof titleInput === "string" ? titleInput : undefined,
+    cwd: sessionDirectory(identity.cwd),
+    workingDirectory: sessionDirectory(object(rows.workingDirectory).val),
+    usable: sidecar.version === 7 && identity.formatVersion === 4,
+    delegated: Object.hasOwn(object(object(rows.subagent).val), "identity"),
+  };
 }
 
 export class DeepSeekHarnessAdapter implements ContextAdapter {
@@ -314,13 +351,48 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
     )));
   }
 
-  async collect(repo: string) {
-    const text = await withinBudget("", signal => this.readSession(repo, signal));
+  async collect(repo: string, session?: SessionContext) {
+    const text = mayReadSession(this.id, this.count, activeAppId(session))
+      ? await withinBudget("", signal => this.readSession(repo, signal, session)) : "";
     return { id: this.id, text };
   }
 
-  private async readSession(repo: string, signal: AbortSignal) {
-    if (this.count <= 0) return "";
+  /**
+   * Session sidecars carry the conversation title and its working directory. Reading them once and
+   * keeping the parse until the file changes lets every refresh rank sessions without re-parsing
+   * the whole store.
+   */
+  private async sidecar(entry: Entry, signal: AbortSignal): Promise<DshSidecar | undefined> {
+    const cached = dshSidecarCache.get(entry.path);
+    if (cached?.stamp === entry.stamp) return cached.value;
+    const sidecar = await readJSON(this.home, entry.path, signal);
+    if (!Object.keys(sidecar).length) return undefined;
+    const value = parseDshSidecar(sidecar);
+    if (dshSidecarCache.size > 4_096) dshSidecarCache.clear();
+    dshSidecarCache.set(entry.path, { stamp: entry.stamp, value });
+    return value;
+  }
+
+  private async rankSessions(
+    files: Entry[], sidecars: Map<string, Entry[]>, matches: ReturnType<typeof repoMatcher>,
+    signal: AbortSignal, session?: SessionContext,
+  ) {
+    const hints = titleHints([session?.sessionTitle, session?.sessionKey, sessionKeySuffix(session)], 2);
+    // Rank before spending a decompression: the window title identifies the conversation, and a
+    // sidecar whose cwd already sits in this repository breaks ties. A session may still walk into
+    // this repository mid-conversation, so nothing is discarded here — only ordered.
+    const ranked: { entry: Entry; rank: number }[] = [];
+    for (const entry of files) {
+      const metadata = sidecars.get(basename(dirname(entry.path))) ?? [];
+      const info = metadata.length === 1 ? await this.sidecar(metadata[0], signal) : undefined;
+      const title = info ? dshMatch(info, hints) : 0;
+      const here = title > 0 || await matches(info?.workingDirectory ?? info?.cwd);
+      ranked.push({ entry, rank: title * 2 + Number(here) });
+    }
+    return ranked.sort((a, b) => b.rank - a.rank || b.entry.modified - a.entry.modified).map(item => item.entry);
+  }
+
+  private async readSession(repo: string, signal: AbortSignal, session?: SessionContext) {
     const [files, records] = await Promise.all([this.sessionFiles(signal), this.sessionMetadata(signal)]);
     const sidecars = new Map<string, Entry[]>();
     for (const entry of records) {
@@ -329,8 +401,9 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
       sidecars.set(id, [...(sidecars.get(id) ?? []), entry]);
     }
     const matches = repoMatcher(repo);
+    const ordered = await this.rankSessions(files, sidecars, matches, signal, session);
     let decompressions = 0;
-    for (const { path } of files) {
+    for (const { path } of ordered) {
       if (signal.aborted || decompressions >= sessionLimit) break;
       const id = basename(dirname(path));
       const uuid = dshUUID.test(id);
@@ -340,15 +413,11 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
       let indexedCwd: string | undefined;
       let current: string | undefined;
       if (metadata[0]) {
-        const sidecar = await readJSON(this.home, metadata[0].path, signal);
-        const record = object(sidecar.record);
-        const identity = object(record.identity);
-        const rows = object(record.rows);
-        indexedCwd = sessionDirectory(identity.cwd);
-        current = sessionDirectory(object(rows.workingDirectory).val);
-        // Harness also uses bare UUIDs for delegated sessions. Skip them before spending a decompression.
-        if (uuid && (sidecar.version !== 7 || identity.formatVersion !== 4 || !indexedCwd
-          || Object.hasOwn(object(object(rows.subagent).val), "identity"))) continue;
+        // Re-read after ranking, since sidecar scope may have changed in the meantime.
+        const info = parseDshSidecar(await readJSON(this.home, metadata[0].path, signal));
+        ({ cwd: indexedCwd, workingDirectory: current } = info);
+        // Harness also uses bare UUIDs for delegated sessions.
+        if (uuid && (!info.usable || !indexedCwd || info.delegated)) continue;
         if (indexedCwd && !current && !await matches(indexedCwd)) continue;
       }
       const buffer = await readFile(this.home, path, 2 * MiB, signal);
@@ -363,8 +432,15 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
       if (uuid && (header.delegationDepth !== 0 || header.parentSession !== undefined)) continue;
       const scope = await dshScope(source, cwd, header.isSeeded === true, matches, signal);
       if (!scope || (current && current !== scope.cwd)) continue;
-      const text = recentLines(dshMessages(source, scope.ranges, scope.seedEnd), this.count, this.scrubber);
-      if (text) return text;
+      const recent = recentLines(dshMessages(source, scope.ranges, scope.seedEnd), this.count, this.scrubber);
+      if (!recent.length) continue;
+      let opening: string | undefined;
+      for (const { role, content } of dshMessages(source, scope.ranges, scope.seedEnd, false)) {
+        if (role !== "user") continue;
+        opening = messageLine(this.scrubber, role, content);
+        if (opening) break;
+      }
+      return withOpeningGoal(recent, opening);
     }
     return "";
   }
@@ -376,7 +452,7 @@ async function dshScope(
 ) {
   const ranges: { start: number; end: number }[] = [];
   let cwd = initial;
-  let inRepo = cwd !== undefined && await matches(cwd);
+  let inRepo = await matches(cwd);
   let start = 1;
   let seedEnd = seeded ? source.length : 0;
   let changes = 0;
@@ -388,7 +464,7 @@ async function dshScope(
       if (++changes > 128 || signal.aborted) return;
       if (inRepo) ranges.push({ start, end: index });
       cwd = sessionDirectory(object(row.data).cwd);
-      inRepo = cwd !== undefined && await matches(cwd);
+      inRepo = await matches(cwd);
       start = index + 1;
     }
     if (seeded && row.type === "session/end-seed" && object(row.data).inherited === true) seedEnd = index;
@@ -397,9 +473,13 @@ async function dshScope(
   return { ranges, seedEnd, cwd };
 }
 
-function* dshMessages(source: string[], ranges: { start: number; end: number }[], seedEnd: number) {
-  for (const { start, end } of ranges.reverse()) {
-    for (let index = end - 1; index >= start && index > seedEnd; index--) {
+function* dshMessages(
+  source: string[], ranges: { start: number; end: number }[], seedEnd: number, newestFirst = true,
+) {
+  for (const { start, end } of newestFirst ? ranges.toReversed() : ranges) {
+    const first = Math.max(start, seedEnd + 1);
+    for (let offset = 0; offset < end - first; offset++) {
+      const index = newestFirst ? end - 1 - offset : first + offset;
       const row = json(source[index]);
       const data = object(row.data);
       if (row.type === "user/message" && data.role === "user") {

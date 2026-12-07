@@ -50,24 +50,38 @@ test("Harness reads the latest repo-scoped v4 text, skipping tools and scrubbing
   await dsh("other", other, 2000, [user(text("Wrong repo"))]);
   const adapter = new DeepSeekHarnessAdapter(home, 2, new SecretScrubber("fixture-secret"));
   expect(await adapter.collect(repo)).toEqual({
-    id: "deepseek-harness", text: "user: Check the fixture\nassistant: Done with [REDACTED]",
+    id: "deepseek-harness", text: "opening_goal: Earlier check\nuser: Check the fixture\nassistant: Done with [REDACTED]",
   });
   expect((await adapter.collect(other)).text).toBe("user: Wrong repo");
   expect((await adapter.collect(join(repo, "nested-other"))).text).toBe("");
+});
+
+test("Harness skips a same-workspace transcript for Codex but keeps it for Harness", async () => {
+  await dsh("same-workspace", repo, 1000, [user(text("Review the application attachments"))]);
+  const adapter = new DeepSeekHarnessAdapter(home);
+  expect(await adapter.collect(repo, { appBundle: "com.openai.codex" })).toEqual({
+    id: "deepseek-harness", text: "",
+  });
+  expect(await adapter.collect(repo, { appBundle: "com.deepseek.dsh" })).toEqual({
+    id: "deepseek-harness", text: "user: Review the application attachments",
+  });
 });
 
 test("Harness bounds the newest long message while preserving its final instruction", async () => {
   const fragment = "fixture-private-marker";
   const last = "请只补上取消请求的测试。";
   await dsh("long-message", repo, 1000, [
-    user(text("旧的任务")), assistant(text("已完成第一轮检查")),
+    user(text(`原目标是检查队列 ${fragment} ${"甲".repeat(750)} 只改引擎。`)), assistant(text("已完成第一轮检查")),
     user(text("请继续验证重试队列。"), text("上下文。".repeat(250)), text(`${fragment} ${last}`)),
   ]);
   const { text: transcript } = await new DeepSeekHarnessAdapter(home, 2, new SecretScrubber(fragment)).collect(repo);
-  expect(transcript.startsWith("assistant: 已完成第一轮检查\nuser: 请继续验证重试队列。")).toBe(true);
+  const [opening, ...recent] = transcript.split("\n");
+  expect(opening).toStartWith("opening_goal: 原目标是检查队列 [REDACTED]");
+  expect(opening).toEndWith("只改引擎。");
+  expect(opening.length).toBeLessThanOrEqual("opening_goal: ".length + 700);
+  expect(recent.join("\n")).toStartWith("assistant: 已完成第一轮检查\nuser: 请继续验证重试队列。");
   expect(transcript).toContain(" […] ");
   expect(transcript.endsWith(`[REDACTED] ${last}`)).toBe(true);
-  expect(transcript).not.toContain("旧的任务");
   expect(transcript).not.toContain(fragment);
   expect(transcript.split("\nuser: ")[1].length).toBeLessThanOrEqual(700);
 });
@@ -86,6 +100,9 @@ test("Harness excludes inherited history and follows explicit working-directory 
   const adapter = new DeepSeekHarnessAdapter(home);
   expect((await adapter.collect(repo)).text).toBe("user: First repo turn\nassistant: Back in first repo");
   expect((await adapter.collect(other)).text).toBe("assistant: Other repo turn");
+  expect((await new DeepSeekHarnessAdapter(home, 1).collect(repo)).text).toBe(
+    "opening_goal: First repo turn\nassistant: Back in first repo",
+  );
 });
 
 test("Harness accepts a standalone UUID session and excludes delegated UUID sessions", async () => {
@@ -197,6 +214,9 @@ test("Devin joins workspace tabs and the ACP index before collecting scrubbed me
   expect(await adapter.collect(repo)).toEqual({
     id: "devin", text: "user: Review the fixture\nassistant: Reviewed [REDACTED]",
   });
+  expect(await adapter.collect(repo, { appBundle: "com.openai.codex" })).toEqual({ id: "devin", text: "" });
+  expect((await adapter.collect(repo, { appBundle: "com.exafunction.windsurf" })).text)
+    .toContain("user: Review the fixture");
   expect((await adapter.collect(other)).text).toBe("user: Other repo");
   expect((await adapter.collect(join(home, "work/unrelated"))).text).toBe("");
 });
@@ -228,4 +248,27 @@ test("Devin skips conflicting scopes, bad databases and oversized message stores
   const before = await adapter.watchStamp();
   await utimes(devinPath(fallback), 1000, 1000);
   expect(await adapter.watchStamp()).not.toBe(before);
+});
+
+const dshSidecar = (id: string) => join(home, ".dsh/storages/fixture-store/sessions", id + ".json");
+const dshTitle = (cwd: string, title: string) => JSON.stringify({
+  record: { identity: { cwd }, rows: { workingDirectory: { val: cwd }, title: { val: title } } },
+});
+
+test("Harness follows the requested session title even when another session is newer", async () => {
+  await dsh("older", repo, 1000, [user(text("旧会话在补文档"))]);
+  await dsh("newer", repo, 3000, [user(text("新会话在改缓存"))]);
+  await put(dshSidecar("session-older"), dshTitle(repo, "补文档和测试"));
+  await put(dshSidecar("session-newer"), dshTitle(repo, "会话缓存隔离"));
+  const adapter = new DeepSeekHarnessAdapter(home);
+  // Without a hint the newest session still wins.
+  expect((await adapter.collect(repo)).text).toBe("user: 新会话在改缓存");
+  // The title hint must beat the newer mtime.
+  expect((await adapter.collect(repo, { sessionTitle: "补文档和测试" })).text).toBe("user: 旧会话在补文档");
+  // A sessionKey that carries the title works the same way.
+  expect((await adapter.collect(repo, { sessionKey: "补文档和测试|focus" })).text).toBe("user: 旧会话在补文档");
+  // An unknown title degrades to the newest session instead of failing.
+  expect((await adapter.collect(repo, { sessionTitle: "查无此会话标题" })).text).toBe("user: 新会话在改缓存");
+  // Titles never cross repositories.
+  expect((await adapter.collect(other, { sessionTitle: "补文档和测试" })).text).toBe("");
 });
