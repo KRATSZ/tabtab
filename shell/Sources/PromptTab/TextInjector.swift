@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 
 package struct ClipboardItem: Equatable {
     package struct Flavor: Equatable {
@@ -56,6 +57,25 @@ package final class SystemClipboard: Clipboard {
     }
 }
 
+package enum DraftSeparator: String {
+    case none = ""
+    case space = " "
+    case newline = "\n"
+
+    package static func beforeSuggestion(after text: String?, terminal: Bool) -> Self {
+        guard let last = text?.last, !last.isWhitespace else { return .none }
+        return terminal ? .space : .newline
+    }
+
+    package func matchesPosition(_ position: (text: String, selecting: Bool)?, terminal: Bool) -> Bool {
+        position?.selecting != true && Self.beforeSuggestion(after: position?.text, terminal: terminal) == self
+    }
+
+    package static func matchesTypedPrefix(_ typed: String, beforeCursor text: String) -> Bool {
+        text == typed || (text.first?.isWhitespace == true && text.dropFirst() == typed)
+    }
+}
+
 package final class TextInjector {
     private let clipboard: Clipboard
     static let eventTag: Int64 = 0x5072_6F6D_7074_5462
@@ -79,16 +99,16 @@ package final class TextInjector {
     }
 
     package func insert(
-        _ draft: String, into pid: pid_t, deleting count: Int = 0,
+        _ draft: String, into pid: pid_t, deleting count: Int = 0, separator: DraftSeparator = .none,
         validate: () -> Bool = { true }
     ) -> Bool {
         var forbidden = forbiddenInputCharacters
         if count > 0 { forbidden.remove(charactersIn: "\n\t") }
         guard (0...512).contains(count), pendingRestore == nil,
             !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-            draft.rangeOfCharacter(from: forbidden) == nil,
-            let data = draft.data(using: .utf8)
+            draft.rangeOfCharacter(from: forbidden) == nil
         else { return false }
+        let data = Data((separator.rawValue + draft).utf8)
         let baseline = clipboard.changeCount
         guard let backup = clipboard.snapshot(), baseline == clipboard.changeCount, validate(),
             baseline == clipboard.changeCount
@@ -111,6 +131,52 @@ package final class TextInjector {
             self?.restoreClipboard()
         }
         return true
+    }
+
+    enum UndoResult {
+        case selecting, posted, changed, unavailable
+
+        var messageKey: String {
+            switch self {
+            case .selecting, .posted: return "Check your draft to confirm the undo."
+            case .changed: return "Couldn’t undo because the draft or cursor changed."
+            case .unavailable: return "Couldn’t undo safely in this input."
+            }
+        }
+    }
+
+    func selectUndoRange(_ edit: SuggestionUndo, in target: ActiveTarget) -> UndoResult {
+        guard target.terminalSession == nil, let focus = target.focus,
+            let draft = DraftSnapshot(focus: focus) else { return .unavailable }
+        guard edit.matches(draft) else { return .changed }
+        guard AXRead.text(focus, in: edit.range)?.utf16.elementsEqual(edit.inserted.utf16) == true,
+            canEdit(focus, pid: target.pid), AXRead.select(edit.range, in: focus)
+        else { return .unavailable }
+        return .selecting
+    }
+
+    func deleteUndoRange(_ edit: SuggestionUndo, in target: ActiveTarget) -> UndoResult {
+        guard let focus = target.focus,
+            let selected = DraftSnapshot(focus: focus), edit.matches(selected, selected: true),
+            let source = CGEventSource(stateID: .combinedSessionState),
+            let backspace = Self.keyPair(51, flags: [], source: source),
+            canEdit(focus, pid: target.pid)
+        else { return .unavailable }
+        for event in backspace { event.postToPid(target.pid) }
+        return .posted
+    }
+
+    func cancelUndoSelection(_ edit: SuggestionUndo, in target: ActiveTarget) {
+        guard let focus = target.focus, let draft = DraftSnapshot(focus: focus),
+            edit.matches(draft, selected: true) || edit.matches(draft), canEdit(focus, pid: target.pid)
+        else { return }
+        _ = AXRead.select(edit.caretAfter, in: focus)
+    }
+
+    private func canEdit(_ focus: AXUIElement, pid: pid_t) -> Bool {
+        let current: AXUIElement? = AXRead.attribute(AXRead.application(pid), kAXFocusedUIElementAttribute)
+        return current.map { CFEqual($0, focus) } == true && !IsSecureEventInputEnabled()
+            && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
     }
 
     func restoreClipboard() {

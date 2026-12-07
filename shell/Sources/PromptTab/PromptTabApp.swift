@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Darwin
 import os
 
@@ -11,7 +12,8 @@ package func runPromptTab() {
     let settings = SettingsModel(
         store: SettingsStore(file: ShellConfig.file, defaults: .standard, keychain: MacServiceKeychain()),
         environment: ProcessInfo.processInfo.environment,
-        version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0")
+        version: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.2.0",
+        loadKeyOnInit: false)
     let controller = AppController(config: .load(), settings: settings)
     app.delegate = controller
     let signalSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -34,44 +36,55 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let windows: SettingsWindows?
     private let retirements = DispatchGroup()
     private var engineGeneration = 0
-    private var engineReload: DispatchWorkItem?
+    private let engineReload = DeferredAction()
     private var reloading = false
     private var relaunch = false
     private var dismissedTarget: ActiveTarget?
-    private var contextLoading = false
     private let log = Logger(subsystem: "com.prompttab.app", category: "Engine")
     private let permissions = InputPermissions()
     private var permissionStatus = InputPermissions.Status(accessibility: false, inputMonitoring: false)
     private let requestTermination: @MainActor (AppController) -> Void
     private let hud = GhostBarHUD()
+    private let summonNotice = SummonNotice()
     private let input = InputBridge()
     private let summon = SummonHotkey()
+    private var electronAccessibility = ElectronAccessibility()
+    private var lastElectronCheck: TimeInterval = -.infinity
+    private var summonRetry: CodexSummonRetry?
+    private let summonWork = DeferredAction()
     private var triggerMode: HUDTriggerMode = .manual
     private var hudRevealed = false
-    private var flashWork: DispatchWorkItem?
+    private let flashWork = DeferredAction()
     private let injector = TextInjector()
+    private struct UndoOffer {
+        enum State { case ready(SuggestionUndo), selecting(SuggestionUndo), changed, unavailable }
+        let target: ActiveTarget
+        var state: State
+    }
+    private var undoOffer: UndoOffer?
+    private let undoCheck = DeferredAction()
+    private var undoMessage: String?
+    private static let undoTargetChanged = "Couldn’t undo because the AI input changed."
     private var statusItem: NSStatusItem?
     private var timer: Timer?
-    private var observer: NSObjectProtocol?
-    private var focusObserver: AXObserver?
-    private var observedPID: pid_t?
-    private var focusContext: Unmanaged<FocusContext>?
+    private var workspaceObservers: [NSObjectProtocol] = []
     private var paused = false
-
-    private final class FocusContext {
-        weak var controller: AppController?
-        init(_ controller: AppController) { self.controller = controller }
+    private lazy var focusObserver = AXFocusObserver { [weak self] notification in
+        switch notification {
+        case kAXTitleChangedNotification: self?.update()
+        case kAXValueChangedNotification: self?.sampleDraft()
+        default: self?.update(.focusNotification)
+        }
     }
     private var processObserver: DispatchSourceProcess?
     private var target: ActiveTarget?
-    private var brief: Brief?
-    private var fetching = false
-    private var nextFetch = Date.distantPast
+    private var context = ContextPolling()
+    private var draft = DraftPolling()
+    private let draftWork = DeferredAction()
     private var terminating = false
-    private var engineStatus = "Connecting to engine…"
-    private var engineFailed = false
+    private var engineStatus: SuggestionStatus = .starting
+    private var engineFailed: Bool { engineStatus != .starting && engineStatus != .ready }
     private var engineConfigurationIssue: String?
-    private var cloudEnabled: Bool?
     private var configurationOpenFailed = false
     private var statusSymbol: String?
 
@@ -100,17 +113,47 @@ final class AppController: NSObject, NSApplicationDelegate {
         menu.delegate = self
         item.menu = menu
         statusItem = item
+        bindHUD()
+        bindSettings()
+        bindInput()
+        observeWorkspace()
+        let ticker = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.update() }
+        }
+        RunLoop.main.add(ticker, forMode: .common)
+        timer = ticker
+        update()
+        settings?.refreshKey()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, !self.terminating else { return }
+            if self.settings?.store.takeFirstGuide() == true {
+                self.windows?.showGuide(activate: false)
+            }
+        }
+    }
+
+    private func bindHUD() {
         summon.action = { [weak self] in self?.summonHUD() }
         syncGeneral()
         hud.text = text
         hud.select = { [weak self] index in _ = self?.applySuggestion(index) }
         hud.dismiss = { [weak self] in _ = self?.dismissHUD() }
+        hud.undo = { [weak self] in _ = self?.undoSuggestion() }
+        input.undoSuggestion = { [weak self] in self?.undoSuggestion() ?? false }
+        input.draftInteraction = { [weak self] in self?.undoInterruptedByInput() }
         input.suggestionCount = { [weak self] in self?.hud.suggestionCount ?? 0 }
+        input.hudVisibleForTarget = { [weak self] fresh in
+            guard let self, let target = self.target else { return false }
+            return self.hud.isVisible && fresh.sameDestination(as: target)
+        }
         input.selectedSuggestionIndex = { [weak self] in self?.hud.selectedSuggestionIndex }
         input.moveSuggestionSelection = { [weak self] step in self?.hud.moveSelection(by: step) ?? false }
         input.applySuggestion = { [weak self] index in self?.applySuggestion(index) ?? false }
         input.dismissHUD = { [weak self] in self?.dismissHUD() ?? false }
         input.hudContainsPointer = { [weak self] point in self?.hud.containsPointer(point) ?? false }
+    }
+
+    private func bindSettings() {
         settings?.generalChanged = { [weak self] in
             self?.syncGeneral()
             self?.update()
@@ -120,20 +163,34 @@ final class AppController: NSObject, NSApplicationDelegate {
         settings?.diagnosticState = { [weak self] in
             guard let self else { return "starting" }
             if self.engineFailed { return "failed" }
-            return self.engineStatus.hasPrefix("Engine connected") ? "connected" : "starting"
+            return self.engineStatus == .ready ? "connected" : "starting"
         }
         settings?.clearHabits = { [weak self] completion in
             guard let self, !self.reloading else { completion(false); return }
             self.engine.request("habits.clear", as: HealthResult.self) { completion((try? $0.get().ok) == true) }
         }
+        settings?.getMainline = { [weak self] path, completion in
+            guard let self, !self.reloading else { completion(.failure(RPCProblem.unavailable)); return }
+            self.engine.request("mainline.get", repo: path, as: MainlineResult.self, completion: completion)
+        }
+        settings?.setMainline = { [weak self] path, steps, completion in
+            guard let self, !self.reloading else { completion(.failure(RPCProblem.unavailable)); return }
+            self.engine.request("mainline.set", params: .init(repoPath: path, steps: steps),
+                                as: MainlineSaveResult.self, completion: completion)
+        }
         settings?.updatePermissions(permissions.check(), initial: true)
+    }
+
+    private func bindInput() {
         input.apply = { [weak self] suffix in self?.applyContinuation(suffix) ?? false }
         input.currentTarget = { [weak self] in
             guard let self, !self.terminating else { return nil }
             return self.detector.current()
         }
         input.suggest = { [weak self] prefix, repo, reply in
-            self?.engine.suggest(prefix: prefix, repo: repo, completion: reply) ?? {}
+            guard let self else { return {} }
+            return self.engine.suggest(
+                prefix: prefix, repo: repo, sessionKey: self.target?.contextSessionKey, completion: reply)
         }
         input.search = { [weak self] query, repo, reply in
             self?.engine.search(query, repo: repo, completion: reply) ?? {}
@@ -150,24 +207,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                 return
             }
             self.render()
-        }
-        observer = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didActivateApplicationNotification,
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.destinationChanged() }
-        }
-        let ticker = Timer(timeInterval: 0.35, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.update() }
-        }
-        RunLoop.main.add(ticker, forMode: .common)
-        timer = ticker
-        update()
-        DispatchQueue.main.async { [weak self] in
-            guard let self, !self.terminating else { return }
-            if self.settings?.store.takeFirstGuide() == true {
-                self.windows?.showGuide(activate: false)
-            }
         }
     }
 
@@ -188,8 +227,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     func beginTermination(reply: @escaping @MainActor () -> Void) -> Bool {
         guard !terminating else { return false }
         terminating = true
-        timer?.invalidate()
-        engineReload?.cancel()
+        stopObserving()
         DispatchQueue.global(qos: .userInitiated).async { [engine, retirements] in
             engine.stop()
             _ = retirements.wait(timeout: .now() + .milliseconds(1350))
@@ -202,28 +240,180 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if !terminating {
+            terminating = true
+            stopObserving()
+        }
         if relaunch {
             let opener = Process()
             opener.executableURL = URL(fileURLWithPath: "/usr/bin/open")
             opener.arguments = ["-g", "-n", Bundle.main.bundleURL.path]
             try? opener.run()
         }
+    }
+
+    private func stopObserving() {
+        settings?.stopKeychainWork()
+        timer?.invalidate()
+        timer = nil
+        engineReload.cancel()
+        flashWork.cancel()
+        cancelUndoSelection()
+        undoCheck.cancel()
+        cancelSummon()
+        resetDraft()
         input.stopListening()
         injector.restoreClipboard()
         processObserver?.cancel()
-        if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        processObserver = nil
+        focusObserver.observe(pid: nil)
+        for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        workspaceObservers.removeAll()
+        hud.hide()
+        summonNotice.hide()
+        summon.unregister()
+        undoOffer = nil
+        restoreElectronAccessibility()
     }
 
-    private func update() {
+    private func observeWorkspace() {
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didLaunchApplicationNotification,
+                     NSWorkspace.didTerminateApplicationNotification] {
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard let self, !self.terminating,
+                        let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                    else { return }
+                    switch note.name {
+                    case NSWorkspace.didActivateApplicationNotification:
+                        if self.target?.pid != app.processIdentifier { self.hud.hide(immediately: true) }
+                        self.summonNotice.hide()
+                        if let pending = self.undoOffer, pending.target.pid != app.processIdentifier {
+                            self.finishUndo(Self.undoTargetChanged)
+                        }
+                        if self.summonRetry?.decision(
+                            frontmostPID: app.processIdentifier, hasFocus: false,
+                            now: ProcessInfo.processInfo.systemUptime) == .cancel {
+                            self.cancelSummon()
+                        }
+                        self.update(.activation)
+                    case NSWorkspace.didLaunchApplicationNotification:
+                        if let bundle = app.bundleIdentifier, ElectronAccessibility.bundles.contains(bundle) {
+                            self.ensureElectronAccessibility(for: app, available: !self.paused && !self.reloading
+                                && self.permissions.check().allGranted, retryIfUnreadable: true)
+                        }
+                    case NSWorkspace.didTerminateApplicationNotification:
+                        self.electronAccessibility.processExited(app.processIdentifier)
+                        if self.undoOffer?.target.pid == app.processIdentifier {
+                            self.finishUndo(Self.undoTargetChanged)
+                            self.hud.hide()
+                        }
+                    default: break
+                    }
+                }
+            })
+        }
+    }
+
+    private func ensureElectronAccessibility(
+        for app: NSRunningApplication, available: Bool = true, retryIfUnreadable: Bool = false
+    ) {
+        guard available, !app.isTerminated, let bundle = app.bundleIdentifier else { return }
+        if bundle != TargetPolicy.codex {
+            guard app.isFinishedLaunching, detector.watchedApplication()?.processIdentifier == app.processIdentifier else { return }
+        }
+        electronAccessibility.ensureEnabled(
+            pid: app.processIdentifier, bundle: bundle, available: available, retryIfUnreadable: retryIfUnreadable)
+    }
+
+    private func restoreElectronAccessibility() {
+        electronAccessibility.restore { pid in
+            guard let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated,
+                let bundle = app.bundleIdentifier else { return false }
+            return ElectronAccessibility.bundles.contains(bundle)
+        }
+    }
+
+    private enum UpdateReason { case periodic, focusNotification, activation, summon, summonRetry }
+
+    private func update(_ reason: UpdateReason = .periodic) {
         guard !terminating else { return }
         permissionStatus = permissions.check()
         settings?.updatePermissions(permissionStatus)
         let enabled = !paused && permissionStatus.allGranted && !reloading
-        if !enabled { hudRevealed = false }
+        if !enabled {
+            hudRevealed = false
+            lastElectronCheck = -.infinity
+            cancelSummon()
+        }
         input.setListening(enabled)
         updateStatusItem()
-        observeFocus(of: enabled ? detector.watchedApplication()?.processIdentifier : nil)
-        let current = enabled ? detector.current() : nil
+        let app = enabled ? detector.watchedApplication() : nil
+        let now = ProcessInfo.processInfo.systemUptime
+        if enabled { prepareAccessibility(for: app, now: now, reason: reason) }
+        focusObserver.observe(pid: app?.processIdentifier)
+        if reason == .summon { beginSummon(in: app, now: now) }
+
+        let current = detector.current(in: app)
+        if let retry = summonRetry {
+            let frontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            switch retry.decision(
+                frontmostPID: frontmost, hasFocus: current?.pid == frontmost && current?.acceptsPaste == true,
+                now: ProcessInfo.processInfo.systemUptime)
+            {
+            case .retry:
+                scheduleSummonRetry(until: retry.deadline)
+            case .reveal, .timeout:
+                cancelSummon()
+                updateTarget(current, reason: .summon)
+                return
+            case .cancel:
+                cancelSummon()
+                updateTarget(frontmost == app?.processIdentifier ? current : nil, reason: .activation)
+                return
+            }
+        }
+        // Wait for the Codex focus retry before displaying summon feedback.
+        let updateReason = summonRetry != nil || reason == .summonRetry ? .periodic : reason
+        updateTarget(current, reason: updateReason)
+    }
+
+    private func prepareAccessibility(for app: NSRunningApplication?, now: TimeInterval, reason: UpdateReason) {
+        let retry = reason == .activation || reason == .summon
+        // Read back periodically because Electron can reset the attribute after launch.
+        if now - lastElectronCheck >= 1.5 {
+            lastElectronCheck = now
+            for bundle in ElectronAccessibility.bundles {
+                for running in NSRunningApplication.runningApplications(withBundleIdentifier: bundle) {
+                    ensureElectronAccessibility(for: running, retryIfUnreadable: retry)
+                }
+            }
+        } else if retry, let app {
+            ensureElectronAccessibility(for: app, retryIfUnreadable: true)
+        }
+    }
+
+    private func beginSummon(in app: NSRunningApplication?, now: TimeInterval) {
+        guard let app, app.bundleIdentifier == TargetPolicy.codex else { cancelSummon(); return }
+        if let summonRetry, summonRetry.decision(frontmostPID: app.processIdentifier, hasFocus: false, now: now) != .cancel {
+            return
+        }
+        summonRetry = CodexSummonRetry(pid: app.processIdentifier, startedAt: now)
+    }
+
+    private func scheduleSummonRetry(until deadline: TimeInterval) {
+        guard !summonWork.isScheduled else { return }
+        let delay = min(CodexSummonRetry.interval, max(0, deadline - ProcessInfo.processInfo.systemUptime))
+        summonWork.schedule(after: delay) { [weak self] in self?.update(.summonRetry) }
+    }
+
+    private func cancelSummon() {
+        summonRetry = nil
+        summonWork.cancel()
+    }
+
+    private func updateTarget(_ current: ActiveTarget?, reason: UpdateReason) {
         if current == nil { hudRevealed = false }
         if let current { settings?.record(current) }
         if let dismissedTarget,
@@ -231,57 +421,58 @@ final class AppController: NSObject, NSApplicationDelegate {
                 || current.map { !$0.sameSwitch(as: dismissedTarget) } == true) {
             self.dismissedTarget = nil
         }
-        if current?.repo != target?.repo {
-            brief = nil
-            contextLoading = current != nil
-            nextFetch = .distantPast
+        if SessionSwitch.isSwitch(from: target, to: current) {
+            hud.hide(immediately: true)
+            context.switchTarget(hasTarget: current != nil)
+            if let previous = target {
+                engine.notify("context.unwatch", params: .init(repoPath: previous.repo, sessionKey: previous.contextSessionKey))
+            }
         }
-        if let current, let target, !current.sameDestination(as: target) { hud.hide() }
+        let destinationChanged = target.map { current?.sameDestination(as: $0) != true } ?? (current != nil)
+        if destinationChanged {
+            resetDraft()
+            undoCheck.cancel()
+            if undoOffer != nil { finishUndo(Self.undoTargetChanged) }
+            if target != nil, current != nil {
+                hud.hide()
+                hudRevealed = false
+            }
+        }
         if current?.terminalSession != target?.terminalSession {
             processObserver?.cancel()
             processObserver = current?.terminalSession.map(makeProcessObserver)
         }
         target = current
+        focusObserver.observeDraft(current.flatMap { DesktopDraft.isTarget($0) ? $0.focus : nil })
+        sampleDraft()
         input.updateTarget(current)
-        render()
-        guard !reloading, !fetching, Date() >= nextFetch else { return }
-        fetching = true
-        let generation = engineGeneration
-        if let repo = current?.repo {
-            nextFetch = Date().addingTimeInterval(0.7)
-            engine.request("context.watch", repo: repo, as: WatchResult.self) { [weak self] response in
-                guard let self, !self.terminating, self.engineGeneration == generation else { return }
-                switch response {
-                case .success(let status):
-                    guard self.target?.repo == repo else { self.fetching = false; return }
-                    self.updateCloudStatus(status)
-                    self.engine.request("context.get", repo: repo, as: ContextResult.self) { [weak self] response in
-                        guard let self, !self.terminating, self.engineGeneration == generation else { return }
-                        self.fetching = false
-                        guard self.target?.repo == repo else { return }
-                        switch response {
-                        case .success(let result):
-                            self.updateEngineStatus()
-                            self.brief = result.state == "ready" ? result.brief : nil
-                            self.contextLoading = result.state == "pending"
-                        case .failure(let error):
-                            self.contextLoading = error as? RPCProblem == .starting
-                            self.updateEngineStatus(error)
-                        }
-                        self.render()
-                    }
-                case .failure(let error):
-                    self.fetching = false
-                    self.contextLoading = error as? RPCProblem == .starting
-                    self.updateEngineStatus(error)
-                    self.render()
-                }
+        if reason == .summon {
+            if current?.acceptsPaste == true {
+                summonNotice.hide()
+                dismissedTarget = nil
+                hudRevealed = true
+            } else {
+                hudRevealed = false
+                showSummonFailure()
             }
+        }
+        render()
+        fetchIfNeeded()
+    }
+
+    private func fetchIfNeeded(draftOnly: Bool = false) {
+        guard !terminating, !reloading, !context.fetching else { return }
+        let eligible = target.map(canReadDraft(for:)) ?? false
+        guard let fetch = context.beginFetch(draft: eligible ? draft.value : nil, draftOnly: draftOnly) else { return }
+        let generation = engineGeneration
+        if let target {
+            fetchContext(for: target, generation: generation, draftChanged: fetch == .draftChanged)
         } else {
-            nextFetch = Date().addingTimeInterval(3)
+            context.schedule(.idle)
             engine.request("health", as: HealthResult.self) { [weak self] result in
                 guard let self, !self.terminating, self.engineGeneration == generation else { return }
-                self.fetching = false
+                self.context.finishFetch()
+                defer { self.fetchIfNeeded(draftOnly: true) }
                 switch result {
                 case .success(let status):
                     self.updateCloudStatus(status)
@@ -292,68 +483,150 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func updateEngineStatus(_ error: Error? = nil) {
-        let problem = error as? RPCProblem
-        let starting = problem == .starting
-        let previous = engineStatus
-        if let problem {
-            switch problem {
-            case .starting: engineStatus = "Engine starting…"
-            case .bunNotFound: engineStatus = "Bun not found. Install Bun or reopen the bundled app."
-            case .engineNotFound: engineStatus = "The engine file is missing. Reopen the bundled app."
-            default: engineStatus = "Engine unavailable. Choose Restart Engine from the menu."
+    private func resetDraft() {
+        draft.reset()
+        draftWork.cancel()
+    }
+
+    private func canReadDraft(for target: ActiveTarget) -> Bool {
+        DesktopDraft.canRead(target, frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                             secureEventInput: IsSecureEventInputEnabled())
+    }
+
+    private func sampleDraft() {
+        guard !terminating, let target, canReadDraft(for: target), let generation = draft.beginRead() else { return }
+        detector.readDraft(for: target) { [weak self] text, sampledAt in
+            guard let self else { return }
+            let valid = !self.terminating && self.canReadDraft(for: target)
+            guard self.draft.finishRead(generation, text: valid ? text : nil, at: sampledAt) else { return }
+            self.draftWork.cancel()
+            if let delay = self.draft.delay(at: ProcessInfo.processInfo.systemUptime) {
+                // Confirm the AX text at the debounce deadline even between UI ticks.
+                self.draftWork.schedule(after: delay) { [weak self] in self?.sampleDraft() }
             }
-        } else if error != nil {
-            engineStatus = "Engine unavailable. Choose Restart Engine from the menu."
-        } else if cloudEnabled == false {
-            engineStatus = "Engine connected · Local suggestions"
-        } else {
-            engineStatus = "Engine connected"
+            self.fetchIfNeeded(draftOnly: true)
         }
-        engineFailed = error != nil && !starting
+    }
+
+    private func contextParams(for target: ActiveTarget) -> RPCRequest.Params {
+        guard let sessionKey = target.contextSessionKey else { return .init(repoPath: target.repo) }
+        let draftText = canReadDraft(for: target) ? context.lastDraft : nil
+        return RPCRequest.Params(
+            repoPath: target.repo, sessionKey: sessionKey,
+            sessionTitle: target.repositorySource == .sessionUnlocated ? nil : target.sessionTitle,
+            appBundle: target.appBundle, viewportText: detector.viewportText(for: target),
+            draftText: draftText)
+    }
+
+    private func fetchContext(for target: ActiveTarget, generation: Int, draftChanged: Bool) {
+        let params = contextParams(for: target)
+        let expected = context.session(for: target)
+        switch context.request(for: target, title: params.sessionTitle, draftChanged: draftChanged) {
+        case .watch(let force):
+            watchContext(params: params, expected: expected, generation: generation, force: force)
+        case .get(let force, let refresh):
+            loadContext(params: force ? params.forced() : params, expected: expected, generation: generation, refresh: refresh)
+        }
+    }
+
+    private func watchContext(params: RPCRequest.Params, expected: ContextPolling.Session, generation: Int, force: Bool) {
+        let watchParams = force ? params.forced() : params
+        engine.request("context.watch", params: watchParams, as: WatchResult.self) { [weak self] response in
+            guard let self, !self.terminating, self.engineGeneration == generation else { return }
+            guard self.isCurrent(expected) else {
+                self.context.finishFetch()
+                self.fetchIfNeeded(draftOnly: true)
+                return
+            }
+            switch response {
+            case .success(let status):
+                self.context.markWatched(expected, refreshed: force)
+                self.updateCloudStatus(status)
+                self.loadContext(params: params, expected: expected, generation: generation, refresh: false)
+            case .failure(let error):
+                self.context.finishFetch()
+                self.context.loading = error as? RPCProblem == .starting
+                self.updateEngineStatus(error)
+                self.render()
+                self.fetchIfNeeded(draftOnly: true)
+            }
+        }
+    }
+
+    private func loadContext(
+        params: RPCRequest.Params, expected: ContextPolling.Session, generation: Int, refresh: Bool
+    ) {
+        if refresh {
+            // Best effort: an engine that predates `context.refresh` answers "Method not found".
+            context.markRefreshed(expected)
+            engine.notify("context.refresh", params: params.forced())
+        }
+        engine.request("context.get", params: params, as: ContextResult.self) { [weak self] response in
+            guard let self, !self.terminating, self.engineGeneration == generation else { return }
+            self.context.finishFetch()
+            defer { self.fetchIfNeeded(draftOnly: true) }
+            guard self.isCurrent(expected) else { return }
+            switch response {
+            case .success(let result):
+                guard self.accepts(result.brief, for: expected) else { return }
+                self.updateEngineStatus()
+                let ready = result.state == "ready"
+                self.context.receive(result.brief, ready: ready)
+                self.context.loading = !ready && self.context.brief == nil
+                self.context.schedule(ready ? .ready : .pending)
+            case .failure(let error):
+                self.context.loading = error as? RPCProblem == .starting
+                self.updateEngineStatus(error)
+            }
+            self.render()
+        }
+    }
+
+    private func isCurrent(_ expected: ContextPolling.Session) -> Bool {
+        target.map(context.session(for:)) == expected
+    }
+
+    private func accepts(_ brief: Brief?, for expected: ContextPolling.Session) -> Bool {
+        brief?.sessionKey == nil || brief?.sessionKey == expected.sessionKey
+    }
+
+    private func updateEngineStatus(_ error: Error? = nil) {
+        let previous = engineStatus
+        switch error as? RPCProblem {
+        case .starting: engineStatus = .starting
+        case .bunNotFound: engineStatus = .missingRuntime
+        case .engineNotFound: engineStatus = .missingFiles
+        default: engineStatus = error == nil ? .ready : .unavailable
+        }
         if engineStatus != previous {
             // The state is an allowlisted message, never an RPC payload or error description.
-            log.notice("\(self.engineStatus, privacy: .public)")
+            log.notice("\(self.engineStatus.rawValue, privacy: .public)")
         }
-        if starting { nextFetch = .distantPast }
+        if engineStatus == .starting { context.nextFetch = .distantPast }
         updateStatusItem()
     }
 
     private func updateCloudStatus(_ status: EngineCloudStatus) {
-        cloudEnabled = status.cloudEnabled
         engineConfigurationIssue = status.configurationIssue
     }
 
-    private var configurationMessages: [String] {
-        var messages: [String] = []
-        if let configurationIssue { messages.append(configurationIssue.message(text)) }
-        switch engineConfigurationIssue {
-        case "base_url":
-            messages.append(text("BASE_URL must be an HTTP(S) API root, such as https://api.openai.com/v1."))
-        case "api_key", "model", "completion_model":
-            if let field = engineConfigurationIssue {
-                messages.append(text.format("Check the type of %@ in config.json.", field.uppercased()))
-            }
-        default: break
-        }
-        if !messages.isEmpty { messages.append(text("Check AI Service settings, or open the configuration to repair the file.")) }
-        if configurationOpenFailed { messages.append(text("Unable to open Prompt Tab configuration")) }
-        return messages
+    private var statusCopy: StatusMenuCopy {
+        StatusMenuCopy(text: text, engineStatus: engineStatus, paused: paused, hasPermissions: permissionStatus.allGranted,
+                       localIssue: configurationIssue, engineIssue: engineConfigurationIssue, openFailed: configurationOpenFailed)
     }
 
     private func updateStatusItem() {
-        let symbol: String
-        if paused { symbol = "pause.circle" }
-        else if !permissionStatus.allGranted { symbol = "lock.circle" }
-        else if engineFailed || !configurationMessages.isEmpty { symbol = "exclamationmark.bubble" }
-        else { symbol = "text.bubble" }
         guard let button = statusItem?.button else { return }
+        let status = statusCopy
+        let symbol = status.symbol
         if statusSymbol != symbol {
             button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Prompt Tab")
             statusSymbol = symbol
         }
-        button.toolTip = (["Prompt Tab", paused ? text("Suggestions paused") : nil, permissionStatus.allGranted ? nil : text("Permissions required"),
-                           text(engineStatus)].compactMap { $0 } + configurationMessages).joined(separator: "\n")
+        let keyStatus = settings?.keyReadStatus.map { [text($0.messageKey)] } ?? []
+        button.toolTip = (["Prompt Tab"] + keyStatus + [status.label] + status.configurationMessages
+                          + (undoMessage.map { [text($0)] } ?? []))
+            .joined(separator: "\n")
     }
 
     private func render() {
@@ -362,24 +635,17 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
         let library = input.libraryList(for: target)
-        // Manual mode keeps the HUD out of the way until the user asks for it.
-        // Typing the library trigger is already an explicit request.
-        guard triggerMode == .automatic || hudRevealed || library != nil else {
+        guard triggerMode == .automatic || hudRevealed || library != nil || undoOffer != nil else {
             hud.hide()
             return
         }
         hud.show(
-            brief, continuation: input.continuation(for: target), library: library, on: target.frame,
+            context.brief, continuation: input.continuation(for: target), library: library, on: target.frame,
             anchor: target.inputFrame, pasteEnabled: target.acceptsPaste,
-            mode: input.mode, project: URL(fileURLWithPath: target.repo).lastPathComponent,
-            loading: contextLoading && !engineFailed, numberShortcuts: input.numberShortcuts)
-    }
-
-    private func destinationChanged() {
-        guard !terminating else { return }
-        hudRevealed = false
-        input.reset()
-        update()
+            mode: input.mode, project: target.projectLabel(text),
+            loading: context.loading && !engineFailed, numberShortcuts: input.numberShortcuts,
+            showWhenEmpty: hudRevealed && target.acceptsPaste, showsUndo: undoOffer != nil && target.acceptsPaste,
+            largeMainlineText: settings?.largeMainlineText ?? false)
     }
 
     private func makeProcessObserver(_ session: TTYSession) -> DispatchSourceProcess {
@@ -391,91 +657,168 @@ final class AppController: NSObject, NSApplicationDelegate {
         return observer
     }
 
-    private func observeFocus(of pid: pid_t?) {
-        guard observedPID != pid else { return }
-        let notifications = [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification]
-        if let focusObserver, let observedPID {
-            let app = AXUIElementCreateApplication(observedPID)
-            for notification in notifications {
-                AXObserverRemoveNotification(focusObserver, app, notification as CFString)
-            }
-            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(focusObserver), .commonModes)
-        }
-        focusObserver = nil
-        focusContext?.release()
-        focusContext = nil
-        observedPID = nil
-        guard let pid else { return }
-
-        var pending: AXObserver?
-        let result = AXObserverCreate(
-            pid,
-            { _, _, _, context in
-                guard let context else { return }
-                MainActor.assumeIsolated {
-                    Unmanaged<FocusContext>.fromOpaque(context).takeUnretainedValue().controller?.destinationChanged()
-                }
-            }, &pending)
-        guard result == .success, let pending else { return }
-        let app = AXUIElementCreateApplication(pid)
-        let context = Unmanaged.passRetained(FocusContext(self))
-        for notification in notifications {
-            AXObserverAddNotification(pending, app, notification as CFString, context.toOpaque())
-        }
-        focusContext = context
-        focusObserver = pending
-        observedPID = pid
-        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(pending), .commonModes)
-    }
-
     private func dismissHUD() -> Bool {
         guard hud.isVisible, let target, let fresh = detector.current(), fresh.sameSwitch(as: target) else { return false }
         dismissedTarget = target
         hudRevealed = false
+        cancelUndoSelection()
+        undoOffer = nil
         hud.hide()
         return true
     }
 
     private func applySuggestion(_ index: Int) -> Bool {
         guard let draft = hud.prompt(at: index) else { return false }
-        return insertDraft(draft)
+        return insertDraft(draft, separateFromDraft: true)
     }
 
     private func applyContinuation(_ suffix: String?) -> Bool {
         guard let suffix, suffix == hud.visibleContinuation else { return false }
-        return insertDraft(suffix)
+        return insertDraft(suffix, separateFromDraft: false)
     }
 
-    private func insertDraft(_ draft: String) -> Bool {
-        guard !terminating, !paused, permissionStatus.allGranted, let target, target.acceptsPaste else { return false }
-        let inserted = injector.insert(draft, into: target.pid) {
-            guard let fresh = self.detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target) else {
-                self.hud.hide()
+    private func insertDraft(_ draft: String, separateFromDraft: Bool) -> Bool {
+        guard !terminating, !paused, !isSelectingForUndo, permissionStatus.allGranted, let target,
+            target.acceptsPaste else { return false }
+        let terminal = target.terminalSession != nil
+        let position = separateFromDraft ? target.precedingDraftText() : nil
+        guard position?.selecting != true else { return false }
+        let separator = DraftSeparator.beforeSuggestion(after: position?.text, terminal: terminal)
+        let added = separator.rawValue + draft
+        var undo: SuggestionUndo?
+        let inserted = injector.insert(draft, into: target.pid, separator: separator) {
+            guard let fresh = self.validInsertionTarget(target) else { return false }
+            if separateFromDraft, !separator.matchesPosition(fresh.precedingDraftText(), terminal: terminal) {
                 return false
             }
+            undo = self.makeUndo(for: fresh, adding: added)
             return true
         }
-        if inserted, triggerMode == .manual {
-            // One insertion per summon: get out of the way immediately.
-            hudRevealed = false
-            hud.hide()
+        if inserted {
+            undoCheck.cancel()
+            undoOffer = UndoOffer(target: target, state: undo.map(UndoOffer.State.ready) ?? .unavailable)
+            undoMessage = nil
+            updateStatusItem()
+            render()
         }
         return inserted
     }
 
-    private func applyLibrary(_ prompt: LibraryPrompt, deleting count: Int) -> Bool {
-        guard hud.isLibraryVisible, let target, target.acceptsPaste else { return false }
-        let typed = String(input.prefix.suffix(count))
-        return injector.insert(prompt.text, into: target.pid, deleting: count) {
-            guard let fresh = self.detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target) else {
-                self.hud.hide()
-                return false
+    private func makeUndo(for target: ActiveTarget, adding text: String) -> SuggestionUndo? {
+        // A terminal's range can identify scrollback rather than the editable agent draft.
+        guard target.terminalSession == nil, let focus = target.focus,
+            let before = DraftSnapshot(focus: focus) else { return nil }
+        return SuggestionUndo(before: before, inserted: text)
+    }
+
+    private func validInsertionTarget(_ target: ActiveTarget) -> ActiveTarget? {
+        guard let fresh = detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target) else {
+            hud.hide()
+            return nil
+        }
+        return fresh
+    }
+
+    private var isSelectingForUndo: Bool {
+        if case .selecting = undoOffer?.state { return true }
+        return false
+    }
+
+    private func undoInterruptedByInput() {
+        switch undoOffer?.state {
+        case .selecting:
+            cancelUndoSelection()
+            undoOffer?.state = .changed
+        case .ready:
+            undoOffer?.state = .changed
+        default: break
+        }
+    }
+
+    private func cancelUndoSelection() {
+        guard let offer = undoOffer, case .selecting(let edit) = offer.state else { return }
+        undoCheck.cancel()
+        if let fresh = detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: offer.target) {
+            injector.cancelUndoSelection(edit, in: fresh)
+        }
+    }
+
+    private func undoSuggestion() -> Bool {
+        guard !terminating, !paused, permissionStatus.allGranted, hud.isUndoVisible,
+            let offer = undoOffer else { return false }
+        if isSelectingForUndo { return true }
+        guard let fresh = validInsertionTarget(offer.target) else {
+            finishUndo(Self.undoTargetChanged)
+            return true
+        }
+        switch offer.state {
+        case .ready(let edit):
+            let result = injector.selectUndoRange(edit, in: fresh)
+            if result == .selecting {
+                undoOffer?.state = .selecting(edit)
+                // Chromium applies AX selection through its renderer. Read it back on the next turn.
+                undoCheck.schedule(after: 0.06) { [weak self] in self?.deleteSelectedSuggestion() }
+            } else {
+                showUndoFailure(result, near: fresh.frame)
             }
+        case .changed: showUndoFailure(.changed, near: fresh.frame)
+        case .unavailable: showUndoFailure(.unavailable, near: fresh.frame)
+        case .selecting: break
+        }
+        return true
+    }
+
+    private func deleteSelectedSuggestion() {
+        guard let offer = undoOffer, case .selecting(let edit) = offer.state else { return }
+        guard let fresh = validInsertionTarget(offer.target) else {
+            finishUndo(Self.undoTargetChanged)
+            return
+        }
+        let result = injector.deleteUndoRange(edit, in: fresh)
+        if result == .posted {
+            finishUndo(result.messageKey)
+            input.reset()
+            undoCheck.schedule(after: 0.18) { [weak self] in self?.confirmUndo(edit, in: fresh) }
+            render()
+        } else {
+            cancelUndoSelection()
+            showUndoFailure(result, near: fresh.frame)
+        }
+    }
+
+    private func showUndoFailure(_ result: TextInjector.UndoResult, near frame: CGRect) {
+        finishUndo(result.messageKey)
+        summonNotice.show(text(result.messageKey), near: frame)
+        render()
+    }
+
+    private func confirmUndo(_ edit: SuggestionUndo, in target: ActiveTarget) {
+        guard !terminating, let fresh = detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target),
+            let focus = fresh.focus, let draft = DraftSnapshot(focus: focus), edit.isRestored(draft) else { return }
+        undoMessage = "Added text removed."
+        updateStatusItem()
+    }
+
+    private func finishUndo(_ message: String) {
+        undoCheck.cancel()
+        undoOffer = nil
+        undoMessage = message
+        hudRevealed = false
+        updateStatusItem()
+    }
+
+    private func applyLibrary(_ prompt: LibraryPrompt, deleting count: Int) -> Bool {
+        guard !isSelectingForUndo, hud.isLibraryVisible, let target, target.acceptsPaste else { return false }
+        let typed = String(input.prefix.suffix(count))
+        let inserted = injector.insert(prompt.text, into: target.pid, deleting: count) {
+            guard let fresh = self.validInsertionTarget(target) else { return false }
             if let position = fresh.textBeforeCursor(utf16Length: typed.utf16.count + 1) {
-                return !position.selecting && (position.text == typed || position.text == " " + typed)
+                return !position.selecting && DraftSeparator.matchesTypedPrefix(typed, beforeCursor: position.text)
             }
             return true
         }
+        if inserted { undoOffer = nil }
+        return inserted
     }
 
     private func syncGeneral() {
@@ -499,28 +842,23 @@ final class AppController: NSObject, NSApplicationDelegate {
         let config = ShellConfig.load(from: settings.store.file)
         configurationIssue = config.issue
         detector.configure(config)
-        if restartEngine {
-            engineReload?.cancel()
-            let work = DispatchWorkItem { [weak self] in self?.restartEngine() }
-            engineReload = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: work)
+        if restartEngine, !reloading {
+            engineReload.schedule(after: 0.4) { [weak self] in self?.restartEngine() }
         }
         update()
     }
 
     @objc private func restartEngine() {
         guard let settings, !terminating else { return }
-        engineReload?.cancel()
-        engineReload = nil
+        engineReload.cancel()
         if reloading { return }
         reloading = true
         engineGeneration += 1
-        fetching = false
-        brief = nil
-        engineStatus = "Engine starting…"
-        engineFailed = false
+        let lastDraft = context.lastDraft
+        context = ContextPolling()
+        context.lastDraft = lastDraft
+        engineStatus = .starting
         engineConfigurationIssue = nil
-        cloudEnabled = nil
         update()
         let old = engine
         let retirements = self.retirements
@@ -534,7 +872,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.engine = EngineClient(config: config, support: settings.store.file.deletingLastPathComponent(),
                     environment: settings.engineEnvironment, managed: true)
                 self.reloading = false
-                self.nextFetch = .distantPast
+                self.context.nextFetch = .distantPast
                 self.update()
             }
         }
@@ -542,36 +880,30 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     @objc private func summonHUD() {
         guard !terminating else { return }
-        log.notice("Summon pressed")
-        permissionStatus = permissions.check()
-        settings?.updatePermissions(permissionStatus)
-        guard !paused, permissionStatus.allGranted else {
-            flashStatusItem()
-            return
-        }
-        update()
-        guard let target, target.focus != nil else {
-            flashStatusItem()
-            return
-        }
-        dismissedTarget = nil
-        hudRevealed = true
-        render()
+        update(.summon)
     }
 
-    /// A short icon blink is the only feedback when summoning cannot work.
+    private func showSummonFailure() {
+        let app = NSWorkspace.shared.frontmostApplication
+        let feedback = detector.summonFailure(
+            bundle: app?.bundleIdentifier, permissionsGranted: permissionStatus.allGranted,
+            canGuide: !paused && !reloading && !IsSecureEventInputEnabled())
+        if let key = feedback.messageKey {
+            let frame = app.flatMap { detector.focusedWindowFrame(pid: $0.processIdentifier) }
+            summonNotice.show(text(key), near: frame)
+        } else {
+            summonNotice.hide()
+            flashStatusItem()
+        }
+    }
+
     private func flashStatusItem() {
-        log.notice("Summon blocked")
-        flashWork?.cancel()
         guard let button = statusItem?.button else { return }
         button.image = NSImage(systemSymbolName: "text.bubble.fill", accessibilityDescription: "Prompt Tab")
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.statusSymbol = nil
-            self.updateStatusItem()
+        flashWork.schedule(after: 0.6) { [weak self] in
+            self?.statusSymbol = nil
+            self?.updateStatusItem()
         }
-        flashWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6, execute: work)
     }
 
     @objc private func toggleShortcut() {
@@ -662,8 +994,6 @@ final class AppController: NSObject, NSApplicationDelegate {
     @objc private func inputMonitoringHelp() {
         PermissionKind.inputMonitoring.open(permissions: permissions)
     }
-
-
 }
 
 extension AppController: NSMenuDelegate {
@@ -677,6 +1007,11 @@ extension AppController: NSMenuDelegate {
             menu.addItem(item)
         }
         let status = permissionStatus
+        let copy = statusCopy
+        let configurationMessages = copy.configurationMessages
+        if let keyStatus = settings?.keyReadStatus { add(text(keyStatus.messageKey)) }
+        add(copy.label)
+        if let undoMessage { add(text(undoMessage)) }
         if !status.allGranted {
             add(text("Allow both permissions to show suggestions and use shortcuts."))
         }
@@ -690,10 +1025,8 @@ extension AppController: NSMenuDelegate {
             add(text("Restart Now"), action: #selector(restartApp))
         }
         if !paused, status.allGranted, !input.isListening { add(text("Keyboard shortcut unavailable")) }
-        if paused { add(text("Suggestions paused")) }
         if !paused, status.allGranted { add(text("Show Suggestions (⌥Space)"), action: #selector(summonHUD)) }
-        add(text(engineStatus))
-        if engineFailed { add(text("Restart Engine"), action: #selector(restartEngine)) }
+        if engineFailed { add(text("Retry Suggestions"), action: #selector(restartEngine)) }
         configurationMessages.forEach { add($0) }
         menu.addItem(.separator())
         add(text("Settings…"), action: #selector(showSettings))
@@ -701,7 +1034,7 @@ extension AppController: NSMenuDelegate {
         if !configurationMessages.isEmpty || engineFailed {
             add(text("Open Configuration…"), action: #selector(openConfiguration))
         }
-        add(text(input.mode == .coexist ? "Use Tab (exclusive)" : "Use ⌥Tab (coexistence)"), action: #selector(toggleShortcut))
+        add(text((input.mode == .coexist ? ShortcutMode.exclusive : .coexist).labelKey), action: #selector(toggleShortcut))
         add(text(paused ? "Resume Prompt Tab" : "Pause Prompt Tab"), action: #selector(togglePause))
         menu.addItem(.separator())
         menu.addItem(makeQuitItem())

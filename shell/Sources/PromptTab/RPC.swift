@@ -5,11 +5,58 @@ package struct Brief: Codable, Equatable {
     let statusLine: String
     let nextPrompts: [String]
     let compactBrief: String
+    /// Unix milliseconds from the engine. Nil for older engines, which simply hides the freshness label.
+    let updatedAt: Double?
+    /// Session the brief was computed for, so a late reply can never paint another session's HUD.
+    let sessionKey: String?
+    package let recapNote: String?
+    package let chain: [ChainStep]?
 
-    package init(statusLine: String, nextPrompts: [String], compactBrief: String) {
+    package init(
+        statusLine: String, nextPrompts: [String], compactBrief: String,
+        updatedAt: Double? = nil, sessionKey: String? = nil, recapNote: String? = nil, chain: [ChainStep]? = nil
+    ) {
         self.statusLine = statusLine
         self.nextPrompts = nextPrompts
         self.compactBrief = compactBrief
+        self.updatedAt = updatedAt
+        self.sessionKey = sessionKey
+        self.recapNote = Self.normalizedRecap(recapNote)
+        self.chain = ChainStep.usable(chain)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case statusLine, nextPrompts, compactBrief, updatedAt, sessionKey, recapNote, chain
+    }
+
+    // The decoder uses `.convertFromSnakeCase`; an unexpected freshness value must not
+    // discard an otherwise usable brief, so both numbers and numeric strings are accepted.
+    package init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        statusLine = try fields.decode(String.self, forKey: .statusLine)
+        nextPrompts = try fields.decode([String].self, forKey: .nextPrompts)
+        compactBrief = try fields.decode(String.self, forKey: .compactBrief)
+        sessionKey = try fields.decodeIfPresent(String.self, forKey: .sessionKey)
+        recapNote = Self.normalizedRecap(try? fields.decode(String.self, forKey: .recapNote))
+        let elements = try? fields.decode([ChainStep.WireElement].self, forKey: .chain)
+        chain = ChainStep.usable(elements?.compactMap(\.step))
+        if let value = try? fields.decodeIfPresent(Double.self, forKey: .updatedAt) {
+            updatedAt = value
+        } else if let text = try? fields.decodeIfPresent(String.self, forKey: .updatedAt) {
+            updatedAt = Double(text)
+        } else {
+            updatedAt = nil
+        }
+    }
+
+    private static func normalizedRecap(_ note: String?) -> String? {
+        guard let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return note
+    }
+
+    func withChain(_ chain: [ChainStep]) -> Brief {
+        return Brief(statusLine: statusLine, nextPrompts: nextPrompts, compactBrief: compactBrief,
+                     updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain)
     }
 }
 
@@ -38,6 +85,18 @@ struct CompletionResult: Decodable { let suffix: String }
 struct LibraryResult: Decodable { let entries: [LibraryPrompt] }
 private struct FeedbackResult: Decodable { let recorded: Bool }
 
+package struct MainlineResult: Decodable {
+    package enum Source: String, Decodable { case files, history, manual }
+    package let repoPath: String
+    package let steps: [String]
+    package let source: Source
+}
+
+package struct MainlineSaveResult: Decodable {
+    package let ok: Bool
+    package let steps: [String]
+}
+
 package struct RPCRequest: Encodable {
     package struct Params: Encodable {
         let repoPath: String
@@ -49,11 +108,26 @@ package struct RPCRequest: Encodable {
         let event: FeedbackEvent?
         let text: String?
         let eventId: String?
+        /// Stable fingerprint of the frontmost app plus its current session.
+        let sessionKey: String?
+        /// Human readable session title, when the host app exposes one.
+        let sessionTitle: String?
+        /// Bundle identifier of the frontmost app, such as `com.openai.codex`.
+        let appBundle: String?
+        /// Tail of the focused text region, a fallback for sessions that are not on disk yet.
+        let viewportText: String?
+        /// Text currently in the validated composer.
+        let draftText: String?
+        /// Forces `context.refresh` to recompute instead of returning the cached brief.
+        let force: Bool?
+        let steps: [String]?
 
         package init(
             repoPath: String, prefix: String? = nil, query: String? = nil, trigger: String? = nil,
             source: String? = nil, id: String? = nil, event: FeedbackEvent? = nil, text: String? = nil,
-            eventId: String? = nil
+            eventId: String? = nil, sessionKey: String? = nil, sessionTitle: String? = nil,
+            appBundle: String? = nil, viewportText: String? = nil, draftText: String? = nil, force: Bool? = nil,
+            steps: [String]? = nil
         ) {
             self.repoPath = repoPath
             self.prefix = prefix
@@ -64,6 +138,13 @@ package struct RPCRequest: Encodable {
             self.event = event
             self.text = text
             self.eventId = eventId
+            self.sessionKey = sessionKey
+            self.sessionTitle = sessionTitle
+            self.appBundle = appBundle
+            self.viewportText = viewportText
+            self.draftText = draftText.map(DesktopDraft.boundedText)
+            self.force = force
+            self.steps = steps
         }
     }
     let jsonrpc = "2.0"
@@ -75,6 +156,16 @@ package struct RPCRequest: Encodable {
         self.id = id
         self.method = method
         self.params = params
+    }
+}
+
+extension RPCRequest.Params {
+    /// The same call with `force: true`, so `context.refresh` cannot return the cached brief.
+    package func forced() -> Self {
+        .init(
+            repoPath: repoPath, prefix: prefix, query: query, trigger: trigger, source: source, id: id,
+            event: event, text: text, eventId: eventId, sessionKey: sessionKey, sessionTitle: sessionTitle,
+            appBundle: appBundle, viewportText: viewportText, draftText: draftText, force: true, steps: steps)
     }
 }
 
@@ -355,24 +446,53 @@ final class EngineClient: @unchecked Sendable {
         _ method: String, repo: String? = nil, as type: T.Type,
         completion: @escaping @MainActor (Result<T, Error>) -> Void
     ) {
+        request(method, params: repo.map { .init(repoPath: $0) }, as: type, completion: completion)
+    }
+
+    func request<T: Decodable>(
+        _ method: String, params: RPCRequest.Params?, as type: T.Type,
+        completion: @escaping @MainActor (Result<T, Error>) -> Void
+    ) {
         queue.async {
-            let result = Result { try self.send(method, params: repo.map { .init(repoPath: $0) }, as: T.self) }
+            let result = Result { try self.send(method, params: params, as: T.self) }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
-    func suggest(prefix: String, repo: String, completion: @escaping @MainActor (String) -> Void) -> () -> Void {
+    /// Fire-and-forget calls such as `context.refresh` and `context.unwatch`.
+    /// An engine that does not implement the method reports "Method not found", which is ignored here.
+    func notify(_ method: String, params: RPCRequest.Params?, completion: (@MainActor (Error?) -> Void)? = nil) {
+        queue.async {
+            var failure: Error?
+            do { _ = try self.send(method, params: params, as: IgnoredResult.self) } catch { failure = error }
+            guard let completion else { return }
+            DispatchQueue.main.async { completion(failure) }
+        }
+    }
+
+    private struct IgnoredResult: Decodable {
+        init(from decoder: Decoder) throws {}
+    }
+
+    func suggest(
+        prefix: String, repo: String, sessionKey: String? = nil,
+        completion: @escaping @MainActor (String) -> Void
+    ) -> () -> Void {
         let socket = UnixConnection(path: socketPath, receiveTimeout: 2)
         DispatchQueue.global(qos: .userInitiated).async {
             defer { socket.disconnect() }
-            let suffix = (try? Self.fetchSuffix(prefix: prefix, repo: repo, socket: socket)) ?? ""
+            let suffix = (try? Self.fetchSuffix(prefix: prefix, repo: repo, sessionKey: sessionKey, socket: socket)) ?? ""
             DispatchQueue.main.async { completion(suffix) }
         }
         return { socket.cancel() }
     }
 
-    private static func fetchSuffix(prefix: String, repo: String, socket: UnixConnection) throws -> String {
-        let request = RPCRequest(id: 1, method: "complete.suggest", params: .init(repoPath: repo, prefix: prefix))
+    private static func fetchSuffix(prefix: String, repo: String, sessionKey: String?, socket: UnixConnection) throws
+        -> String
+    {
+        let request = RPCRequest(
+            id: 1, method: "complete.suggest",
+            params: .init(repoPath: repo, prefix: prefix, sessionKey: sessionKey))
         let reply = try socket.exchange(RPCCodec.encode(request))
         return try RPCCodec.decode(CompletionResult.self, data: reply, id: request.id).suffix
     }

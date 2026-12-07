@@ -2,7 +2,16 @@ import AppKit
 import ApplicationServices
 import Carbon
 
-package enum ShortcutMode: String { case coexist, exclusive }
+package enum ShortcutMode: String {
+    case coexist, exclusive
+
+    package var labelKey: String {
+        switch self {
+        case .coexist: return "Keep Tab as usual (use ⌥Tab to add a suggestion)"
+        case .exclusive: return "Use Tab to add a suggestion"
+        }
+    }
+}
 
 let forbiddenInputCharacters = CharacterSet.controlCharacters.union(.newlines)
     .subtracting(CharacterSet(charactersIn: "\u{200C}\u{200D}"))
@@ -82,12 +91,16 @@ package final class InputBridge {
     package var feedback: ((LibraryPrompt, FeedbackEvent, String, String?) -> Void)?
     package var libraryVisible: (() -> Bool)?
     package var currentTarget: (() -> ActiveTarget?)?
+    package var hudVisibleForTarget: (ActiveTarget) -> Bool = { _ in false }
     var numberShortcuts = true
     package var suggestionCount: (() -> Int)?
     package var selectedSuggestionIndex: (() -> Int?)?
     package var moveSuggestionSelection: ((Int) -> Bool)?
     package var applySuggestion: ((Int) -> Bool)?
     package var dismissHUD: (() -> Bool)?
+    package var undoSuggestion: (() -> Bool)?
+    var draftInteraction: (() -> Void)?
+    private var swallowingUndoRepeat = false
     var hudContainsPointer: ((CGPoint) -> Bool)?
     var suggestionChanged: (() -> Void)?
     package private(set) var suffix: String?
@@ -394,7 +407,11 @@ package final class InputBridge {
             buffer.backspace()
         }
         editDraft(with: key)
+        suggestAfterEdit(key, repo: repo)
+        return false
+    }
 
+    private func suggestAfterEdit(_ key: Key, repo: String) {
         let token = LibraryQuery(prefix, startsAtBoundary: startsAtBoundary && !buffer.wrapped)
         if let token {
             let newlyTyped: Bool
@@ -409,12 +426,12 @@ package final class InputBridge {
                     invalidateSuggestion()
                     searchLibrary(token, repo: repo)
                 }
-                return false
+                return
             }
         }
         dismissLibrary(repo: repo)
         invalidateSuggestion()
-        guard !prefix.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        guard !prefix.trimmingCharacters(in: .whitespaces).isEmpty else { return }
         let expected = revision
         debounce = schedule(180) { [weak self] in
             guard let self, self.isCurrent(expected) else { return }
@@ -428,54 +445,68 @@ package final class InputBridge {
                 self.setSuffix(reply)
             }
         }
-        return false
     }
 
     package func handle(_ type: CGEventType, event: CGEvent) -> CGEvent? {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
             reset()
+            draftInteraction?()
             return event
         }
         guard type == .keyDown else {
             if hudContainsPointer?(event.location) == true { return event }
             clear(startsAtBoundary: false)
+            draftInteraction?()
             return event
         }
         if event.getIntegerValueField(.eventSourceUserData) == TextInjector.eventTag {
             return event
         }
+        if consumesKey(event) { return nil }
+        draftInteraction?()
+        return event
+    }
+
+    private func consumesKey(_ event: CGEvent) -> Bool {
         let flags = shortcutFlags(event)
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let plainLayout = isPlainKeyboardLayout()
         let option = flags == .maskAlternate
+        let undoChord = option && code == 6
+        if !undoChord || !repeating { swallowingUndoRepeat = false }
         let escape = code == 53 && flags.isEmpty
         let tabShortcut = code == 48 && flags == (mode == .coexist ? .maskAlternate : [])
-        let suggestionArrow = option && (code == 125 || code == 126)
+        let optionNumber = option && (18...20).contains(code)
+        let optionTab = option && code == 48
+        let optionArrow = option && (123...126).contains(code)
+        let verticalArrow = code == 125 || code == 126
         // The session tap sees physical keys before the focused app interprets them through its input method.
         // Only HUD shortcuts may use this path while an input method owns text composition.
-        guard plainLayout || escape || (option && (tabShortcut || (18...20).contains(code) || suggestionArrow)) else {
+        guard plainLayout || escape || optionNumber || (optionTab && tabShortcut) || (optionArrow && verticalArrow) else {
             clear(startsAtBoundary: false)
-            return event
+            return false
         }
         let target = currentTarget?()
         updateTarget(target)
-        guard let target, !target.secureInput else { return event }
-        if escape, !repeating, libraryVisible?() != true, dismissHUD?() == true { return nil }
-        guard target.acceptsPaste else { return event }
-        let count = suggestionCount?() ?? 0
-        if let index = NumberShortcut.index(code: code, flags: flags, repeating: repeating,
-            count: count, enabled: numberShortcuts, targetActive: true) {
-            let applied = applySuggestion?(index) == true
-            return applied || !plainLayout ? nil : event
+        guard let target, !target.secureInput else { return false }
+        if escape, !repeating, libraryVisible?() != true, dismissHUD?() == true { return true }
+        guard target.acceptsPaste else { return false }
+        if undoChord, plainLayout {
+            if !repeating, hudVisibleForTarget(target), undoSuggestion?() == true {
+                swallowingUndoRepeat = true
+            }
+            if swallowingUndoRepeat { return true }
         }
-        if suggestionArrow, moveSuggestionSelection?(code == 126 ? -1 : 1) == true { return nil }
-        guard plainLayout || escape || tabShortcut else {
+        if (optionNumber || optionArrow || optionTab), hudVisibleForTarget(target) {
+            return consumesHUDChord(code: code, flags: flags, repeating: repeating, plainLayout: plainLayout,
+                                    tabShortcut: tabShortcut, repo: target.repo)
+        }
+        if optionTab || (!plainLayout && !escape) {
             clear(startsAtBoundary: false)
-            return event
+            return false
         }
-        let ownsIMETab = !plainLayout && tabShortcut && (count > 0 || suffix != nil || libraryVisible?() == true)
         let key = key(for: event)
         if case .text(let text) = key, prefix.isEmpty, text.first == "/" || text.first == "$",
             let position = target.textBeforeCursor(utf16Length: 1)
@@ -484,7 +515,43 @@ package final class InputBridge {
         }
         let handled = receive(key, repo: target.repo, secure: target.secureInput)
         if case .escape = key, handled { _ = dismissHUD?() }
-        return handled || ownsIMETab ? nil : event
+        return handled
+    }
+
+    private func consumesHUDChord(
+        code: Int64, flags: CGEventFlags, repeating: Bool, plainLayout: Bool, tabShortcut: Bool, repo: String
+    ) -> Bool {
+        let count = suggestionCount?() ?? 0
+        // With an input method selected, only chords that already have a HUD action are owned.
+        if (18...20).contains(code) {
+            if let index = NumberShortcut.index(code: code, flags: flags, repeating: repeating,
+                count: count, enabled: numberShortcuts, targetActive: true) {
+                _ = applySuggestion?(index)
+                return true
+            }
+            if plainLayout { return true }
+            clear(startsAtBoundary: false)
+            return false
+        }
+        if (123...126).contains(code) {
+            if plainLayout || code == 125 || code == 126 {
+                let previous = code == 123 || code == 126
+                if plainLayout, libraryVisible?() == true {
+                    _ = receive(previous ? .up : .down, repo: repo, secure: false)
+                    return true
+                }
+                let moved = moveSuggestionSelection?(previous ? -1 : 1) == true
+                if moved || plainLayout { return true }
+            }
+            clear(startsAtBoundary: false)
+            return false
+        }
+        let libraryShown = libraryVisible?() ?? (library != nil)
+        let tabCanAct = libraryShown ? library?.selected != nil : count > 0 || suffix != nil
+        if tabShortcut, tabCanAct {
+            _ = receive(.shortcut(repeating: repeating), repo: repo, secure: false)
+        }
+        return plainLayout || (tabShortcut && (tabCanAct || libraryShown))
     }
 
     private func shortcutFlags(_ event: CGEvent) -> CGEventFlags {

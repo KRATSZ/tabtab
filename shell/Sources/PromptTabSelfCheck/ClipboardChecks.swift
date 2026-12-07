@@ -88,4 +88,47 @@ struct ClipboardChecks {
         checkTrue(attempted)
         checkEqual(board.items, original)
     }
+
+    func testSeparatesSuggestionsOnlyAfterReadableNonWhitespace() {
+        for before in [nil, "", "PTUX_END ", "PTUX_END\n", "PTUX_END\t"] {
+            checkEqual(DraftSeparator.beforeSuggestion(after: before, terminal: false), .none)
+            checkEqual(DraftSeparator.beforeSuggestion(after: before, terminal: true), .none)
+        }
+        checkEqual(DraftSeparator.beforeSuggestion(after: "PTUX_END", terminal: false), .newline)
+        checkEqual(DraftSeparator.beforeSuggestion(after: "末👍🏽", terminal: false), .newline)
+        checkEqual(DraftSeparator.beforeSuggestion(after: "PTUX_END", terminal: true), .space)
+    }
+
+    func testPastesOnlyTheSuggestionAndSeparatorAfterValidatingTheCursor() {
+        for (separator, terminal, expected): (DraftSeparator, Bool, String) in [
+            (.newline, false, "\nContinue"), (.space, true, " Continue"), (.none, false, "Continue"),
+        ] {
+            let board = MockClipboard(original)
+            var posted: [ClipboardItem] = []
+            var validations = 0
+            var restore: (() -> Void)?
+            let injector = TextInjector(clipboard: board, paste: { _ in
+                posted = board.items
+                return true
+            }, schedule: { restore = $0 })
+            let priorText = separator == .none ? "PTUX_END\n" : "PTUX_END"
+            checkTrue(injector.insert("Continue", into: 42, separator: separator) {
+                validations += 1
+                return separator.matchesPosition((priorText, false), terminal: terminal)
+            })
+            checkEqual(validations, 2)
+            checkEqual(posted, [.init(flavors: [.init(type: .string, bytes: Data(expected.utf8))])])
+            restore?()
+            checkEqual(board.items, original)
+        }
+        checkTrue(DraftSeparator.none.matchesPosition(nil, terminal: false))
+        checkFalse(DraftSeparator.newline.matchesPosition(nil, terminal: false))
+        checkFalse(DraftSeparator.newline.matchesPosition(("PTUX_END", true), terminal: false))
+        checkFalse(DraftSeparator.newline.matchesPosition(("PTUX_END ", false), terminal: false))
+        for prefix in ["", " ", "\n"] {
+            checkTrue(DraftSeparator.matchesTypedPrefix("/review", beforeCursor: prefix + "/review"))
+        }
+        checkFalse(DraftSeparator.matchesTypedPrefix("/review", beforeCursor: "x/review"))
+        checkFalse(DraftSeparator.matchesTypedPrefix("/review", beforeCursor: "\n/other"))
+    }
 }

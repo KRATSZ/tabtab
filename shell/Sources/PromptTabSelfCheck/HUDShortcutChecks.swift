@@ -17,7 +17,7 @@ struct HUDShortcutChecks {
         checkNil(bridge.handle(.keyDown, event: down))
         checkEqual(selection.index(for: count), 1)
         count = 1
-        checkNotNil(bridge.handle(.keyDown, event: up))
+        checkNil(bridge.handle(.keyDown, event: up))
         checkEqual(selection.index(for: count), 0)
     }
 
@@ -41,6 +41,7 @@ struct HUDShortcutChecks {
         count = 1
         checkNil(bridge.handle(.keyDown, event: tab))
         count = 0
+        bridge.hudVisibleForTarget = { _ in false }
         checkNotNil(bridge.handle(.keyDown, event: tab))
         checkEqual(applied, [0, 2, 0])
     }
@@ -68,15 +69,79 @@ struct HUDShortcutChecks {
         checkEqual(dismissals, 2)
     }
 
+    func testEmptyHUDOwnsOnlyTheCurrentTargetsOptionChords() throws {
+        let bridge = makeBridge()
+        let destination = target()
+        var visible = true
+        var attempts = 0
+        bridge.hudVisibleForTarget = { visible && $0.sameDestination(as: destination) }
+        bridge.applySuggestion = { _ in attempts += 1; return true }
+        bridge.apply = { _ in attempts += 1; return true }
+        let chords = try [18, 19, 20, 48, 123, 124, 125, 126].map { try event($0) }
+        for mode in [ShortcutMode.coexist, .exclusive] {
+            bridge.mode = mode
+            for chord in chords { checkNil(bridge.handle(.keyDown, event: chord)) }
+        }
+        let repeatNumber = try event(18)
+        repeatNumber.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        checkNil(bridge.handle(.keyDown, event: repeatNumber))
+        bridge.mode = .coexist
+        bridge.isPlainKeyboardLayout = { false }
+        for chord in chords { checkNotNil(bridge.handle(.keyDown, event: chord)) }
+        bridge.isPlainKeyboardLayout = { true }
+        visible = false
+        for chord in chords { checkNotNil(bridge.handle(.keyDown, event: chord)) }
+        visible = true
+        bridge.currentTarget = { target(repo: "/other") }
+        for chord in chords { checkNotNil(bridge.handle(.keyDown, event: chord)) }
+        checkEqual(attempts, 0)
+    }
+
+    func testOptionZActsOnceAndPassesThroughOutsideTheUndoHUD() throws {
+        let bridge = makeBridge()
+        let destination = target()
+        var visible = true
+        var hasUndo = true
+        var calls = 0
+        bridge.hudVisibleForTarget = { visible && $0.sameDestination(as: destination) }
+        bridge.undoSuggestion = {
+            guard hasUndo else { return false }
+            hasUndo = false
+            calls += 1
+            return true
+        }
+
+        let undo = try event(6)
+        let held = try event(6)
+        held.setIntegerValueField(.keyboardEventAutorepeat, value: 1)
+        checkNotNil(bridge.handle(.keyDown, event: held))
+        checkNil(bridge.handle(.keyDown, event: undo))
+        checkNil(bridge.handle(.keyDown, event: held))
+        checkNotNil(bridge.handle(.keyDown, event: undo))
+        hasUndo = true
+        visible = false
+        checkNotNil(bridge.handle(.keyDown, event: undo))
+        visible = true
+        bridge.currentTarget = { target(repo: "/other") }
+        checkNotNil(bridge.handle(.keyDown, event: undo))
+        bridge.currentTarget = { target(secure: true) }
+        checkNotNil(bridge.handle(.keyDown, event: undo))
+        bridge.currentTarget = { destination }
+        bridge.isPlainKeyboardLayout = { false }
+        checkNotNil(bridge.handle(.keyDown, event: undo))
+        checkEqual(calls, 1)
+    }
+
     private func makeBridge() -> InputBridge {
         let bridge = InputBridge(schedule: { _, _ in {} })
         bridge.currentTarget = { target() }
+        bridge.hudVisibleForTarget = { _ in true }
         return bridge
     }
 
-    private func target(secure: Bool = false) -> ActiveTarget {
+    private func target(secure: Bool = false, repo: String = "/fixture") -> ActiveTarget {
         let app = AXUIElementCreateApplication(getpid())
-        return ActiveTarget(pid: getpid(), window: app, focus: app, repo: "/fixture", frame: .zero,
+        return ActiveTarget(pid: getpid(), window: app, focus: app, repo: repo, frame: .zero,
                             acceptsPaste: !secure, secureInput: secure, terminalSession: nil)
     }
 

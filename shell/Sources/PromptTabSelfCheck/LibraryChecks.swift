@@ -64,6 +64,7 @@ struct LibraryChecks {
             let harness = Harness()
             harness.input.mode = mode
             harness.input.currentTarget = { self.target() }
+            harness.input.hudVisibleForTarget = { _ in true }
             let typed = "ask $界🙂"
             _ = harness.input.handle(.keyDown, event: try event(0, text: typed))
             _ = harness.input.handle(.keyDown, event: try event(51))
@@ -73,8 +74,13 @@ struct LibraryChecks {
             harness.replies[0]([entry])
             let otherTab = try event(48, flags: mode == .coexist ? [] : .maskAlternate)
             let tab = try event(48, flags: mode == .coexist ? .maskAlternate : [])
-            // Typing the other shortcut is handed off to the app. Reopen to test acceptance.
-            checkNotNil(harness.input.handle(.keyDown, event: otherTab))
+            // Coexistence preserves bare Tab. Exclusive mode consumes ⌥Tab while leaving the list unadopted.
+            if mode == .coexist {
+                checkNotNil(harness.input.handle(.keyDown, event: otherTab))
+            } else {
+                checkNil(harness.input.handle(.keyDown, event: otherTab))
+            }
+            checkEqual(harness.deletions, [])
             _ = harness.input.handle(.keyDown, event: try event(36))
             _ = harness.input.handle(.keyDown, event: try event(0, text: typed))
             harness.flush()

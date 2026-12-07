@@ -9,6 +9,28 @@ private final class GhostPanel: NSPanel {
     var activateHit: ((HUDLayout.Hit) -> Void)?
     private var pressed: HUDLayout.Hit?
 
+    init(interactive: Bool = true) {
+        super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        ignoresMouseEvents = !interactive
+        level = .floating
+        collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
+    }
+
+    func makeSurface() -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .popover
+        view.blendingMode = .behindWindow
+        view.state = .active
+        view.wantsLayer = true
+        view.layer?.cornerRadius = 12
+        contentView = view
+        return view
+    }
+
     func cancelPress() { pressed = nil }
 
     override func sendEvent(_ event: NSEvent) {
@@ -50,6 +72,12 @@ private final class HUDHostingView: NSHostingView<HUDContent> {
 }
 
 struct HUDContent: View {
+    struct Recap {
+        let expanded: Bool
+        let hovering: Bool
+        let toggle: () -> Void
+    }
+
     let brief: Brief?
     let continuation: String?
     let library: LibraryList?
@@ -64,6 +92,12 @@ struct HUDContent: View {
     let text: AppText
     let select: ((Int) -> Void)?
     let dismiss: (() -> Void)?
+    var recap: Recap? = nil
+    var mainline: HUDMainlineView? = nil
+    var hoveredSuggestion: Int? = nil
+    var hoveringUndo = false
+    var usesViewHover = false
+    var undo: (() -> Void)? = nil
 
     private var shortcut: String { mode == .coexist ? "⌥Tab" : "Tab" }
     private var prompts: ArraySlice<String> { brief?.nextPrompts.prefix(3) ?? [] }
@@ -71,12 +105,25 @@ struct HUDContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: HUDLayout.spacing) {
             header
+            if let mainline { mainline }
+            if let undo { undoButton(undo) }
             if let library {
                 libraryResults(library)
             } else if let continuation {
-                line(continuation).font(.system(size: 13))
+                line(continuation).font(.system(size: 14))
             } else {
-                ForEach(prompts.indices, id: \.self, content: row)
+                if let brief {
+                    HUDSuggestionRows(
+                        content: HUDSuggestionContent(brief), selectedIndex: selectedIndex, rowHeight: rowHeight,
+                        pasteEnabled: pasteEnabled, numberShortcuts: numberShortcuts,
+                        hoveredIndex: hoveredSuggestion, usesViewHover: usesViewHover, select: select
+                    ).equatable()
+                }
+                if prompts.isEmpty {
+                    line(text(loading ? "Getting suggestions ready…" : "No clear next step yet"))
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
                 if !pasteEnabled, !prompts.isEmpty {
                     line(text("Focus the AI input to paste a draft")).font(.system(size: 11)).foregroundStyle(.secondary)
                 }
@@ -87,29 +134,74 @@ struct HUDContent: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private func undoButton(_ action: @escaping () -> Void) -> some View {
+        let title = text("Undo added text")
+        return Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.uturn.backward").accessibilityHidden(true)
+                line(title).frame(maxWidth: .infinity, alignment: .leading)
+                Text("⌥Z").monospaced().fixedSize()
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.horizontal, 5)
+            .frame(height: HUDLayout.undoHeight)
+            .background(Color.accentColor.opacity(hoveringUndo ? 0.20 : 0.10), in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .help(title + " (⌥Z)")
+    }
+
     private var header: some View {
-        HStack(spacing: 7) {
+        HStack(spacing: HUDLayout.headerSpacing) {
+            headerSummary
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+                .clipped()
+            headerControls.fixedSize()
+        }
+        .font(.system(size: 12))
+        .frame(height: HUDLayout.headerHeight)
+    }
+
+    private var headerSummary: some View {
+        HStack(spacing: HUDLayout.headerSpacing) {
             line(project).font(.system(size: 12, weight: .semibold))
                 .frame(maxWidth: 150, alignment: .leading).layoutPriority(1)
+            if let age = HUDFreshness.label(updatedAt: brief?.updatedAt, text: text) {
+                Text(age)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 4).padding(.vertical, 1)
+                    .background(.primary.opacity(0.06), in: Capsule())
+                    .fixedSize()
+                    .accessibilityLabel(text.format("Updated %@", age))
+            }
             if library == nil, continuation == nil {
-                if loading {
+                if loading, brief == nil {
                     ProgressView().controlSize(.mini)
-                    line(text("Updating…")).foregroundStyle(.secondary)
                 } else if let brief {
                     line(brief.statusLine).foregroundStyle(.secondary)
                 }
             }
             Spacer(minLength: 2)
+        }
+    }
+
+    private var headerControls: some View {
+        HStack(spacing: HUDLayout.headerSpacing) {
+            if let recap { recapButton(recap) }
             if pasteEnabled, !prompts.isEmpty || continuation != nil || library?.entries?.isEmpty == false {
                 Text(shortcut)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .padding(.horizontal, 5).padding(.vertical, 2)
                     .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
                     .fixedSize()
+                    .frame(width: recap == nil ? nil : HUDLayout.shortcutWidth(for: mode))
             }
             if let dismiss {
                 Button(action: dismiss) {
-                    Image(systemName: "xmark").font(.system(size: 9, weight: .semibold))
+                    Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))
                         .frame(width: HUDLayout.closeSize, height: HUDLayout.closeSize).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -119,46 +211,33 @@ struct HUDContent: View {
                 .help(text("Close suggestions (Esc)"))
             }
         }
-        .font(.system(size: 12))
-        .frame(height: HUDLayout.headerHeight)
+    }
+
+    private func recapButton(_ recap: Recap) -> some View {
+        let tint: Color = recap.expanded ? .accentColor : .primary
+        let opacity = recap.expanded ? (recap.hovering ? 0.19 : 0.13) : (recap.hovering ? 0.11 : 0.06)
+        let help = text(recap.expanded ? "Hide recap and current progress" : "Show recap and current progress")
+        return Button(action: recap.toggle) {
+            HStack(spacing: 4) {
+                Text(text("Recap")).font(.system(size: 10, weight: .medium))
+                Image(systemName: recap.expanded ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 7, weight: .semibold))
+                    .accessibilityHidden(true)
+            }
+            .frame(width: HUDLayout.recapWidth, height: 18)
+            .background(tint.opacity(opacity), in: Capsule())
+            .frame(height: HUDLayout.headerHeight)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(recap.expanded ? Color.accentColor : Color.secondary)
+        .accessibilityLabel(text("Recap"))
+        .accessibilityHint(help)
+        .help(help)
     }
 
     private func line(_ value: String) -> some View {
         Text(value).lineLimit(1).truncationMode(.tail).help(value)
-    }
-
-    private func row(_ index: Int) -> some View {
-        let selected = index == selectedIndex
-        let label = HStack(spacing: 8) {
-            Text(String(index + 1))
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                .frame(width: 17, height: 17)
-                .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
-                .accessibilityHidden(true)
-            Text(prompts[index]).font(.system(size: 12))
-                .lineLimit(rowHeight == HUDLayout.compactRowHeight ? 1 : 2)
-                .truncationMode(.tail)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            if numberShortcuts, pasteEnabled {
-                Text("⌥" + String(index + 1)).font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary).fixedSize()
-            }
-        }
-        .padding(.horizontal, 4)
-        .frame(height: rowHeight)
-        .background(selected ? Color.accentColor.opacity(0.09) : .clear, in: RoundedRectangle(cornerRadius: 5))
-        .contentShape(Rectangle())
-
-        return Group {
-            if let select, pasteEnabled {
-                Button { select(index) } label: { label }.buttonStyle(.plain)
-            } else {
-                label
-            }
-        }
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .help(prompts[index])
     }
 
     @ViewBuilder
@@ -188,111 +267,203 @@ struct HUDContent: View {
     }
 }
 
-package struct HUDSuggestionSelection {
-    private var index = 0
+struct HUDMainlineView: View {
+    let chain: [ChainStep]?
+    let note: String?
+    let mode: HUDMainline.Mode
+    let expanded: Bool
+    let height: CGFloat
+    let metrics: HUDLayout.MainlineMetrics
+    let text: AppText
 
-    package init() {}
-
-    package func index(for count: Int) -> Int? {
-        guard count > 0 else { return nil }
-        return index < count ? index : 0
+    static func metrics(text: AppText, largeText: Bool) -> HUDLayout.MainlineMetrics {
+        let size = max(largeText ? 19 : 13, NSFont.preferredFont(forTextStyle: .body, options: [:]).pointSize)
+        let markerFont = NSFont.systemFont(ofSize: size - 2, weight: .medium)
+        let markerWidth = (text("You are here") as NSString).size(withAttributes: [.font: markerFont]).width
+        return .init(fontSize: size, currentWidth: max(58, ceil(markerWidth) + 14))
     }
 
-    package mutating func move(by step: Int, count: Int) -> Bool {
-        guard count > 1, let current = index(for: count) else { return false }
-        index = (current + step + count) % count
-        return true
-    }
-}
-
-package enum HUDLayout {
-    static let horizontalInset: CGFloat = 13
-    static let verticalInset: CGFloat = 9
-    static let spacing: CGFloat = 5
-    static let closeSize: CGFloat = 24
-    static let headerHeight = closeSize
-    package static let compactRowHeight: CGFloat = 21
-    package static let expandedRowHeight: CGFloat = 34
-
-    enum Hit: Equatable { case suggestion(Int), dismiss }
-
-    static func hit(at point: CGPoint, size: CGSize, suggestions: Int, rowHeight: CGFloat) -> Hit? {
-        let y = size.height - point.y
-        let right = size.width - horizontalInset
-        guard point.x >= horizontalInset, point.x <= right else { return nil }
-        if (verticalInset..<(verticalInset + headerHeight)).contains(y), point.x >= right - closeSize {
-            return .dismiss
-        }
-        let firstRow = verticalInset + headerHeight + spacing
-        for index in 0..<min(3, max(0, suggestions)) {
-            let top = firstRow + CGFloat(index) * (rowHeight + spacing)
-            if (top..<(top + rowHeight)).contains(y) { return .suggestion(index) }
-        }
-        return nil
-    }
-}
-
-package struct HUDPlacement {
-    package let frame: CGRect
-    package let rowHeight: CGFloat
-
-    package struct Display {
-        package let frame: CGRect
-        package let visibleFrame: CGRect
-
-        package init(frame: CGRect, visibleFrame: CGRect) {
-            self.frame = frame
-            self.visibleFrame = visibleFrame
-        }
-    }
-
-    static func rows(brief: Brief?, continuation: String?, library: LibraryList?) -> Int {
-        if let library { return library.entries?.count ?? 0 }
-        return continuation == nil ? min(3, brief?.nextPrompts.count ?? 0) : 0
-    }
-
-    package static func fit(
-        for target: CGRect, primary: CGRect, displays: [Display], rows: Int,
-        showsFooter: Bool, wrapsSuggestions: Bool, anchor: CGRect? = nil
-    ) -> Self? {
-        // AX and AppKit both use points. Only the origin and vertical direction differ.
-        let window = CGRect(x: target.minX, y: primary.maxY - target.maxY, width: target.width, height: target.height)
-        guard rows >= 0, let screen = displays.max(by: {
-            area($0.frame.intersection(window)) < area($1.frame.intersection(window))
-        }) else { return nil }
-        let usable = screen.visibleFrame.intersection(window)
-        guard !usable.isNull else { return nil }
-        // The HUD sits over the AI input, so prefer the input's own width.
-        let anchorRect = anchor.map {
-            CGRect(x: $0.minX, y: primary.maxY - $0.maxY, width: $0.width, height: $0.height)
-        }
-        let available = usable.width - 20
-        let preferred = anchorRect.map { min(max(320, $0.width), 640) } ?? 640
-        let width = min(preferred, available)
-        let fixedHeight = 2 * HUDLayout.verticalInset + HUDLayout.headerHeight + (showsFooter ? 20 : 1)
-        let maxHeight = usable.height - 20
-        let expandedHeight = fixedHeight + CGFloat(rows) * (HUDLayout.expandedRowHeight + HUDLayout.spacing)
-        let rowHeight = wrapsSuggestions && expandedHeight <= maxHeight
-            ? HUDLayout.expandedRowHeight : HUDLayout.compactRowHeight
-        let height = fixedHeight + CGFloat(rows) * (rowHeight + HUDLayout.spacing)
-        guard width >= 160, height <= maxHeight else { return nil }
-        var frame = CGRect(x: usable.midX - width / 2, y: usable.minY + 12, width: width, height: height)
-        if let anchorRect {
-            let x = min(max(anchorRect.midX - width / 2, usable.minX + 10), usable.maxX - width - 10)
-            let above = anchorRect.maxY + 8
-            let below = anchorRect.minY - height - 8
-            if above + height <= usable.maxY - 8 {
-                frame = CGRect(x: x, y: above, width: width, height: height)
-            } else if below >= usable.minY + 8 {
-                frame = CGRect(x: x, y: below, width: width, height: height)
+    var body: some View {
+        GeometryReader { geometry in
+            let content = HUDMainline.content(chain, mode: mode, expanded: expanded)
+            if expanded {
+                recap(content, width: geometry.size.width)
             } else {
-                frame = CGRect(x: x, y: frame.minY, width: width, height: height)
+                compact(content, width: geometry.size.width)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
             }
         }
-        return Self(frame: frame, rowHeight: rowHeight)
+        .frame(height: height)
+        .clipped()
     }
 
-    private static func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }
+    @ViewBuilder
+    private func compact(_ content: HUDMainline.Content, width: CGFloat) -> some View {
+        switch content {
+        case .steps(let steps):
+            let arrows = CGFloat(steps.count - 1) * HUDLayout.MainlineMetrics.arrowWidth
+            let available = max(0, width - arrows)
+            let current = min(available, max(metrics.currentWidth, floor(available / CGFloat(steps.count))))
+            let other = steps.count > 1 ? floor((available - current) / CGFloat(steps.count - 1)) : 0
+            HStack(spacing: 0) {
+                ForEach(steps.indices, id: \.self) { index in
+                    let step = steps[index]
+                    if index > 0 {
+                        Text("→")
+                            .font(.system(size: metrics.fontSize - 1))
+                            .foregroundStyle(.secondary)
+                            .frame(width: HUDLayout.MainlineMetrics.arrowWidth)
+                            .accessibilityHidden(true)
+                    }
+                    chip(step, width: step.state == .current ? current : other)
+                }
+            }
+        case .loading(let key):
+            Text(text(key)).font(.system(size: metrics.fontSize)).foregroundStyle(.secondary)
+                .lineLimit(1).padding(.horizontal, 6)
+        case .hidden:
+            EmptyView()
+        }
+    }
+
+    private func recap(_ content: HUDMainline.Content, width: CGFloat) -> some View {
+        let inset = HUDLayout.MainlineMetrics.recapInset
+        let spacing = HUDLayout.MainlineMetrics.gridSpacing
+        let columns = metrics.recapColumns(contentWidth: width)
+        let chipWidth = max(0, floor((width - 2 * inset - CGFloat(columns - 1) * spacing) / CGFloat(columns)))
+        return ScrollView(.vertical) {
+            VStack(alignment: .leading, spacing: spacing) {
+                if case .steps(let steps) = content {
+                    LazyVGrid(columns: Array(repeating: GridItem(.fixed(chipWidth), spacing: spacing), count: columns),
+                              alignment: .leading, spacing: spacing) {
+                        ForEach(steps.indices, id: \.self) { index in chip(steps[index], width: chipWidth) }
+                    }
+                } else {
+                    compact(content, width: width - 2 * inset)
+                }
+                Text(note ?? text(HUDMainline.emptyRecapKey))
+                    .font(.system(size: metrics.fontSize))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(inset)
+        }
+        .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 7))
+    }
+
+    private func chip(_ step: ChainStep, width: CGFloat) -> some View {
+        let current = step.state == .current
+        let done = step.state == .done
+        let font = NSFont.systemFont(ofSize: metrics.fontSize, weight: current ? .bold : .medium)
+        let checkWidth = done ? ceil(metrics.fontSize * 0.7) + 4 : 0
+        let label = HUDMainline.fittedLabel(step.label, width: width - 12 - checkWidth) {
+            ($0 as NSString).size(withAttributes: [.font: font]).width
+        }
+        let shape = RoundedRectangle(cornerRadius: 6)
+        return VStack(spacing: 1) {
+            HStack(spacing: 4) {
+                if done { Image(systemName: "checkmark").font(.system(size: metrics.fontSize * 0.7, weight: .semibold)) }
+                Text(label).font(.system(size: metrics.fontSize, weight: current ? .bold : .medium))
+            }
+            .foregroundStyle(done ? Color.secondary : Color.primary)
+            if current {
+                Text(text(step.state.accessibilityKey))
+                    .font(.system(size: metrics.markerSize, weight: .medium))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .lineLimit(1)
+        .padding(.horizontal, 6)
+        .frame(width: width, height: metrics.nodeHeight)
+        .background(current ? Color.accentColor.opacity(0.18) : Color.primary.opacity(done ? 0.05 : 0.03), in: shape)
+        .overlay {
+            if step.state == .next { shape.strokeBorder(.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 2])) }
+        }
+        .clipped()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("\(step.label), \(text(step.state.accessibilityKey))"))
+        .help(step.label)
+    }
+}
+
+private struct HUDSuggestionRows: View, Equatable {
+    let content: HUDSuggestionContent
+    let selectedIndex: Int?
+    let rowHeight: CGFloat
+    let pasteEnabled: Bool
+    let numberShortcuts: Bool
+    let hoveredIndex: Int?
+    let usesViewHover: Bool
+    let select: ((Int) -> Void)?
+
+    private var prompts: ArraySlice<String> { content.nextPrompts.prefix(3) }
+    @State private var viewHover: Int?
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.content == rhs.content && lhs.selectedIndex == rhs.selectedIndex && lhs.rowHeight == rhs.rowHeight
+            && lhs.hoveredIndex == rhs.hoveredIndex && lhs.usesViewHover == rhs.usesViewHover
+            && lhs.pasteEnabled == rhs.pasteEnabled && lhs.numberShortcuts == rhs.numberShortcuts
+            && (lhs.select == nil) == (rhs.select == nil)
+    }
+
+    var body: some View {
+        ForEach(prompts.indices, id: \.self, content: row)
+    }
+
+    private func suggestionText(_ value: String) -> Text {
+        let parts = HUDSuggestionText.split(value)
+        var attributed = AttributedString(parts.headline)
+        attributed.font = .system(size: 14, weight: .semibold)
+        attributed.foregroundColor = .primary
+        if let detail = parts.detail {
+            var tail = AttributedString("  " + detail)
+            tail.font = .system(size: 12)
+            tail.foregroundColor = .secondary
+            attributed.append(tail)
+        }
+        return Text(attributed)
+    }
+
+    private func row(_ index: Int) -> some View {
+        let selected = index == selectedIndex
+        let highlight = index == (usesViewHover ? viewHover : hoveredIndex) ? 0.20 : (selected ? 0.09 : 0)
+        let label = HStack(spacing: 8) {
+            Text(String(index + 1))
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                .frame(width: 17, height: 17)
+                .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
+                .accessibilityHidden(true)
+            suggestionText(prompts[index])
+                .lineLimit(rowHeight == HUDLayout.compactRowHeight ? 1 : 2)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            if numberShortcuts, pasteEnabled {
+                Text("⌥" + String(index + 1)).font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary).fixedSize()
+            }
+        }
+        .padding(.horizontal, 4)
+        .frame(maxWidth: .infinity, minHeight: rowHeight, maxHeight: rowHeight)
+        .background(Color.accentColor.opacity(highlight), in: RoundedRectangle(cornerRadius: 5))
+        .contentShape(Rectangle())
+
+        return Group {
+            if let select, pasteEnabled {
+                Button { select(index) } label: { label }.buttonStyle(.plain)
+            } else {
+                label
+            }
+        }
+        .onHover { hovering in
+            guard usesViewHover else { return }
+            if hovering { viewHover = index }
+            else if viewHover == index { viewHover = nil }
+        }
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(prompts[index])
+    }
 }
 
 @MainActor
@@ -305,12 +476,11 @@ final class GhostBarHUD {
     }
     var selectedSuggestionIndex: Int? { selection.index(for: suggestionCount) }
 
-    private let panel = GhostPanel(
-        contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
-        backing: .buffered, defer: false)
-    private let surface = NSVisualEffectView()
+    private let panel = GhostPanel()
+    private lazy var surface = panel.makeSurface()
     private var hosting: HUDHostingView?
     private var brief: Brief?
+    private var freshness: HUDFreshness.Value?
     private var continuation: String?
     private var library: LibraryList?
     private var project = ""
@@ -320,40 +490,45 @@ final class GhostBarHUD {
     private var numberShortcuts = true
     private var selection = HUDSuggestionSelection()
     private var rowHeight = HUDLayout.compactRowHeight
-    private var hoveringClose = false
+    private var recapExpanded = false
+    private var progressHeight: CGFloat = 0
+    private var mainlineMode = HUDMainline.Mode.hidden
+    private var mainlineMetrics = HUDLayout.MainlineMetrics()
+    private var hoveredControl: HUDLayout.Hit?
+    private var targetGeometry: (frame: CGRect, anchor: CGRect?)?
+    private var placedFrame: CGRect?
     private var visible = false
     private var visibilityRevision = 0
     var text = AppText()
     var select: ((Int) -> Void)?
     var dismiss: (() -> Void)?
+    var undo: (() -> Void)?
+    private var showsUndo = false
+    var isUndoVisible: Bool { isVisible && showsUndo }
+
+    private var showsRecap: Bool { library == nil && continuation == nil }
 
     init() {
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.hidesOnDeactivate = false
         panel.isMovable = false
         panel.isReleasedWhenClosed = false
         panel.acceptsMouseMovedEvents = true
         panel.allowsToolTipsWhenApplicationIsInactive = true
-        panel.level = .floating
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary, .transient, .ignoresCycle]
-        surface.material = .popover
-        surface.blendingMode = .behindWindow
-        surface.state = .active
-        surface.wantsLayer = true
-        surface.layer?.cornerRadius = 12
         surface.layer?.masksToBounds = true
-        panel.contentView = surface
         panel.hit = { [weak self] point in
             guard let self, self.isVisible else { return nil }
-            return HUDLayout.hit(at: point, size: self.panel.frame.size,
-                                 suggestions: self.pasteEnabled ? self.suggestionCount : 0, rowHeight: self.rowHeight)
+            let suggestions = self.pasteEnabled ? self.suggestionCount : 0
+            return HUDLayout.hit(
+                at: point, size: self.surface.bounds.size, suggestions: suggestions, rowHeight: self.rowHeight,
+                showsRecap: self.showsRecap,
+                shortcutWidth: suggestions > 0 ? HUDLayout.shortcutWidth(for: self.mode) : nil,
+                showsUndo: self.showsUndo, progressHeight: self.progressHeight)
         }
         panel.activateHit = { [weak self] hit in
             switch hit {
             case .suggestion(let index): self?.select?(index)
             case .dismiss: self?.dismiss?()
+            case .toggleRecap: self?.toggleRecap()
+            case .undo: self?.undo?()
             }
         }
     }
@@ -374,15 +549,18 @@ final class GhostBarHUD {
         return panel.frame.contains(CGPoint(x: point.x, y: primary.frame.maxY - point.y))
     }
 
-    func hide() {
-        guard visible else { return }
+    func hide(immediately: Bool = false) {
+        recapExpanded = false
+        guard visible || immediately else { return }
         visible = false
-        hoveringClose = false
+        hoveredControl = nil
+        targetGeometry = nil
+        placedFrame = nil
         panel.cancelPress()
         visibilityRevision += 1
         let revision = visibilityRevision
         panel.ignoresMouseEvents = true
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+        if immediately || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             panel.orderOut(nil)
             return
         }
@@ -400,36 +578,48 @@ final class GhostBarHUD {
     func show(
         _ value: Brief?, continuation: String?, library: LibraryList?, on frame: CGRect, anchor: CGRect? = nil,
         pasteEnabled: Bool, mode: ShortcutMode, project: String = "", loading: Bool = false,
-        numberShortcuts: Bool = true
+        numberShortcuts: Bool = true, showWhenEmpty: Bool = false, showsUndo: Bool = false, largeMainlineText: Bool = false
     ) {
-        guard loading || library != nil || continuation != nil || value?.nextPrompts.isEmpty == false else {
+        // An engine that stays silent still gets a calm header instead of an empty, broken-looking bar.
+        guard showsUndo || showWhenEmpty || loading || library != nil || continuation != nil || value != nil else {
             hide()
             return
         }
-        let screens = NSScreen.screens
-        let rows = HUDPlacement.rows(brief: value, continuation: continuation, library: library)
-        let displays = screens.map { HUDPlacement.Display(frame: $0.frame, visibleFrame: $0.visibleFrame) }
-        let showsFooter = !pasteEnabled || continuation != nil || library != nil || value?.nextPrompts.isEmpty != false
-        guard let primary = screens.first,
-            let placement = HUDPlacement.fit(
-                for: frame, primary: primary.frame, displays: displays, rows: rows,
-                showsFooter: showsFooter, wrapsSuggestions: library == nil && continuation == nil,
-                anchor: anchor)
-        else {
+        let geometry = (frame: frame, anchor: anchor)
+        let keepRecapOpen = recapExpanded && project == self.project && value?.sessionKey == brief?.sessionKey
+            && continuation == nil && library == nil
+        let metrics = HUDMainlineView.metrics(text: text, largeText: largeMainlineText)
+        let fitWithRecap = keepRecapOpen ? placement(
+            for: value, continuation: continuation, library: library, pasteEnabled: pasteEnabled,
+            on: geometry, metrics: metrics, recapExpanded: true, showsUndo: showsUndo) : nil
+        guard let placement = fitWithRecap ?? self.placement(
+            for: value, continuation: continuation, library: library, pasteEnabled: pasteEnabled,
+            on: geometry, metrics: metrics, showsUndo: showsUndo
+        ) else {
             hide()
             return
         }
+        targetGeometry = geometry
+        let expanded = fitWithRecap != nil
 
         if !visible || value?.nextPrompts != brief?.nextPrompts || (library == nil) != (self.library == nil)
             || (continuation == nil) != (self.continuation == nil) || pasteEnabled != self.pasteEnabled
         {
             selection = HUDSuggestionSelection()
         }
-        if hosting == nil || !visible || value != brief || continuation != self.continuation || library != self.library
-            || pasteEnabled != self.pasteEnabled || mode != self.mode || project != self.project
-            || loading != self.loading || numberShortcuts != self.numberShortcuts || rowHeight != placement.rowHeight
+        let suggestionsChanged = value.map(HUDSuggestionContent.init) != brief.map(HUDSuggestionContent.init)
+        let newFreshness = HUDFreshness.value(updatedAt: value?.updatedAt)
+        let progressChanged = value?.chain != brief?.chain || (expanded && value?.recapNote != brief?.recapNote)
+            || metrics != mainlineMetrics
+        let interactionChanged = suggestionsChanged || continuation != self.continuation || library != self.library
+            || pasteEnabled != self.pasteEnabled || mode != self.mode || numberShortcuts != self.numberShortcuts
+            || showsUndo != self.showsUndo || rowHeight != placement.rowHeight || recapExpanded != expanded
+            || progressHeight != placement.progressHeight || mainlineMode != placement.mainlineMode
+        brief = value
+        if hosting == nil || !visible || interactionChanged || newFreshness != freshness || progressChanged
+            || project != self.project || loading != self.loading
         {
-            brief = value
+            freshness = newFreshness
             self.continuation = continuation
             self.library = library
             self.pasteEnabled = pasteEnabled
@@ -437,50 +627,113 @@ final class GhostBarHUD {
             self.project = project
             self.loading = loading
             self.numberShortcuts = numberShortcuts
+            self.showsUndo = showsUndo
+            mainlineMetrics = metrics
+            mainlineMode = placement.mainlineMode
+            progressHeight = placement.progressHeight
+            recapExpanded = expanded
             rowHeight = placement.rowHeight
-            panel.cancelPress()
+            if interactionChanged {
+                panel.cancelPress()
+                hoveredControl = nil
+            }
             refreshContent()
         }
-        if panel.frame != placement.frame { panel.setFrame(placement.frame, display: true) }
+        if placedFrame != placement.frame {
+            placedFrame = placement.frame
+            panel.cancelPress()
+            panel.setFrame(placement.frame, display: true)
+        }
+        reveal(at: placement.frame, anchor: anchor)
+        updateHover(at: panel.mouseLocationOutsideOfEventStream)
+    }
+
+    private func reveal(at frame: CGRect, anchor: CGRect?) {
         guard !visible else { return }
         visible = true
         visibilityRevision += 1
         panel.ignoresMouseEvents = false
         let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let slidesDown = if let anchor, let primary = NSScreen.screens.first {
+            frame.minY > primary.frame.maxY - anchor.minY
+        } else { false }
         if !panel.isVisible {
             panel.alphaValue = reduceMotion ? 1 : 0
-            if !reduceMotion, anchor != nil {
+            if !reduceMotion, slidesDown {
                 // Start slightly higher so the HUD slides down out of the input's edge.
-                panel.setFrame(placement.frame.offsetBy(dx: 0, dy: 10), display: false)
+                panel.setFrame(frame.offsetBy(dx: 0, dy: 10), display: false)
             }
             panel.orderFrontRegardless()
         }
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = reduceMotion ? 0 : (anchor == nil ? 0.10 : 0.14)
-            if !reduceMotion, anchor != nil { panel.animator().setFrame(placement.frame, display: true) }
+            context.duration = reduceMotion ? 0 : (slidesDown ? 0.14 : 0.10)
+            if !reduceMotion, slidesDown { panel.animator().setFrame(frame, display: true) }
             panel.animator().alphaValue = 1
         }
     }
 
+    private func placement(
+        for brief: Brief?, continuation: String?, library: LibraryList?, pasteEnabled: Bool,
+        on geometry: (frame: CGRect, anchor: CGRect?), metrics: HUDLayout.MainlineMetrics,
+        recapExpanded: Bool = false, showsUndo: Bool = false
+    ) -> HUDPlacement? {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return nil }
+        return HUDPlacement.fit(
+            for: geometry.frame, primary: primary.frame,
+            displays: screens.map { HUDPlacement.Display(frame: $0.frame, visibleFrame: $0.visibleFrame) },
+            rows: HUDPlacement.rows(brief: brief, continuation: continuation, library: library),
+            showsFooter: !pasteEnabled || continuation != nil || library != nil || brief?.nextPrompts.isEmpty != false,
+            wrapsSuggestions: library == nil && continuation == nil, anchor: geometry.anchor, recapExpanded: recapExpanded,
+            showsUndo: showsUndo, mainline: library == nil && continuation == nil ? metrics : nil,
+            chainCount: brief?.chain?.count ?? 0)
+    }
+
+    private func toggleRecap() {
+        guard isVisible, showsRecap, let targetGeometry,
+            let placement = self.placement(
+                for: brief, continuation: continuation, library: library, pasteEnabled: pasteEnabled,
+                on: targetGeometry, metrics: mainlineMetrics, recapExpanded: !recapExpanded, showsUndo: showsUndo)
+        else { return }
+
+        recapExpanded.toggle()
+        rowHeight = placement.rowHeight
+        mainlineMode = placement.mainlineMode
+        progressHeight = placement.progressHeight
+        placedFrame = placement.frame
+        panel.cancelPress()
+        hoveredControl = nil
+        panel.setFrame(placement.frame, display: false)
+        refreshContent()
+    }
+
+    private func updateHover(at point: CGPoint?) {
+        let hit = point.flatMap { panel.hit?($0) }
+        guard hit != hoveredControl else { return }
+        hoveredControl = hit
+        refreshContent()
+    }
+
     private func refreshContent() {
+        let hoveredSuggestion = if case .suggestion(let index) = hoveredControl { index } else { nil as Int? }
         let content = HUDContent(
             brief: brief, continuation: continuation, library: library, project: project, loading: loading,
             pasteEnabled: pasteEnabled, mode: mode, numberShortcuts: numberShortcuts,
             selectedIndex: selection.index(for: min(3, brief?.nextPrompts.count ?? 0)), rowHeight: rowHeight,
-            hoveringClose: hoveringClose, text: text,
-            select: { [weak self] index in self?.select?(index) }, dismiss: { [weak self] in self?.dismiss?() })
+            hoveringClose: hoveredControl == .dismiss, text: text,
+            select: { [weak self] index in self?.select?(index) }, dismiss: { [weak self] in self?.dismiss?() },
+            recap: showsRecap ? HUDContent.Recap(expanded: recapExpanded, hovering: hoveredControl == .toggleRecap,
+                                                 toggle: { [weak self] in self?.toggleRecap() }) : nil,
+            mainline: progressHeight > 0 ? HUDMainlineView(chain: brief?.chain, note: brief?.recapNote,
+                mode: mainlineMode, expanded: recapExpanded, height: progressHeight, metrics: mainlineMetrics, text: text) : nil,
+            hoveredSuggestion: hoveredSuggestion, hoveringUndo: hoveredControl == .undo,
+            undo: showsUndo ? { [weak self] in self?.undo?() } : nil)
         if let hosting {
             hosting.rootView = content
             return
         }
         let view = HUDHostingView(rootView: content)
-        view.pointerMoved = { [weak self] point in
-            guard let self else { return }
-            let hovering = point.flatMap { self.panel.hit?($0) } == .dismiss
-            guard hovering != self.hoveringClose else { return }
-            self.hoveringClose = hovering
-            self.refreshContent()
-        }
+        view.pointerMoved = { [weak self] point in self?.updateHover(at: point) }
         view.sizingOptions = []
         view.translatesAutoresizingMaskIntoConstraints = false
         surface.addSubview(view)
@@ -491,5 +744,50 @@ final class GhostBarHUD {
             view.bottomAnchor.constraint(equalTo: surface.bottomAnchor),
         ])
         hosting = view
+    }
+}
+
+@MainActor
+final class SummonNotice {
+    private let panel = GhostPanel(interactive: false)
+    private lazy var surface = panel.makeSurface()
+    private let label = NSTextField(wrappingLabelWithString: "")
+    private let dismissal = DeferredAction()
+
+    init() {
+        label.font = .systemFont(ofSize: 14, weight: .medium)
+        label.alignment = .center
+        surface.addSubview(label)
+    }
+
+    func show(_ message: String, near window: CGRect?) {
+        let screens = NSScreen.screens
+        guard let primary = screens.first else { return }
+        let appWindow = window.map {
+            CGRect(x: $0.minX, y: primary.frame.maxY - $0.maxY, width: $0.width, height: $0.height)
+        }
+        let screen = appWindow.flatMap { frame in screens.first { $0.frame.contains(CGPoint(x: frame.midX, y: frame.midY)) } }
+            ?? NSScreen.main ?? primary
+        let visible = screen.visibleFrame
+        let inset: CGFloat = 12
+        label.stringValue = message
+        let maxWidth = min(420, visible.width - 4 * inset)
+        let size = label.attributedStringValue.boundingRect(
+            with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
+            options: [.usesLineFragmentOrigin, .usesFontLeading])
+        let width = ceil(size.width) + 2 * inset
+        let height = ceil(size.height) + 2 * inset
+        let x = min(max((appWindow?.midX ?? visible.midX) - width / 2, visible.minX + inset),
+                    visible.maxX - width - inset)
+        let y = min(appWindow?.maxY ?? visible.maxY, visible.maxY) - height - inset
+        panel.setFrame(CGRect(x: x, y: max(y, visible.minY + inset), width: width, height: height), display: false)
+        label.frame = surface.bounds.insetBy(dx: inset, dy: inset)
+        panel.orderFrontRegardless()
+        dismissal.schedule(after: 2) { [weak self] in self?.hide() }
+    }
+
+    func hide() {
+        dismissal.cancel()
+        panel.orderOut(nil)
     }
 }

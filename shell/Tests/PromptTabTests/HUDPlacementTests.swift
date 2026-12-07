@@ -48,20 +48,23 @@ extension HUDPlacementTests {
         let input = CGRect(x: 300, y: 600, width: 600, height: 42)
         let placement = try XCTUnwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
-            showsFooter: true, wrapsSuggestions: false, anchor: input))
+            showsFooter: true, wrapsSuggestions: false, anchor: input, mainline: .init()))
         XCTAssertEqual(placement.frame.width, 600)
         XCTAssertEqual(placement.frame.midX, 600, accuracy: 0.5)
         XCTAssertEqual(placement.frame.minY, 308, accuracy: 0.5)
+        XCTAssertEqual(placement.frame.height, 189)
         let highInput = CGRect(x: 300, y: 20, width: 600, height: 42)
         let flipped = try XCTUnwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
-            showsFooter: true, wrapsSuggestions: true, anchor: highInput))
+            showsFooter: true, wrapsSuggestions: true, anchor: highInput, mainline: .init()))
         XCTAssertEqual(flipped.rowHeight, HUDLayout.expandedRowHeight)
         XCTAssertEqual(flipped.frame.maxY, 830, accuracy: 0.5)
+        XCTAssertEqual(flipped.frame.height, 240)
         let plain = try XCTUnwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
-            showsFooter: true, wrapsSuggestions: false))
+            showsFooter: true, wrapsSuggestions: false, mainline: .init()))
         XCTAssertEqual(plain.frame.minY, 112, accuracy: 0.5)
+        XCTAssertEqual(plain.frame.height, 189)
     }
 
     func testLayoutMeasuresLoadingContinuationAndAtMostThreeNavigationRows() {
@@ -72,24 +75,112 @@ extension HUDPlacementTests {
         let query = LibraryQuery("/", startsAtBoundary: true)!
         XCTAssertEqual(HUDPlacement.rows(brief: brief, continuation: nil, library: .init(query: query, entries: nil)), 0)
     }
+
+    func testNarrowWindowKeepsTheInputClear() throws {
+        let window = CGRect(x: 50, y: 100, width: 195, height: 210)
+        let lowInput = CGRect(x: 60, y: 270, width: 175, height: 28)
+        let placement = try XCTUnwrap(HUDPlacement.fit(
+            for: window, primary: primary.frame, displays: [primary], rows: 3,
+            showsFooter: false, wrapsSuggestions: true, anchor: lowInput, mainline: .init()))
+        XCTAssertEqual(placement.rowHeight, HUDLayout.compactRowHeight)
+        XCTAssertEqual(placement.frame.minY, 638)
+        XCTAssertEqual(placement.mainlineMode, .hidden)
+        let centeredInput = CGRect(x: 60, y: 180, width: 175, height: 35)
+        XCTAssertNil(HUDPlacement.fit(
+            for: window, primary: primary.frame, displays: [primary], rows: 3,
+            showsFooter: false, wrapsSuggestions: true, anchor: centeredInput, mainline: .init()))
+    }
 }
 
 
 extension HUDPlacementTests {
+    func testRecapAddsCardHeightAndSpacingToHUD() throws {
+        let window = CGRect(x: 100, y: 100, width: 1000, height: 700)
+        let input = CGRect(x: 300, y: 600, width: 600, height: 42)
+        func fit(expanded: Bool) throws -> HUDPlacement {
+            try XCTUnwrap(HUDPlacement.fit(
+                for: window, primary: primary.frame, displays: [primary], rows: 3,
+                showsFooter: false, wrapsSuggestions: true, anchor: input, recapExpanded: expanded,
+                mainline: .init(), chainCount: 7))
+        }
+
+        let collapsed = try fit(expanded: false)
+        let expanded = try fit(expanded: true)
+        XCTAssertEqual(collapsed.frame.height, 221)
+        XCTAssertEqual(expanded.frame.height - collapsed.frame.height, 149)
+        XCTAssertEqual(expanded.progressHeight, 193)
+        XCTAssertEqual(expanded.rowHeight, collapsed.rowHeight)
+        XCTAssertEqual(expanded.frame.minY, collapsed.frame.minY)
+        XCTAssertEqual(try fit(expanded: false).frame, collapsed.frame)
+    }
+
+    func testExpandedRecapKeepsAllRowsInShortWindows() throws {
+        let target = CGRect(x: 50, y: 100, width: 195, height: 210)
+        let appKitTarget = CGRect(x: 50, y: 590, width: 195, height: 210)
+        func expandedHUD(for window: CGRect) throws -> HUDPlacement {
+            try XCTUnwrap(HUDPlacement.fit(
+                for: window, primary: primary.frame, displays: [primary], rows: 3,
+                showsFooter: false, wrapsSuggestions: true, recapExpanded: true, mainline: .init(), chainCount: 7))
+        }
+
+        let compact = try expandedHUD(for: target)
+        XCTAssertEqual(compact.rowHeight, HUDLayout.compactRowHeight)
+        XCTAssertEqual(compact.frame.height, 190)
+        XCTAssertEqual(compact.progressHeight, 64)
+        XCTAssertTrue(appKitTarget.contains(compact.frame))
+
+        let extraRoom = try expandedHUD(for: target.insetBy(dx: 0, dy: 25))
+        XCTAssertEqual(extraRoom.frame.height, 487)
+        XCTAssertEqual(extraRoom.rowHeight, HUDLayout.compactRowHeight)
+        XCTAssertTrue(primary.visibleFrame.contains(extraRoom.frame))
+    }
+
     func testMouseHitsOnlyRenderedSuggestionRowsAndDismissButton() {
-        let size = CGSize(width: 640, height: 160)
+        let size = CGSize(width: 640, height: 221)
         func hit(_ x: CGFloat, _ fromTop: CGFloat, suggestions: Int = 3) -> HUDLayout.Hit? {
             HUDLayout.hit(at: .init(x: x, y: size.height - fromTop), size: size, suggestions: suggestions,
-                          rowHeight: HUDLayout.expandedRowHeight)
+                          rowHeight: HUDLayout.expandedRowHeight, progressHeight: 44)
         }
-        XCTAssertEqual(hit(120, 39), .suggestion(0))
-        XCTAssertEqual(hit(120, 109), .suggestion(1))
-        XCTAssertEqual(hit(120, 147), .suggestion(2))
-        XCTAssertNil(hit(120, 109, suggestions: 1))
-        XCTAssertNil(hit(120, 109, suggestions: 0))
-        XCTAssertNil(hit(1, 109))
-        XCTAssertNil(hit(120, 73))
+        XCTAssertEqual(hit(120, 88), .suggestion(0))
+        XCTAssertEqual(hit(120, 158), .suggestion(1))
+        XCTAssertEqual(hit(120, 196), .suggestion(2))
+        XCTAssertNil(hit(120, 158, suggestions: 1))
+        XCTAssertNil(hit(120, 158, suggestions: 0))
+        XCTAssertNil(hit(1, 158))
+        XCTAssertNil(hit(120, 125))
+        XCTAssertNil(hit(120, 50))
         XCTAssertEqual(hit(604, 32, suggestions: 0), .dismiss)
         XCTAssertNil(hit(602, 32, suggestions: 0))
+    }
+
+    func testRecapHitAndSuggestionRowsTrackExpansion() {
+        for expanded in [false, true] {
+            let size = CGSize(width: 640, height: expanded ? 370 : 221)
+            func hit(_ x: CGFloat, _ fromTop: CGFloat, showsRecap: Bool = true,
+                     shortcutWidth: CGFloat? = HUDLayout.shortcutWidth(for: .coexist)) -> HUDLayout.Hit? {
+                HUDLayout.hit(
+                    at: .init(x: x, y: size.height - fromTop), size: size, suggestions: 3,
+                    rowHeight: HUDLayout.expandedRowHeight, showsRecap: showsRecap,
+                    shortcutWidth: shortcutWidth, progressHeight: expanded ? 193 : 44)
+            }
+
+            XCTAssertEqual(hit(501, 16), .toggleRecap)
+            XCTAssertEqual(hit(551, 32), .toggleRecap)
+            XCTAssertNil(hit(552, 16))
+            XCTAssertNil(hit(560, 16))
+            XCTAssertNil(hit(526, 16, showsRecap: false))
+            XCTAssertEqual(hit(570, 16, shortcutWidth: nil), .toggleRecap)
+            XCTAssertEqual(hit(558, 16, shortcutWidth: HUDLayout.shortcutWidth(for: .exclusive)), .toggleRecap)
+            XCTAssertEqual(hit(603, 16), .dismiss)
+
+            let offset: CGFloat = expanded ? 198 : 49
+            for (index, top) in [CGFloat(38), 81, 124].enumerated() {
+                XCTAssertNil(hit(120, top + offset - 1))
+                XCTAssertEqual(hit(120, top + offset), .suggestion(index))
+                XCTAssertEqual(hit(120, top + offset + 37), .suggestion(index))
+                XCTAssertNil(hit(120, top + offset + 38))
+            }
+            if expanded { XCTAssertNil(hit(526, 45)) }
+        }
     }
 }
