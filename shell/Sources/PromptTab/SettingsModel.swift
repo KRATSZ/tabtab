@@ -57,8 +57,15 @@ enum PermissionKind: CaseIterable {
     }
 }
 
+package enum KeyReadStatus: String {
+    case waiting = "Allow access to the API key in the system prompt. Using offline suggestions for now."
+    case failed = "Couldn’t read the AI service key. Using offline suggestions. You can enter it again in Settings."
+
+    package var messageKey: String { rawValue }
+}
+
 @MainActor
-final class SettingsModel: ObservableObject {
+package final class SettingsModel: ObservableObject {
     let text: AppText
     let store: SettingsStore
     let environment: [String: String]
@@ -69,16 +76,23 @@ final class SettingsModel: ObservableObject {
     @Published private(set) var trigger: HUDTriggerMode
     @Published private(set) var paused: Bool
     @Published private(set) var numberShortcuts: Bool
+    @Published private(set) var largeMainlineText: Bool
     @Published private(set) var preset: ServicePreset
     @Published private(set) var fields: ServiceFields
-    @Published private(set) var key = ""
+    @Published package private(set) var key = ""
+    @Published package private(set) var keyReadStatus: KeyReadStatus?
+    @Published private var keyDraft: String?
     @Published private(set) var repositories: [String]
     @Published private(set) var recent: [RecentRepository]
+    @Published private(set) var mainlinePath = ""
+    @Published private(set) var mainlineDraft: MainlineDraft?
+    @Published private(set) var mainlineActivity: MainlineActivity?
+    @Published private(set) var mainlineMessage: String?
     @Published private(set) var permissions = InputPermissions.Status(accessibility: false, inputMonitoring: false)
     @Published private(set) var restartNeeded = false
     @Published private(set) var loginStatus: SMAppService.Status?
     @Published private(set) var installed: [String: NSImage]
-    @Published private(set) var issue: String?
+    @Published package private(set) var issue: String?
     @Published private(set) var connection: ConnectionResult?
     @Published private(set) var testing = false
     @Published private(set) var habitsMessage: String?
@@ -87,13 +101,39 @@ final class SettingsModel: ObservableObject {
 
     private var connectionTask: Task<Void, Never>?
     private var document: [String: Any]
+    private var mainlineRevision = 0
+    private var savedMainlineSteps: [String] = []
+
+    enum MainlineActivity: String {
+        case loading = "Loading project mainline…"
+        case saving = "Saving project mainline…"
+    }
+
+    var getMainline: (String, @escaping @MainActor (Result<MainlineResult, Error>) -> Void) -> Void = {
+        _, reply in reply(.failure(RPCProblem.unavailable))
+    }
+    var setMainline: (String, [String], @escaping @MainActor (Result<MainlineSaveResult, Error>) -> Void) -> Void = {
+        _, _, reply in reply(.failure(RPCProblem.unavailable))
+    }
+    private struct KeyWrite {
+        let value: String
+        let account: String
+        let revision: Int
+    }
+    private let keychainQueue = DispatchQueue(label: "com.prompttab.app.credentials", qos: .userInitiated)
+    private var keychainBusy = false
+    private var keychainStopped = false
+    private var keyRevision = 0
+    private var keyReadPending = false
+    private var keyWrites: [KeyWrite] = []
     var generalChanged: () -> Void = {}
-    var configChanged: (Bool) -> Void = { _ in }
+    package var configChanged: (Bool) -> Void = { _ in }
     var restart: () -> Void = {}
     var clearHabits: (@escaping (Bool) -> Void) -> Void = { $0(false) }
     var diagnosticState: () -> String = { "starting" }
-    var engineEnvironment: [String: String] {
+    package var engineEnvironment: [String: String] {
         var result = environment
+        // An empty override keeps the child offline even before legacy config is cleaned up.
         if result["API_KEY"] == nil { result["API_KEY"] = key.trimmed }
         return result
     }
@@ -101,9 +141,10 @@ final class SettingsModel: ObservableObject {
         ["BASE_URL", "API_KEY", "MODEL", "COMPLETION_MODEL"].contains { environment[$0] != nil }
     }
 
-    init(
+    package init(
         store: SettingsStore, text: AppText = AppText(), environment: [String: String] = [:],
-        installed: [String: NSImage] = [:], version: String = "0.2.0", loginStatus: SMAppService.Status? = nil
+        installed: [String: NSImage] = [:], version: String = "0.2.0", loginStatus: SMAppService.Status? = nil,
+        loadKeyOnInit: Bool = true
     ) {
         self.store = store
         self.text = text
@@ -111,7 +152,7 @@ final class SettingsModel: ObservableObject {
         self.version = version
         self.installed = installed
         self.loginStatus = loginStatus
-        migration = store.migrate()
+        migration = store.migrationState
         let config = (try? store.document()) ?? [:]
         document = config
         let selected = (config["servicePreset"] as? String).flatMap(ServicePreset.init)
@@ -124,9 +165,10 @@ final class SettingsModel: ObservableObject {
         trigger = store.trigger
         paused = store.paused
         numberShortcuts = store.numberShortcuts
+        largeMainlineText = store.largeMainlineText
         repositories = config["repositories"] as? [String] ?? []
         recent = RecentRepository.load(store.defaults)
-        refreshKey()
+        if loadKeyOnInit { refreshKey() }
     }
 
     func refreshPlatform() {
@@ -169,6 +211,78 @@ final class SettingsModel: ObservableObject {
         if recent.first != item { recent = RecentRepository.record(item, in: store.defaults) }
     }
 
+    var mainlinePaths: [String] {
+        var seen: Set<String> = []
+        return (recent.map(\.path) + repositories).filter { seen.insert($0).inserted }
+    }
+
+    func openMainline(refresh: Bool = false) {
+        if !mainlinePaths.contains(mainlinePath) {
+            selectMainline(mainlinePaths.first ?? "")
+        } else if refresh, mainlineActivity == nil,
+                  mainlineDraft == nil || mainlineDraft?.steps.map(\.label) == savedMainlineSteps {
+            selectMainline(mainlinePath)
+        }
+    }
+
+    func selectMainline(_ path: String) {
+        guard mainlineActivity != .saving else { return }
+        mainlineRevision += 1
+        let revision = mainlineRevision
+        mainlinePath = path
+        mainlineDraft = nil
+        mainlineMessage = nil
+        mainlineActivity = path.isEmpty ? nil : .loading
+        guard !path.isEmpty else { return }
+        getMainline(path) { [weak self] result in
+            guard let self, self.mainlineRevision == revision else { return }
+            self.mainlineActivity = nil
+            switch result {
+            case .success(let value):
+                self.savedMainlineSteps = value.steps
+                self.mainlineDraft = MainlineDraft(value.steps)
+            case .failure:
+                self.mainlineMessage = "The project mainline is temporarily unavailable."
+            }
+        }
+    }
+
+    func editMainline(_ edit: (inout MainlineDraft) -> Void) {
+        guard mainlineActivity == nil, var draft = mainlineDraft else { return }
+        edit(&draft)
+        mainlineDraft = draft
+        mainlineMessage = nil
+    }
+
+    func saveMainline() {
+        guard mainlineActivity == nil, let draft = mainlineDraft, !mainlinePath.isEmpty else { return }
+        do {
+            let steps = try draft.stepsForSave()
+            mainlineActivity = .saving
+            mainlineMessage = nil
+            setMainline(mainlinePath, steps) { [weak self] result in
+                guard let self else { return }
+                self.mainlineActivity = nil
+                switch result {
+                case .success(let value) where value.ok:
+                    self.savedMainlineSteps = value.steps
+                    self.mainlineDraft = MainlineDraft(value.steps)
+                    self.mainlineMessage = "Project mainline saved."
+                case .failure(let fault as RPCFault) where fault.code == -32601:
+                    self.mainlineMessage = "The project mainline is temporarily unavailable."
+                case .failure(let fault as RPCFault) where fault.code == -32602:
+                    self.mainlineMessage = "Check the project and step names, then try saving again."
+                default:
+                    self.mainlineMessage = "Couldn’t save the project mainline. Try again."
+                }
+            }
+        } catch let error as MainlineDraft.Validation {
+            mainlineMessage = error.rawValue
+        } catch {
+            mainlineMessage = "Couldn’t save the project mainline. Try again."
+        }
+    }
+
     func setShortcut(_ selection: ShortcutMode) {
         shortcut = selection
         store.shortcut = selection
@@ -193,6 +307,12 @@ final class SettingsModel: ObservableObject {
         generalChanged()
     }
 
+    func setLargeMainlineText(_ value: Bool) {
+        largeMainlineText = value
+        store.largeMainlineText = value
+        generalChanged()
+    }
+
     func isEnabled(_ app: SupportedApp) -> Bool {
         guard let list = document[app.configKey] as? [String] else { return true }
         return list.contains(app.id)
@@ -210,14 +330,14 @@ final class SettingsModel: ObservableObject {
         updateFields(preset.fields, preset: preset)
     }
 
-    func setField(_ field: WritableKeyPath<ServiceFields, String>, to value: String) {
+    package func setField(_ field: WritableKeyPath<ServiceFields, String>, to value: String) {
         var edited = fields
         edited[keyPath: field] = value
         updateFields(edited, preset: field == \.base ? .custom : preset)
     }
 
     private func updateFields(_ fields: ServiceFields, preset: ServicePreset) {
-        let previous = effectiveFields.account
+        let previous = effectiveFields
         guard save(reloadEngine: true, notify: false, { config in
             config["BASE_URL"] = fields.base
             config["MODEL"] = fields.brief
@@ -226,7 +346,14 @@ final class SettingsModel: ObservableObject {
         }) else { return }
         self.fields = fields
         self.preset = preset
-        if previous != effectiveFields.account { refreshKey() }
+        if previous.endpoint != effectiveFields.endpoint {
+            if previous.account != effectiveFields.account {
+                key = ""
+                keyDraft = nil
+                if issue == SettingsFailure.keychain.message { issue = nil }
+            }
+            if !hasKey || keyReadStatus == .waiting { refreshKey() }
+        }
         invalidateTest()
         configChanged(true)
     }
@@ -237,30 +364,104 @@ final class SettingsModel: ObservableObject {
                       continuation: environment["COMPLETION_MODEL"] ?? fields.continuation)
     }
 
-    private func refreshKey() {
-        key = ""
-        guard let account = effectiveFields.account else { return }
-        do { key = try store.keychain.read(account: account) ?? "" }
-        catch { issue = SettingsFailure.keychain.message }
+    package func refreshKey() {
+        guard !keychainStopped, !savingKey, environment["API_KEY"] == nil else { return }
+        keyRevision += 1
+        keyReadPending = effectiveFields.account != nil
+        keyReadStatus = keyReadPending ? .waiting : nil
+        runKeychainWork()
     }
 
-    func setKey(_ value: String) {
-        guard let account = effectiveFields.account, environment["API_KEY"] == nil else {
+    package var savingKey: Bool { keyDraft != nil }
+    var keyInput: String { keyDraft ?? key }
+
+    package func setKey(_ value: String) {
+        guard !keychainStopped, let account = effectiveFields.account, environment["API_KEY"] == nil else {
             issue = SettingsFailure.invalidAddress.message
             return
         }
         guard !value.contains(where: \.isNewline), !value.utf8.contains(0) else { return }
-        do {
-            let trimmed = value.trimmed
-            try store.keychain.write(trimmed.isEmpty ? nil : trimmed, account: account)
-            key = value
-            issue = nil
+        keyRevision += 1
+        keyReadPending = false
+        keyDraft = value
+        invalidateTest()
+        keyWrites.removeAll { $0.account == account }
+        keyWrites.append(KeyWrite(value: value, account: account, revision: keyRevision))
+        runKeychainWork()
+    }
+
+    private func runKeychainWork() {
+        guard !keychainStopped, !keychainBusy else { return }
+        if !keyWrites.isEmpty {
+            let write = keyWrites.removeFirst()
+            keychainBusy = true
+            keychainQueue.async { [weak self, store] in
+                let trimmed = write.value.trimmed
+                let result = Result { try store.writeKey(trimmed.isEmpty ? nil : trimmed, account: write.account) }
+                let migration = store.migrationState
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.keychainStopped else { return }
+                    if migration == .completed { self.migration = migration }
+                    if write.revision == self.keyRevision {
+                        self.keyDraft = nil
+                        self.finishKeyRequest(result.map { write.value })
+                    }
+                    self.keychainBusy = false
+                    self.runKeychainWork()
+                }
+            }
+        } else if keyReadPending, let account = effectiveFields.account {
+            keyReadPending = false
+            keychainBusy = true
+            let revision = keyRevision
+            keychainQueue.async { [weak self, store] in
+                let migration = store.migrateCredential()
+                let result = Result {
+                    if migration.account == account {
+                        guard let key = migration.key else { throw SettingsFailure.keychain }
+                        return key
+                    }
+                    return try store.keychain.read(account: account) ?? ""
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.keychainStopped else { return }
+                    self.migration = migration.state
+                    if revision == self.keyRevision { self.finishKeyRequest(result, reading: true) }
+                    self.keychainBusy = false
+                    self.runKeychainWork()
+                }
+            }
+        }
+    }
+
+    private func finishKeyRequest(_ result: Result<String, Error>, reading: Bool = false) {
+        let value: String
+        switch result {
+        case .success(let saved):
+            value = saved
+            keyReadStatus = nil
+            if issue == SettingsFailure.keychain.message { issue = nil }
+        case .failure:
+            value = reading ? "" : key
+            keyReadStatus = value.trimmed.isEmpty ? .failed : nil
+            issue = SettingsFailure.keychain.message
+        }
+        let changed = key.trimmed != value.trimmed
+        key = value
+        if changed {
             invalidateTest()
             configChanged(true)
-        } catch { issue = SettingsFailure.keychain.message }
+        }
+    }
+
+    package func stopKeychainWork() {
+        keychainStopped = true
+        keyReadPending = false
+        keyWrites.removeAll()
     }
 
     func testConnection() {
+        guard !savingKey, hasKey else { return }
         invalidateTest()
         let fields = effectiveFields
         let key = environment["API_KEY"] ?? key
@@ -316,15 +517,10 @@ final class SettingsModel: ObservableObject {
         reloadEngine: Bool, notify: Bool = true, _ edit: (inout [String: Any]) -> Void
     ) -> Bool {
         do {
-            try store.change(edit)
+            try store.change(preservingLegacyKey: true, edit)
             document = try store.document()
-            issue = nil
-            let justMigrated = migration != .completed && store.defaults.bool(forKey: SettingsStore.migrationNote)
-            if justMigrated {
-                migration = .completed
-                refreshKey()
-            }
-            if notify { configChanged(reloadEngine || justMigrated) }
+            if issue != SettingsFailure.keychain.message { issue = nil }
+            if notify { configChanged(reloadEngine) }
             return true
         } catch {
             issue = (error as? SettingsFailure ?? .config).message

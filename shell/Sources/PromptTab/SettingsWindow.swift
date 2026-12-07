@@ -41,9 +41,9 @@ final class SettingsWindows {
         model.refreshPlatform()
         let window = settings ?? makeWindow(title: "Settings", size: .init(width: 724, height: 572))
         if settings == nil || page != .general {
-            let view = NSHostingView(rootView: SettingsView(model: model, page: page))
-            view.sizingOptions = []
-            window.contentView = view
+            setContent(SettingsView(model: model, page: page), in: window)
+        } else if !window.isVisible, !model.mainlinePath.isEmpty {
+            model.openMainline(refresh: true)
         }
         settings = window
         show(window)
@@ -55,15 +55,19 @@ final class SettingsWindows {
             return
         }
         let window = makeWindow(title: "Welcome to Prompt Tab", size: .init(width: 602, height: 464))
-        let view = NSHostingView(rootView: GuideView(model: model) { [weak self, weak window] configure in
+        setContent(GuideView(model: model) { [weak self, weak window] configure in
             window?.close()
             if configure { self?.showSettings(.service) }
-        })
-        view.sizingOptions = []
-        window.contentView = view
+        }, in: window)
         guide = window
         if activate { show(window) }
         else { window.orderFrontRegardless() }
+    }
+
+    private func setContent<Content: View>(_ content: Content, in window: NSWindow) {
+        let view = NSHostingView(rootView: content)
+        view.sizingOptions = []
+        window.contentView = view
     }
 
     private func makeWindow(title: String, size: CGSize) -> NSWindow {
@@ -117,8 +121,7 @@ struct SettingsView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 17) {
-                    Text(text(page.title)).font(.system(size: 28, weight: .semibold))
-                        .accessibilityAddTraits(.isHeader)
+                    WindowHeading(text(page.title), size: 28)
                     content
                     if let issue = model.issue {
                         Label(text(issue), systemImage: "exclamationmark.circle")
@@ -153,7 +156,7 @@ struct SettingsView: View {
                 Toggle(text("Pause suggestions"), isOn: Binding(get: { model.paused }, set: model.setPaused))
                 Toggle(text("Use ⌥1, ⌥2 and ⌥3 for suggestions"),
                        isOn: Binding(get: { model.numberShortcuts }, set: model.setNumberShortcuts))
-                Detail(text("Turn this off if your AI app uses the same shortcuts."))
+                Detail(text("With suggestions open, these keys are reserved. This switch controls whether they add a suggestion."))
                 if let status = model.loginStatus {
                     Divider()
                     Toggle(text("Open at login"), isOn: Binding(
@@ -206,41 +209,8 @@ struct SettingsView: View {
 
     private var service: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SettingsCard {
-                Picker(text("Provider"), selection: Binding(get: { model.preset }, set: model.choosePreset)) {
-                    ForEach(ServicePreset.allCases, id: \.self) { preset in Text(text(preset.title)).tag(preset) }
-                }
-                .pickerStyle(.menu)
-                serviceField("Service address (BASE_URL)", placeholder: ServiceFields.defaultBase, field: \.base)
-                serviceField("Brief model", placeholder: "gpt-4o-mini", field: \.brief)
-                serviceField("Continuation model", placeholder: "gpt-4o-mini", field: \.continuation)
-                LabeledContent(text("API key")) {
-                    SecureField(text("Enter your API key"), text: Binding(get: { model.key }, set: model.setKey))
-                        .textFieldStyle(.roundedBorder)
-                        .disabled(model.environment["API_KEY"] != nil)
-                }
-                Detail(text("Your API key is stored in macOS Keychain."))
-            }
-            HStack {
-                Button(text("Test Connection"), action: model.testConnection)
-                    .disabled(model.testing || !model.hasKey)
-                if model.testing {
-                    ProgressView().controlSize(.small)
-                    Detail(text("Testing both models…"))
-                } else if !model.hasKey {
-                    Label(text("Using local suggestions. No internet needed."), systemImage: "bolt.horizontal.circle")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-            }
-            if let result = model.connection {
-                switch result {
-                case .success(let ms):
-                    Label(text.format(result.message, String(ms)), systemImage: "checkmark.circle").foregroundStyle(.green)
-                case .failed(let message, let ms):
-                    Label([text(message), ms.map { text.format("%@ ms", String($0)) }].compactMap { $0 }.joined(separator: "  "),
-                          systemImage: "exclamationmark.circle").foregroundStyle(.orange)
-                }
-            }
+            serviceFields
+            serviceConnection
             if model.usesEnvironment { Detail(text("Environment variables override the matching settings.")) }
             switch model.migration {
             case .none: EmptyView()
@@ -248,6 +218,56 @@ struct SettingsView: View {
                 Detail(text("Your old key moved to Keychain. A copy of the previous settings without the key is in config.before-keychain.json."))
             case .failed:
                 Detail(text(SettingsFailure.migration.message))
+            }
+        }
+    }
+
+    private var serviceFields: some View {
+        SettingsCard {
+            Picker(text("Provider"), selection: Binding(get: { model.preset }, set: model.choosePreset)) {
+                ForEach(ServicePreset.allCases, id: \.self) { preset in Text(text(preset.title)).tag(preset) }
+            }
+            .pickerStyle(.menu)
+            serviceField("Service address (BASE_URL)", placeholder: ServiceFields.defaultBase, field: \.base)
+            serviceField("Brief model", placeholder: "gpt-4o-mini", field: \.brief)
+            serviceField("Continuation model", placeholder: "gpt-4o-mini", field: \.continuation)
+            LabeledContent(text("API key")) {
+                SecureField(text("Enter your API key"), text: Binding(get: { model.keyInput }, set: model.setKey))
+                    .textFieldStyle(.roundedBorder)
+                    .disabled(model.environment["API_KEY"] != nil)
+            }
+            if model.savingKey {
+                HStack {
+                    ProgressView().controlSize(.small)
+                    Detail(text("Saving API key…"))
+                }
+            } else if let status = model.keyReadStatus, status == .waiting {
+                Detail(text(status.messageKey))
+            }
+            Detail(text("Your API key is stored in macOS Keychain."))
+        }
+    }
+
+    @ViewBuilder
+    private var serviceConnection: some View {
+        HStack {
+            Button(text("Test Connection"), action: model.testConnection)
+                .disabled(model.testing || model.savingKey || !model.hasKey)
+            if model.testing {
+                ProgressView().controlSize(.small)
+                Detail(text("Testing both models…"))
+            } else if !model.hasKey {
+                Label(text("Using local suggestions. No internet needed."), systemImage: "bolt.horizontal.circle")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+        }
+        if let result = model.connection {
+            switch result {
+            case .success(let ms):
+                Label(text.format(result.message, String(ms)), systemImage: "checkmark.circle").foregroundStyle(.green)
+            case .failed(let message, let ms):
+                Label([text(message), ms.map { text.format("%@ ms", String($0)) }].compactMap { $0 }.joined(separator: "  "),
+                      systemImage: "exclamationmark.circle").foregroundStyle(.orange)
             }
         }
     }
@@ -261,6 +281,7 @@ struct SettingsView: View {
 
     private var projects: some View {
         VStack(alignment: .leading, spacing: 14) {
+            MainlineSettings(model: model)
             SettingsCard(spacing: 7) {
                 Text(text("Recently recognized")).font(.headline)
                 if model.recent.isEmpty { Detail(text("Switch to a supported AI app in a Git repository to see it here.")) }
@@ -321,6 +342,83 @@ struct SettingsView: View {
     }
 }
 
+private struct MainlineSettings: View {
+    @ObservedObject var model: SettingsModel
+    private var text: AppText { model.text }
+
+    var body: some View {
+        SettingsCard(spacing: 8) {
+            Text(text("Project mainline")).font(.headline).accessibilityAddTraits(.isHeader)
+            Toggle(text("Larger mainline text in suggestions"),
+                   isOn: Binding(get: { model.largeMainlineText }, set: model.setLargeMainlineText))
+            if model.mainlinePaths.isEmpty {
+                Detail(text("Open a project in a supported AI app or add a folder below."))
+            } else {
+                Picker(text("Project"), selection: Binding(get: {
+                    model.mainlinePaths.contains(model.mainlinePath) ? model.mainlinePath : model.mainlinePaths.first ?? ""
+                }, set: model.selectMainline)) {
+                    ForEach(model.mainlinePaths, id: \.self) { path in
+                        Text(path).lineLimit(1).tag(path)
+                    }
+                }
+                .disabled(model.mainlineActivity == .saving)
+                if let draft = model.mainlineDraft { editor(draft) }
+                if let activity = model.mainlineActivity {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Detail(text(activity.rawValue))
+                    }
+                }
+                if let message = model.mainlineMessage {
+                    Detail(text(message))
+                    if model.mainlineDraft == nil {
+                        Button(text("Retry loading mainline")) { model.selectMainline(model.mainlinePath) }
+                    }
+                }
+            }
+        }
+        .onAppear { model.openMainline(refresh: true) }
+        .onChange(of: model.mainlinePaths) { _ in model.openMainline() }
+    }
+
+    private func editor(_ draft: MainlineDraft) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(draft.steps.enumerated()), id: \.element.id) { index, step in
+                let title = text.format("Step %@", String(index + 1))
+                HStack(spacing: 6) {
+                    TextField(title, text: Binding(
+                        get: { model.mainlineDraft?.steps.first { $0.id == step.id }?.label ?? "" },
+                        set: { label in model.editMainline { $0.rename(step.id, to: label) } }))
+                        .textFieldStyle(.roundedBorder)
+                    stepButton("Move step up", symbol: "arrow.up", step: title) {
+                        model.editMainline { $0.move(step.id, by: -1) }
+                    }
+                    .disabled(index == 0)
+                    stepButton("Move step down", symbol: "arrow.down", step: title) {
+                        model.editMainline { $0.move(step.id, by: 1) }
+                    }
+                    .disabled(index == draft.steps.count - 1)
+                    stepButton("Remove step", symbol: "minus.circle", step: title) {
+                        model.editMainline { $0.remove(step.id) }
+                    }
+                }
+            }
+            HStack {
+                Button(text("Add step")) { model.editMainline { $0.add() } }
+                Spacer()
+                Button(text("Save mainline"), action: model.saveMainline)
+            }
+        }
+        .disabled(model.mainlineActivity != nil)
+    }
+
+    private func stepButton(_ key: String, symbol: String, step: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: symbol) }
+            .help(text(key))
+            .accessibilityLabel(Text("\(step), \(text(key))"))
+    }
+}
+
 struct ShortcutOptions: View {
     @ObservedObject var model: SettingsModel
 
@@ -339,13 +437,11 @@ struct ShortcutOptions: View {
             Divider()
             Text(model.text("Shortcut mode")).font(.headline)
             Picker(model.text("Shortcut mode"), selection: Binding(get: { model.shortcut }, set: model.setShortcut)) {
-                Text(model.text("⌥Tab Coexistence")).tag(ShortcutMode.coexist)
-                Text(model.text("Tab Exclusive")).tag(ShortcutMode.exclusive)
+                Text(model.text(ShortcutMode.coexist.labelKey)).tag(ShortcutMode.coexist)
+                Text(model.text(ShortcutMode.exclusive.labelKey)).tag(ShortcutMode.exclusive)
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.radioGroup)
             .labelsHidden()
-            Detail(model.text("⌥Tab inserts a suggestion and leaves Tab available to your AI app."))
-            Detail(model.text("Tab inserts a visible suggestion when the AI input is ready."))
         }
     }
 }
@@ -408,5 +504,24 @@ struct Detail: View {
     init(_ value: String) { self.value = value }
     var body: some View {
         Text(value).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct WindowHeading: View {
+    let title: String
+    var subtitle: String? = nil
+    var size: CGFloat = 27
+
+    init(_ title: String, subtitle: String? = nil, size: CGFloat = 27) {
+        self.title = title
+        self.subtitle = subtitle
+        self.size = size
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(title).font(.system(size: size, weight: .semibold)).accessibilityAddTraits(.isHeader)
+            if let subtitle { Detail(subtitle) }
+        }
     }
 }

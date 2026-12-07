@@ -4,7 +4,9 @@ import XCTest
 @testable import PromptTab
 
 final class SettingsTests: XCTestCase {
-    private final class Keychain: ServiceKeychain {
+    // These fixtures access the fake directly only before starting or after
+    // draining the model's work. The migration tests use it synchronously.
+    private final class Keychain: ServiceKeychain, @unchecked Sendable {
         var values: [String: String] = [:]
         var beforeWrite: () -> Void = {}
         var failWrite = false
@@ -33,6 +35,16 @@ final class SettingsTests: XCTestCase {
     }
 
     @MainActor
+    private func waitForKeychain(_ model: SettingsModel) {
+        let deadline = Date().addingTimeInterval(2)
+        while (model.keyReadStatus == .waiting || model.savingKey), Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.005))
+        }
+        XCTAssertNotEqual(model.keyReadStatus, .waiting)
+        XCTAssertFalse(model.savingKey)
+    }
+
+    @MainActor
     func testSettingsPersistAndKeepExistingConfigFields() throws {
         try withStore { store, keychain in
             try store.change { $0["bunPath"] = "/fixture/bun"; $0["customField"] = ["keep": true] }
@@ -51,7 +63,9 @@ final class SettingsTests: XCTestCase {
             model.addRepository(fixture)
             model.choosePreset(.openRouter)
             model.setKey("fixture-key")
+            waitForKeychain(model)
             let restored = SettingsModel(store: store)
+            waitForKeychain(restored)
             XCTAssertEqual(restored.shortcut, .exclusive)
             XCTAssertTrue(restored.paused)
             XCTAssertFalse(restored.numberShortcuts)
@@ -125,8 +139,10 @@ final class SettingsTests: XCTestCase {
                 XCTAssertEqual(model.fields, ServiceFields(base: base, brief: name, continuation: name))
                 XCTAssertFalse(model.hasKey)
                 model.setKey("key-" + preset.rawValue)
+                waitForKeychain(model)
             }
             model.choosePreset(.deepSeek)
+            waitForKeychain(model)
             XCTAssertEqual(model.key, "key-deepSeek")
             model.setField(\.continuation, to: "different-model")
             XCTAssertEqual(model.fields.brief, "deepseek-flash")
@@ -137,7 +153,10 @@ final class SettingsTests: XCTestCase {
             XCTAssertFalse(model.hasKey)
             model.setKey("different-key")
             model.setKey("")
-            XCTAssertFalse(SettingsModel(store: store).hasKey)
+            waitForKeychain(model)
+            let restored = SettingsModel(store: store)
+            waitForKeychain(restored)
+            XCTAssertFalse(restored.hasKey)
         }
     }
 
@@ -155,6 +174,7 @@ final class SettingsTests: XCTestCase {
         try withStore { store, _ in
             let model = SettingsModel(store: store)
             model.setKey("private-fixture-key")
+            waitForKeychain(model)
             model.setField(\.brief, to: "private-fixture-model")
             model.updatePermissions(.init(accessibility: true, inputMonitoring: false), initial: true)
             XCTAssertFalse(model.restartNeeded)

@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import LocalAuthentication
 import Security
 
 enum ServicePreset: String, CaseIterable {
@@ -25,9 +24,9 @@ enum ServicePreset: String, CaseIterable {
     }
 }
 
-struct ServiceFields: Equatable {
+package struct ServiceFields: Equatable {
     static let defaultBase = "https://api.openai.com/v1"
-    var base = ""
+    package var base = ""
     var brief = ""
     var continuation = ""
 
@@ -56,7 +55,7 @@ extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
-protocol ServiceKeychain {
+package protocol ServiceKeychain: Sendable {
     func read(account: String) throws -> String?
     func write(_ key: String?, account: String) throws
 }
@@ -65,10 +64,9 @@ struct MacServiceKeychain: ServiceKeychain {
     var service = "com.prompttab.app.ai-service"
 
     private func query(_ account: String) -> [String: Any] {
-        let authentication = LAContext()
-        authentication.interactionNotAllowed = true
+        // The background caller lets macOS request access to the login keychain.
         return [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
-                kSecAttrAccount as String: account, kSecUseAuthenticationContext as String: authentication]
+                kSecAttrAccount as String: account]
     }
 
     func read(account: String) throws -> String? {
@@ -98,10 +96,10 @@ struct MacServiceKeychain: ServiceKeychain {
     }
 }
 
-enum SettingsFailure: Error {
+package enum SettingsFailure: Error {
     case config, keychain, invalidAddress, migration
 
-    var message: String {
+    package var message: String {
         switch self {
         case .config: return "Couldn’t save settings. Check access to the Prompt Tab settings folder."
         case .keychain: return "Couldn’t access Keychain. Unlock your login keychain and try again."
@@ -123,10 +121,19 @@ enum MigrationState {
     case none, completed, failed
 }
 
-struct SettingsStore {
+// UserDefaults is thread-safe. File changes share a lock that is released
+// before any Keychain operation, since those calls can wait for user input.
+package struct SettingsStore: @unchecked Sendable {
     let file: URL
     let defaults: UserDefaults
     let keychain: ServiceKeychain
+    private let fileLock = NSLock()
+
+    package init(file: URL, defaults: UserDefaults, keychain: ServiceKeychain) {
+        self.file = file
+        self.defaults = defaults
+        self.keychain = keychain
+    }
 
     static let guideKey = "PromptTab.introductionShown"
     static let migrationNote = "PromptTab.keyMigrationCompleted"
@@ -157,6 +164,11 @@ struct SettingsStore {
         nonmutating set { defaults.set(newValue, forKey: "PromptTab.numberShortcuts") }
     }
 
+    var largeMainlineText: Bool {
+        get { defaults.bool(forKey: "PromptTab.largeMainlineText") }
+        nonmutating set { defaults.set(newValue, forKey: "PromptTab.largeMainlineText") }
+    }
+
     func document() throws -> [String: Any] {
         guard ShellConfig.hasSafeConfigPath(file) else { throw SettingsFailure.config }
         do {
@@ -171,14 +183,18 @@ struct SettingsStore {
         }
     }
 
-    func change(_ edit: (inout [String: Any]) -> Void) throws {
-        var object = try document()
-        if let legacy = object["API_KEY"] as? String, !legacy.trimmed.isEmpty {
-            guard migrate() == .completed else { throw SettingsFailure.migration }
-            object = try document()
+    func change(preservingLegacyKey: Bool = false, _ edit: (inout [String: Any]) -> Void) throws {
+        try fileLock.withLock {
+            var object = try document()
+            let legacy = (object["API_KEY"] as? String)?.trimmed
+            let legacyAccount = legacy?.isEmpty == false ? fields(in: object).account : nil
+            if legacy?.isEmpty == false, !preservingLegacyKey { throw SettingsFailure.migration }
+            if legacy?.isEmpty == true { object.removeValue(forKey: "API_KEY") }
+            edit(&object)
+            // Keep an unmigrated key tied to its original service.
+            if let legacyAccount, fields(in: object).account != legacyAccount { throw SettingsFailure.migration }
+            try Self.save(object, to: file)
         }
-        edit(&object)
-        try Self.save(object, to: file)
     }
 
     func fields(in object: [String: Any]) -> ServiceFields {
@@ -187,31 +203,73 @@ struct SettingsStore {
     }
 
     func migrate() -> MigrationState {
+        migrateCredential().state
+    }
+
+    // Keychain operations here and in writeKey belong on the credential queue.
+    func migrateCredential() -> (state: MigrationState, account: String?, key: String?) {
+        var account: String?
         do {
+            let legacy = try prepareLegacyKey()
+            account = legacy?.account
+            guard let legacy else { return (migrationState, nil, nil) }
+            let key = legacy.value.trimmed
+            let account = legacy.account
+            if try keychain.read(account: account) != key {
+                try keychain.write(key, account: account)
+            }
+            try finishMigration(legacy)
+            return (.completed, account, key)
+        } catch {
+            let state: MigrationState = (try? document()["API_KEY"] as? String) == nil ? migrationState : .failed
+            return (state, account, nil)
+        }
+    }
+
+    var migrationState: MigrationState {
+        defaults.bool(forKey: Self.migrationNote) ? .completed : .none
+    }
+
+    func writeKey(_ key: String?, account: String) throws {
+        // A replacement entered in Settings takes precedence over a legacy key.
+        let legacy = try prepareLegacyKey(for: account)
+        try keychain.write(key, account: account)
+        if let legacy { try finishMigration(legacy) }
+    }
+
+    private struct LegacyKey {
+        let account: String
+        let value: String
+    }
+
+    private func prepareLegacyKey(for account: String? = nil) throws -> LegacyKey? {
+        try fileLock.withLock {
             var object = try document()
-            guard let legacy = object["API_KEY"] as? String else {
-                return defaults.bool(forKey: Self.migrationNote) ? .completed : .none
-            }
-            object.removeValue(forKey: "API_KEY")
-            if legacy.trimmed.isEmpty {
+            guard let value = object.removeValue(forKey: "API_KEY") as? String else { return nil }
+            if value.trimmed.isEmpty {
                 try Self.save(object, to: file)
-                return .none
+                return nil
             }
-            guard let account = fields(in: object).account else { return .failed }
-            // Preserve every other setting. The backup itself must never retain the credential.
+            let configuredAccount = fields(in: object).account
+            if let account, configuredAccount != account { return nil }
+            guard let configuredAccount else { throw SettingsFailure.migration }
             let backup = file.deletingLastPathComponent().appendingPathComponent("config.before-keychain.json")
             if !FileManager.default.fileExists(atPath: backup.path) {
                 try Self.save(object, to: backup)
             }
-            let key = legacy.trimmed
-            if try keychain.read(account: account) != key {
-                try keychain.write(key, account: account)
+            return LegacyKey(account: configuredAccount, value: value)
+        }
+    }
+
+    private func finishMigration(_ legacy: LegacyKey) throws {
+        try fileLock.withLock {
+            var object = try document()
+            guard object["API_KEY"] as? String == legacy.value, fields(in: object).account == legacy.account else {
+                throw SettingsFailure.migration
             }
+            object.removeValue(forKey: "API_KEY")
             try Self.save(object, to: file)
             defaults.set(true, forKey: Self.migrationNote)
-            return .completed
-        } catch {
-            return (try? document()["API_KEY"] as? String) == nil ? .none : .failed
         }
     }
 
