@@ -30,6 +30,24 @@ final class TargetPolicyTests: XCTestCase {
         XCTAssertFalse(DesktopInputPolicy.accepts(TargetPolicy.devin, chain: [.init(role: "AXTextArea", identifier: "prompt")]))
     }
 
+    func testCodexRecognizesTheLocalizedComposerThroughItsAXDOMClasses() {
+        let bundle = TargetPolicy.codex
+        let input = DesktopFocus(
+            role: "AXTextArea", description: "随心输入", domClasses: ["ProseMirror", "ProseMirror-focused"])
+        let composer = DesktopFocus(role: "AXGroup", domClasses: ["ComposerLayoutBody-uBBf1A"])
+        XCTAssertTrue(DesktopInputPolicy.requiresChatFocus(bundle))
+        XCTAssertTrue(DesktopInputPolicy.accepts(bundle, chain: [input, composer]))
+        XCTAssertTrue(DesktopInputPolicy.accepts(bundle, chain: [input]
+            + Array(repeating: DesktopFocus(role: "AXGroup"), count: 9) + [composer]))
+        XCTAssertFalse(DesktopInputPolicy.accepts(bundle, chain: [input]))
+        XCTAssertFalse(DesktopInputPolicy.accepts(bundle, chain: [
+            .init(role: "AXTextArea", subrole: "AXSecureTextField", domClasses: ["ProseMirror"]), composer,
+        ]))
+        XCTAssertFalse(DesktopInputPolicy.accepts(bundle, chain: [
+            .init(role: "AXTextField", subrole: "AXSearchField", domClasses: ["ProseMirror"]), composer,
+        ]))
+    }
+
     func testHarnessRejectsSearchSecureAndUnlabeledFields() {
         for label in [
             "Message or run a task, / commands, @ files or sessions",

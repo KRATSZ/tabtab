@@ -3,14 +3,15 @@ import ApplicationServices
 import Carbon
 import ProcessProbe
 
-enum RepositorySource: String, Codable {
-    case terminal, window, session
+package enum RepositorySource: String, Codable {
+    case terminal, window, session, sessionUnlocated
 
     var title: String {
         switch self {
         case .terminal: return "Terminal working directory"
         case .window: return "Window title or document"
         case .session: return "Session"
+        case .sessionUnlocated: return "Unresolved session, showing workspace"
         }
     }
 }
@@ -40,7 +41,7 @@ package struct ActiveTarget {
     let pid: pid_t
     let window: AXUIElement
     let focus: AXUIElement?
-    let repo: String
+    package let repo: String
     let frame: CGRect
     /// Frame of the focused input element, in AX (top-left origin) coordinates.
     /// Nil when the app does not expose one; the HUD then falls back to the window.
@@ -48,21 +49,18 @@ package struct ActiveTarget {
     let acceptsPaste: Bool
     let secureInput: Bool
     let terminalSession: TTYSession?
-    let repositorySource: RepositorySource
+    package let repositorySource: RepositorySource
+    package let appBundle: String
+    package let windowTitle: String
+    /// Pure session title with the app suffix removed, when the title carries one.
+    package let sessionTitle: String?
+    package let sessionKey: String
 
     package init(
         pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
-        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?, inputFrame: CGRect? = nil
-    ) {
-        self.init(pid: pid, window: window, focus: focus, repo: repo, frame: frame, acceptsPaste: acceptsPaste,
-                  secureInput: secureInput, terminalSession: terminalSession,
-                  repositorySource: terminalSession == nil ? .window : .terminal, inputFrame: inputFrame)
-    }
-
-    init(
-        pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
-        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?, repositorySource: RepositorySource,
-        inputFrame: CGRect? = nil
+        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?, repositorySource: RepositorySource? = nil,
+        inputFrame: CGRect? = nil, appBundle: String = "", windowTitle: String = "", sessionTitle: String? = nil,
+        sessionKey: String? = nil
     ) {
         self.pid = pid
         self.window = window
@@ -73,41 +71,87 @@ package struct ActiveTarget {
         self.acceptsPaste = acceptsPaste
         self.secureInput = secureInput
         self.terminalSession = terminalSession
-        self.repositorySource = repositorySource
+        self.repositorySource = repositorySource ?? (terminalSession == nil ? .window : .terminal)
+        self.appBundle = appBundle
+        self.windowTitle = windowTitle
+        self.sessionTitle = sessionTitle
+        self.sessionKey =
+            sessionKey
+            ?? Self.makeSessionKey(
+                appBundle: appBundle, windowTitle: windowTitle, sessionTitle: sessionTitle,
+                terminalSession: terminalSession, windowIdentifier: Self.windowIdentifier(window))
     }
 
-    func sameSwitch(as other: ActiveTarget) -> Bool {
-        pid == other.pid && repo == other.repo && CFEqual(window, other.window) && terminalSession == other.terminalSession
+    package func projectLabel(_ text: AppText) -> String {
+        let repoName = URL(fileURLWithPath: repo).lastPathComponent
+        if repositorySource == .sessionUnlocated {
+            return "\(text("Session not identified")) · \(repoName)"
+        }
+        guard let sessionTitle, sessionTitle.caseInsensitiveCompare(repoName) != .orderedSame else { return repoName }
+        return "\(sessionTitle) · \(repoName)"
     }
 
-    func sameDestination(as other: ActiveTarget) -> Bool {
+    package var contextSessionKey: String? {
+        guard repositorySource == .sessionUnlocated else { return sessionKey }
+        guard appBundle == TargetPolicy.codex else { return nil }
+        // Keep a live draft scoped to its window and title even when the transcript couldn't be identified.
+        return "\(appBundle)|unresolved-\(pid)-\(Self.windowIdentifier(window))-\(String(windowTitle.hashValue, radix: 16))"
+    }
+
+    /// `bundle|session` — one repo can host many sessions, and one session exists in one app only.
+    package static func makeSessionKey(
+        appBundle: String, windowTitle: String, sessionTitle: String?, terminalSession: TTYSession?,
+        windowIdentifier: String
+    ) -> String {
+        let identity: String
+        if let sessionTitle, !sessionTitle.isEmpty {
+            identity = sessionTitle
+        } else if let terminalSession {
+            identity = terminalSession.fingerprint
+        } else if !windowTitle.isEmpty {
+            identity = windowTitle
+        } else {
+            identity = windowIdentifier
+        }
+        // The key travels to the engine as an opaque string, so it must survive its validation.
+        return sanitizedKeyPart(appBundle) + "|" + sanitizedKeyPart(identity)
+    }
+
+    private static func sanitizedKeyPart(_ value: String) -> String {
+        let controls = CharacterSet.controlCharacters
+        let cleaned = String(String.UnicodeScalarView(value.unicodeScalars.filter { !controls.contains($0) }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return String(cleaned.prefix(DesktopWorkspaces.sessionTitleLimit))
+    }
+
+    /// Windows are compared with `CFEqual`, so `CFHash` gives a stable fallback identity.
+    package static func windowIdentifier(_ window: AXUIElement) -> String {
+        "window-" + String(CFHash(window), radix: 16)
+    }
+
+    package func sameSwitch(as other: ActiveTarget) -> Bool {
+        pid == other.pid && repo == other.repo && sessionKey == other.sessionKey && appBundle == other.appBundle
+            && contextSessionKey == other.contextSessionKey && CFEqual(window, other.window)
+            && terminalSession == other.terminalSession
+    }
+
+    package func sameDestination(as other: ActiveTarget) -> Bool {
         sameSwitch(as: other) && sameFocus(as: other)
+    }
+
+    func precedingDraftText() -> (text: String, selecting: Bool)? {
+        // If the last UTF-16 unit is half of a surrogate pair, ask for both units.
+        textBeforeCursor(utf16Length: 1) ?? textBeforeCursor(utf16Length: 2)
     }
 
     // Terminal AX ranges can refer to scrollback, not the agent's composer.
     func textBeforeCursor(utf16Length: Int) -> (text: String, selecting: Bool)? {
-        guard terminalSession == nil, let focus else { return nil }
-        var raw: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(focus, kAXSelectedTextRangeAttribute as CFString, &raw) == .success,
-            let raw, CFGetTypeID(raw) == AXValueGetTypeID()
-        else { return nil }
-        var range = CFRange()
-        guard AXValueGetValue(raw as! AXValue, .cfRange, &range), range.location >= 0, range.length >= 0 else {
-            return nil
+        guard terminalSession == nil, let focus, let selection = AXRead.selectedRange(focus) else { return nil }
+        if selection.length > 0 { return ("", true) }
+        let length = min(utf16Length, selection.location)
+        return AXRead.text(focus, in: NSRange(location: selection.location - length, length: length)).map {
+            ($0, false)
         }
-        if range.length > 0 { return ("", true) }
-        let length = min(utf16Length, range.location)
-        if length == 0 { return ("", false) }
-        var requested = CFRange(location: range.location - length, length: length)
-        guard let encoded = AXValueCreate(.cfRange, &requested) else { return nil }
-        var text: CFTypeRef?
-        guard
-            AXUIElementCopyParameterizedAttributeValue(
-                focus, kAXStringForRangeParameterizedAttribute as CFString,
-                encoded, &text) == .success,
-            let text = text as? String
-        else { return nil }
-        return (text, false)
     }
 
     private func sameFocus(as other: ActiveTarget) -> Bool {
@@ -116,19 +160,54 @@ package struct ActiveTarget {
     }
 }
 
+/// Hard limits for the optional viewport read: cheap, bounded, and never on the main thread.
+private enum ViewportLimits {
+    static let textLimit = 1200
+    static let refreshInterval: TimeInterval = 1.5
+    static let budget: TimeInterval = 0.5
+    static let messagingTimeout: Float = 0.15
+    static let elementLimit = 24
+    static let pieceLimit = 8
+}
+
+package enum SessionSwitch {
+    package static func isSwitch(from previous: ActiveTarget?, to current: ActiveTarget?) -> Bool {
+        previous?.pid != current?.pid || previous?.repo != current?.repo || previous?.sessionKey != current?.sessionKey
+            || previous?.appBundle != current?.appBundle || previous?.contextSessionKey != current?.contextSessionKey
+    }
+}
+
 @MainActor
-final class ActiveTargetDetector {
+package final class ActiveTargetDetector {
     private var policy: TargetPolicy
     private var configuredRepos: [String]
     private let defaults: UserDefaults
     private var memory: [String: [String]] = [:]
-    private var desktopWorkspaces: [String: (updated: TimeInterval, values: [DesktopWorkspace])] = [:]
+    private struct WorkspaceCacheEntry {
+        let updated: TimeInterval
+        let title: String?
+        let lastSynchronousRefresh: TimeInterval?
+        let values: [DesktopWorkspace]
+    }
+    private var desktopWorkspaces: [String: WorkspaceCacheEntry] = [:]
     private var loadingWorkspaces: Set<String> = []
+    private let workspaceHome: URL
+    private let workspaceClock: () -> TimeInterval
 
-    init(config: ShellConfig, defaults: UserDefaults = .standard) {
+    init(
+        config: ShellConfig, defaults: UserDefaults = .standard,
+        workspaceHome: URL = FileManager.default.homeDirectoryForCurrentUser,
+        workspaceClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
         self.defaults = defaults
+        self.workspaceHome = workspaceHome
+        self.workspaceClock = workspaceClock
         policy = Self.policy(config)
         configuredRepos = config.repositories ?? []
+    }
+
+    package convenience init(workspaceHome: URL, workspaceClock: @escaping () -> TimeInterval) {
+        self.init(config: ShellConfig(), workspaceHome: workspaceHome, workspaceClock: workspaceClock)
     }
 
     private static func policy(_ config: ShellConfig) -> TargetPolicy {
@@ -141,6 +220,16 @@ final class ActiveTargetDetector {
         configuredRepos = config.repositories ?? []
     }
 
+    func summonFailure(bundle: String?, permissionsGranted: Bool, canGuide: Bool) -> SummonFailure {
+        policy.summonFailure(bundle: bundle, permissionsGranted: permissionsGranted, canGuide: canGuide)
+    }
+
+    func focusedWindowFrame(pid: pid_t) -> CGRect? {
+        guard AXIsProcessTrusted() else { return nil }
+        guard let window: AXUIElement = AXRead.attribute(AXRead.application(pid), kAXFocusedWindowAttribute) else { return nil }
+        return elementFrame(window)
+    }
+
     func watchedApplication() -> NSRunningApplication? {
         guard AXIsProcessTrusted(),
             let app = NSWorkspace.shared.frontmostApplication,
@@ -150,61 +239,232 @@ final class ActiveTargetDetector {
         return app
     }
 
-    func current() -> ActiveTarget? {
-        guard let app = watchedApplication(), let bundle = app.bundleIdentifier else { return nil }
-        let root = AXUIElementCreateApplication(app.processIdentifier)
-        AXUIElementSetMessagingTimeout(root, 0.08)
-        guard let window: AXUIElement = attribute(root, kAXFocusedWindowAttribute),
-            let frame = elementFrame(window)
-        else { return nil }
-        let focus: AXUIElement? = attribute(root, kAXFocusedUIElementAttribute)
-        let role: String? = focus.flatMap { attribute($0, kAXRoleAttribute) }
-        // Anchor the HUD to a real text input, not to a web view that fills the window.
-        let textRole = role.map { [kAXTextFieldRole, kAXTextAreaRole, kAXScrollAreaRole].contains($0) } ?? false
-        let inputFrame = textRole ? focus.flatMap { elementFrame($0) }.flatMap {
-            frame.intersects($0) && $0.width >= 80 && $0.height >= 12 ? $0 : nil
-        } : nil
-        let secureInput = IsSecureEventInputEnabled() || isSecureFocus(focus, role: role)
-        let title: String = attribute(window, kAXTitleAttribute) ?? ""
-        let document: String? = attribute(window, kAXDocumentAttribute)
+    private struct ViewportRead: @unchecked Sendable {
+        let pid: pid_t
+        let window: AXUIElement
+        let focus: AXUIElement?
+        let secure: Bool
+        let excludesComposer: Bool
+    }
 
-        if TargetPolicy.terminalBundles.contains(bundle) {
-            let windows: [AXUIElement] = attribute(root, kAXWindowsAttribute) ?? []
-            guard
-                let session = foregroundSession(
-                    pid: app.processIdentifier, bundle: bundle, windowCount: windows.count,
-                    focus: focus, window: window),
-                let cwd = Self.processString(pid_t(session.processGroup), pt_cwd),
-                let repo = Self.repoRoot(cwd),
-                stillForeground(session)
-            else { return nil }
-            remember(repo, for: "terminal")
-            let acceptsPaste = !secureInput && (role == kAXTextAreaRole || role == kAXScrollAreaRole)
-            return ActiveTarget(
-                pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
-                acceptsPaste: acceptsPaste, secureInput: secureInput, terminalSession: session,
-                inputFrame: inputFrame)
+    private var viewportCache: (sessionKey: String, readAt: TimeInterval, value: String?)?
+    private var readingViewport = false
+
+    /// Cached tail of the readable text. A stale entry is refreshed on a background queue so the
+    /// 0.35 s UI tick never waits on another app, and reads happen at most once per 1.5 s per session.
+    func viewportText(for target: ActiveTarget) -> String? {
+        // Terminals expose scrollback, not a conversation; their context comes from the repo itself.
+        guard !target.secureInput, target.terminalSession == nil else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        let sessionKey = target.contextSessionKey ?? target.sessionKey
+        let cached = viewportCache.flatMap { $0.sessionKey == sessionKey ? $0 : nil }
+        guard cached.map({ now - $0.readAt >= ViewportLimits.refreshInterval }) ?? true else { return cached?.value }
+        guard !readingViewport else { return cached?.value }
+        readingViewport = true
+        let request = ViewportRead(
+            pid: target.pid, window: target.window, focus: target.focus, secure: target.secureInput,
+            excludesComposer: DesktopDraft.isTarget(target))
+        DispatchQueue.global(qos: .utility).async {
+            let value = Self.readViewportText(request)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.readingViewport = false
+                self.viewportCache = (sessionKey, ProcessInfo.processInfo.systemUptime, value)
+            }
         }
+        return cached?.value
+    }
 
+    /// Reads the tail of the last text region exposed by the focused window.
+    /// Bounded by element count and a hard wall-clock budget, with a short AX messaging timeout.
+    nonisolated private static func readViewportText(_ request: ViewportRead) -> String? {
+        let limits = ViewportLimits.self
+        guard request.pid > 0, request.pid != getpid(), !request.secure, !IsSecureEventInputEnabled() else {
+            return nil
+        }
+        let budget = AXRead.Budget(deadline: ProcessInfo.processInfo.systemUptime + limits.budget, timeout: limits.messagingTimeout)
+        AXUIElementSetMessagingTimeout(request.window, limits.messagingTimeout)
+        var candidates: [AXUIElement] = []
+        if let focus = request.focus, !request.excludesComposer {
+            AXUIElementSetMessagingTimeout(focus, limits.messagingTimeout)
+            candidates.append(focus)
+        }
+        // One level below the window reaches a chat view's newest message without a deep AX walk.
+        if let children: [AXUIElement] = AXRead.attribute(request.window, kAXChildrenAttribute) {
+            candidates.append(contentsOf: children.prefix(limits.elementLimit))
+        }
+        if request.excludesComposer {
+            guard let focus = request.focus,
+                let chain = composerChain(from: focus, to: request.window, budget: budget)
+            else { return nil }
+            candidates = DesktopDraft.excludingComposer(from: candidates, chain: chain, equal: CFEqual)
+        }
+        var pieces: [String] = []
+        for element in candidates {
+            guard budget.prepare(element) else { break }
+            if let piece = viewportPiece(element) { pieces.append(piece) }
+        }
+        guard !pieces.isEmpty else { return nil }
+        let joined = pieces.suffix(limits.pieceLimit).joined(separator: "\n")
+        return String(joined.suffix(limits.textLimit))
+    }
+
+    nonisolated private static func viewportPiece(_ element: AXUIElement) -> String? {
+        guard let role: String = AXRead.attribute(element, kAXRoleAttribute),
+            [kAXTextAreaRole, kAXTextFieldRole, kAXStaticTextRole].contains(role),
+            (AXRead.attribute(element, kAXSubroleAttribute) as String?) != kAXSecureTextFieldSubrole,
+            let value: String = AXRead.attribute(element, kAXValueAttribute), !value.isEmpty
+        else { return nil }
+        let controls = CharacterSet.controlCharacters
+        let sanitized = String(String.UnicodeScalarView(value.unicodeScalars.filter {
+            !controls.contains($0) || $0.value == 0x0A || $0.value == 0x09
+        }))
+        let trimmed = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    /// Exclude aggregate text exposed by the composer's ancestor in the window's first level.
+    nonisolated private static func composerChain(
+        from focus: AXUIElement, to window: AXUIElement, budget: AXRead.Budget
+    ) -> [AXUIElement]? {
+        var chain = [focus]
+        var element = focus
+        for _ in 0..<ViewportLimits.elementLimit {
+            guard budget.prepare(element),
+                let parent: AXUIElement = AXRead.attribute(element, kAXParentAttribute) else { return nil }
+            if CFEqual(parent, window) { return chain }
+            chain.append(parent)
+            element = parent
+        }
+        return nil
+    }
+
+    private struct DraftRead: @unchecked Sendable {
+        let pid: pid_t
+        let focus: AXUIElement
+    }
+
+    func readDraft(for target: ActiveTarget, completion: @escaping @MainActor (String?, TimeInterval) -> Void) {
+        guard DesktopDraft.isTarget(target), let focus = target.focus
+        else { completion(nil, ProcessInfo.processInfo.systemUptime); return }
+        // Destination detection has already identified this element as a chat input.
+        let request = DraftRead(pid: target.pid, focus: focus)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let sampledAt = ProcessInfo.processInfo.systemUptime
+            let text = Self.readDraft(request, startedAt: sampledAt)
+            DispatchQueue.main.async { completion(text, sampledAt) }
+        }
+    }
+
+    nonisolated private static func readDraft(_ request: DraftRead, startedAt: TimeInterval) -> String? {
+        func isForeground() -> Bool {
+            DesktopDraft.isForeground(pid: request.pid,
+                frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
+                secureEventInput: IsSecureEventInputEnabled())
+        }
+        let budget = AXRead.Budget(deadline: startedAt + DesktopDraft.timeLimit, timeout: DesktopDraft.messagingTimeout)
+        func canRead() -> Bool { budget.hasTime && isForeground() }
+        func isFocused(_ element: AXUIElement) -> Bool {
+            canRead() && (AXRead.attribute(element, kAXFocusedAttribute) as Bool?) == true
+        }
+        let text = DesktopDraft.read(
+            composer: request.focus, elementLimit: DesktopDraft.elementLimit, hasTime: canRead, isFocused: isFocused,
+            attribute: { element, attribute in
+                guard canRead(), budget.prepare(element) else { return nil }
+                switch attribute {
+                case .value: return AXRead.attribute(element, kAXValueAttribute)
+                case .placeholder: return AXRead.attribute(element, kAXPlaceholderValueAttribute)
+                case .role: return AXRead.attribute(element, kAXRoleAttribute)
+                }
+            }, children: { element, limit in
+                canRead() ? budget.children(of: element, limit: limit) : nil
+            }, isPlaceholder: { element in
+                guard canRead() else { return false }
+                return DesktopDraft.hasPlaceholderClass(AXRead.attribute(element, "AXDOMClassList") ?? [])
+            })
+        guard let text, isFocused(request.focus), canRead() else { return nil }
+        return text
+    }
+
+    func current() -> ActiveTarget? {
+        current(in: watchedApplication())
+    }
+
+    func current(in app: NSRunningApplication?) -> ActiveTarget? {
+        guard let app, let bundle = app.bundleIdentifier else { return nil }
+        return current(in: app, bundle: bundle)
+    }
+
+    private struct Destination {
+        let repo: String
+        let source: RepositorySource
+        let acceptsPaste: Bool
+        var terminalSession: TTYSession?
+    }
+
+    private func current(in app: NSRunningApplication, bundle: String) -> ActiveTarget? {
+        let pid = app.processIdentifier
+        let root = AXRead.application(pid)
+        let codex = bundle == TargetPolicy.codex
+        guard let window: AXUIElement = AXRead.attribute(root, kAXFocusedWindowAttribute) else { return nil }
+        if codex { AXUIElementSetMessagingTimeout(window, 0.08) }
+        guard let frame = elementFrame(window) else { return nil }
+        let focus: AXUIElement? = AXRead.attribute(root, kAXFocusedUIElementAttribute)
+        if codex, let focus { AXUIElementSetMessagingTimeout(focus, 0.08) }
+        let role: String? = focus.flatMap { AXRead.attribute($0, kAXRoleAttribute) }
+        let inputFrame = inputFrame(focus, role: role, within: frame)
+        let secure = IsSecureEventInputEnabled() || isSecureFocus(focus, role: role)
+        let title: String = AXRead.attribute(window, kAXTitleAttribute) ?? ""
+        let document: String? = AXRead.attribute(window, kAXDocumentAttribute)
+        let terminal = TargetPolicy.terminalBundles.contains(bundle)
+        let destination = terminal
+            ? terminalDestination(pid: pid, bundle: bundle, root: root, focus: focus, window: window, role: role, secure: secure)
+            : desktopDestination(bundle: bundle, document: document, title: title,
+                                 focus: focus, window: window, role: role, secure: secure)
+        guard let destination else { return nil }
+        return ActiveTarget(
+            pid: pid, window: window, focus: focus, repo: destination.repo, frame: frame,
+            acceptsPaste: destination.acceptsPaste, secureInput: secure, terminalSession: destination.terminalSession,
+            repositorySource: destination.source, inputFrame: inputFrame, appBundle: bundle, windowTitle: title,
+            sessionTitle: terminal ? nil : DesktopWorkspaces.sessionTitle(windowTitle: title, bundle: bundle))
+    }
+
+    private func inputFrame(_ focus: AXUIElement?, role: String?, within window: CGRect) -> CGRect? {
+        guard let role, [kAXTextFieldRole, kAXTextAreaRole, kAXScrollAreaRole].contains(role),
+            let focus, let frame = elementFrame(focus),
+            window.intersects(frame), frame.width >= 80, frame.height >= 12 else { return nil }
+        return frame
+    }
+
+    private func desktopDestination(
+        bundle: String, document: String?, title: String, focus: AXUIElement?, window: AXUIElement,
+        role: String?, secure: Bool
+    ) -> Destination? {
         let chatOnly = DesktopInputPolicy.requiresChatFocus(bundle)
         guard policy.kind(bundle: bundle, foregroundCommand: nil) == .desktop,
-            !chatOnly || (!secureInput && isAIInput(bundle, focus: focus, role: role, window: window)),
+            !chatOnly || (!secure && isAIInput(bundle, focus: focus, role: role, window: window)),
             let (repo, source) = desktopRepo(document: document, title: title, bundle: bundle)
         else { return nil }
         if !chatOnly { remember(repo, for: bundle) }
-        return ActiveTarget(
-            pid: app.processIdentifier, window: window, focus: focus, repo: repo, frame: frame,
-            acceptsPaste: !secureInput && (chatOnly || isAIInput(bundle, focus: focus, role: role, window: window)),
-            secureInput: secureInput, terminalSession: nil, repositorySource: source, inputFrame: inputFrame)
+        let acceptsPaste = !secure && (chatOnly || isAIInput(bundle, focus: focus, role: role, window: window))
+        return Destination(repo: repo, source: source, acceptsPaste: acceptsPaste)
     }
 
-    private func foregroundSession(
-        pid: pid_t, bundle: String, windowCount: Int, focus: AXUIElement?, window: AXUIElement
-    ) -> TTYSession? {
-        // An explicit AX TTY wins. Otherwise a single window and single descendant TTY are required.
-        let focused = focusedTTY(focus, window: window) ?? focusedTTY(window, window: window)
-        return Self.foregroundSession(hostPID: pid, bundle: bundle, windowCount: windowCount,
-                                      focusedTTY: focused, policy: policy)
+    private func terminalDestination(
+        pid: pid_t, bundle: String, root: AXUIElement, focus: AXUIElement?, window: AXUIElement,
+        role: String?, secure: Bool
+    ) -> Destination? {
+        let windows: [AXUIElement] = AXRead.attribute(root, kAXWindowsAttribute) ?? []
+        // Without an explicit TTY, selecting a session requires a single window and descendant TTY.
+        let tty = focusedTTY(focus, window: window) ?? focusedTTY(window, window: window)
+        guard let session = Self.foregroundSession(
+                hostPID: pid, bundle: bundle, windowCount: windows.count, focusedTTY: tty, policy: policy),
+            let cwd = Self.processString(pid_t(session.processGroup), pt_cwd),
+            let repo = Self.repoRoot(cwd), stillForeground(session)
+        else { return nil }
+        remember(repo, for: "terminal")
+        let acceptsPaste = !secure && (role == kAXTextAreaRole || role == kAXScrollAreaRole)
+        return Destination(repo: repo, source: .terminal, acceptsPaste: acceptsPaste, terminalSession: session)
     }
 
     static func foregroundSession(
@@ -243,13 +503,13 @@ final class ActiveTargetDetector {
         for _ in 0..<10 {
             guard let current = cursor else { break }
             for key in [kAXDocumentAttribute, kAXIdentifierAttribute] {
-                guard let value: String = attribute(current, key) else { continue }
+                guard let value: String = AXRead.attribute(current, key) else { continue }
                 let path = URL(string: value).flatMap { $0.isFileURL ? $0.path : nil } ?? value
                 let device = path.withCString(pt_tty_device)
                 if device != 0 { return device }
             }
             if CFEqual(current, window) { break }
-            cursor = attribute(current, kAXParentAttribute)
+            cursor = AXRead.attribute(current, kAXParentAttribute)
         }
         return nil
     }
@@ -276,26 +536,55 @@ final class ActiveTargetDetector {
         }
     }
 
-    private func desktopRepo(document: String?, title: String, bundle: String) -> (String, RepositorySource)? {
+    private func cachedDesktopWorkspaces(for bundle: String, title: String? = nil) -> [DesktopWorkspace]? {
+        let cached = desktopWorkspaces[bundle]
+        let now = workspaceClock()
+        if let title, title != cached?.title, now - (cached?.lastSynchronousRefresh ?? -.infinity) >= 1 {
+            let values = DesktopWorkspaces.read(bundle: bundle, home: workspaceHome)
+            desktopWorkspaces[bundle] = WorkspaceCacheEntry(
+                updated: workspaceClock(), title: title, lastSynchronousRefresh: now, values: values)
+            return values
+        }
+        if (cached == nil || now - (cached?.updated ?? 0) > 5), loadingWorkspaces.insert(bundle).inserted {
+            let home = workspaceHome
+            DispatchQueue.global(qos: .utility).async {
+                let values = DesktopWorkspaces.read(bundle: bundle, home: home)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.loadingWorkspaces.remove(bundle)
+                    // A synchronous refresh for a different title can finish while this read is in flight.
+                    guard self.desktopWorkspaces[bundle]?.lastSynchronousRefresh == cached?.lastSynchronousRefresh
+                    else { return }
+                    self.desktopWorkspaces[bundle] = WorkspaceCacheEntry(
+                        updated: self.workspaceClock(), title: cached?.title,
+                        lastSynchronousRefresh: cached?.lastSynchronousRefresh, values: values)
+                }
+            }
+        }
+        return cached?.values
+    }
+
+    package func desktopRepo(
+        document: String?, title: String, bundle: String
+    ) -> (repo: String, repositorySource: RepositorySource)? {
         if DesktopInputPolicy.requiresChatFocus(bundle) {
             if let direct = DesktopWorkspaces.directRepo(document: document, title: title, bundle: bundle) {
                 return (direct, .window)
             }
-            let cached = desktopWorkspaces[bundle]
-            let now = ProcessInfo.processInfo.systemUptime
-            if (cached == nil || now - (cached?.updated ?? 0) > 5), loadingWorkspaces.insert(bundle).inserted {
-                let home = FileManager.default.homeDirectoryForCurrentUser
-                DispatchQueue.global(qos: .utility).async {
-                    let values = DesktopWorkspaces.read(bundle: bundle, home: home)
-                    DispatchQueue.main.async { [weak self] in
-                        self?.desktopWorkspaces[bundle] = (ProcessInfo.processInfo.systemUptime, values)
-                        self?.loadingWorkspaces.remove(bundle)
-                    }
+            if bundle == TargetPolicy.codex {
+                let sessions = cachedDesktopWorkspaces(for: bundle, title: title) ?? []
+                if let match = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions, bundle: bundle) {
+                    return (match, .window)
                 }
+                if DesktopWorkspaces.sessionTitle(windowTitle: title, bundle: bundle) != nil,
+                    let match = DesktopWorkspaces.matchingRepo(
+                        title: title, candidates: DesktopWorkspaces.configured(configuredRepos)) {
+                    return (match, .window)
+                }
+                return sessions.first.map { ($0.repo, .sessionUnlocated) }
             }
-            guard let cached else { return nil }
+            guard let sessions = cachedDesktopWorkspaces(for: bundle, title: title) else { return nil }
             let configured = DesktopWorkspaces.configured(configuredRepos)
-            let sessions = cached.values
             guard let match = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions + configured, bundle: bundle)
             else { return nil }
             let source: RepositorySource = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions, bundle: bundle) == match
@@ -343,8 +632,8 @@ final class ActiveTargetDetector {
     private func isSecureFocus(_ focus: AXUIElement?, role: String?) -> Bool {
         guard let focus, let role else { return true }
         if role == kAXSecureTextFieldSubrole { return true }
-        var value: CFTypeRef?
-        switch AXUIElementCopyAttributeValue(focus, kAXSubroleAttribute as CFString, &value) {
+        let (status, value) = AXRead.read(focus, kAXSubroleAttribute)
+        switch status {
         case .success:
             guard let subrole = value as? String else { return true }
             return subrole == kAXSecureTextFieldSubrole
@@ -356,34 +645,36 @@ final class ActiveTargetDetector {
     private func isAIInput(_ bundle: String, focus: AXUIElement?, role: String?, window: AXUIElement) -> Bool {
         guard let focus, let role, [kAXTextFieldRole, kAXTextAreaRole].contains(role) else { return false }
         let strict = DesktopInputPolicy.requiresChatFocus(bundle)
+        let codex = bundle == TargetPolicy.codex
         var cursor: AXUIElement? = focus
-        var remaining = 8
+        var remaining = codex ? 12 : 8
         let chain = AnySequence<DesktopFocus> {
-            AnyIterator { [self] in
+            AnyIterator {
                 guard remaining > 0, let element = cursor, !CFEqual(element, window) else { return nil }
                 remaining -= 1
-                cursor = attribute(element, kAXParentAttribute)
+                if codex { AXUIElementSetMessagingTimeout(element, 0.08) }
+                cursor = AXRead.attribute(element, kAXParentAttribute)
+                let isFocus = CFEqual(element, focus)
+                let elementRole: String? = isFocus ? role : (strict ? AXRead.attribute(element, kAXRoleAttribute) : nil)
+                if codex {
+                    return DesktopFocus(
+                        role: elementRole, subrole: isFocus ? AXRead.attribute(element, kAXSubroleAttribute) : nil,
+                        domClasses: AXRead.attribute(element, "AXDOMClassList") ?? [])
+                }
                 return DesktopFocus(
-                    role: CFEqual(element, focus) ? role : (strict ? attribute(element, kAXRoleAttribute) : nil),
-                    subrole: strict ? attribute(element, kAXSubroleAttribute) : nil,
-                    identifier: attribute(element, kAXIdentifierAttribute),
-                    description: attribute(element, kAXDescriptionAttribute),
-                    placeholder: attribute(element, "AXPlaceholderValue"),
-                    title: attribute(element, kAXTitleAttribute))
+                    role: elementRole, subrole: strict ? AXRead.attribute(element, kAXSubroleAttribute) : nil,
+                    identifier: AXRead.attribute(element, kAXIdentifierAttribute),
+                    description: AXRead.attribute(element, kAXDescriptionAttribute),
+                    placeholder: AXRead.attribute(element, kAXPlaceholderValueAttribute),
+                    title: AXRead.attribute(element, kAXTitleAttribute))
             }
         }
         return DesktopInputPolicy.accepts(bundle, chain: chain)
     }
 
-    private func attribute<T>(_ element: AXUIElement, _ key: String) -> T? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
-        return value as? T
-    }
-
     private func elementFrame(_ element: AXUIElement) -> CGRect? {
-        guard let position: CFTypeRef = attribute(element, kAXPositionAttribute),
-            let size: CFTypeRef = attribute(element, kAXSizeAttribute),
+        guard let position: CFTypeRef = AXRead.attribute(element, kAXPositionAttribute),
+            let size: CFTypeRef = AXRead.attribute(element, kAXSizeAttribute),
             CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()
         else { return nil }
         var point = CGPoint.zero

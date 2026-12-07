@@ -1,14 +1,20 @@
 import Darwin
 import Foundation
+import SQLite3
 
-struct DesktopWorkspace: Sendable {
-    let repo: String
+package struct DesktopWorkspace: Sendable {
+    package let repo: String
     let names: Set<String>
-    var sessionTitles: Set<String> = []
+    package internal(set) var sessionTitles: Set<String> = []
 }
 
-enum DesktopWorkspaces {
+package enum DesktopWorkspaces {
     private static let metadataLimit = 256 * 1024
+    private static let systemRoots: Set<String> = [
+        "/", "/Applications", "/Library", "/Network", "/System", "/Users", "/Volumes",
+        "/bin", "/cores", "/dev", "/etc", "/opt", "/private", "/sbin", "/tmp", "/usr", "/var",
+        "/private/etc", "/private/tmp", "/private/var", "/private/var/folders", "/private/var/tmp",
+    ]
 
     static func directRepo(document: String?, title: String, bundle: String? = nil) -> String? {
         let titles = isHarnessSessionWindow(title, bundle: bundle) ? [] : [title] + titleParts(title)
@@ -22,11 +28,27 @@ enum DesktopWorkspaces {
         return nil
     }
 
-    static func matchingRepo(title: String, candidates: [DesktopWorkspace], bundle: String? = nil) -> String? {
+    package static func matchingRepo(title: String, candidates: [DesktopWorkspace], bundle: String? = nil) -> String? {
         let matches: [DesktopWorkspace]
         if isHarnessSessionWindow(title, bundle: bundle) {
             let session = String(title.dropLast(harnessTitleSuffix.count))
             matches = candidates.filter { $0.sessionTitles.contains(session) }
+        } else if let bundle, isCodexBundle(bundle) {
+            guard let session = sessionTitle(windowTitle: title, bundle: bundle) else { return nil }
+            let name = normalizedName(session)
+            let exact = candidates.filter { $0.sessionTitles.contains { normalizedName($0) == name } }
+            if !exact.isEmpty {
+                matches = exact
+            } else {
+                let title = normalizedTitle(session)
+                guard !title.isEmpty else { return nil }
+                matches = candidates.filter { workspace in
+                    workspace.sessionTitles.contains { session in
+                        let candidate = normalizedTitle(session)
+                        return !candidate.isEmpty && (title.contains(candidate) || candidate.contains(title))
+                    }
+                }
+            }
         } else {
             let names = Set(([title] + titleParts(title)).map(normalizedName))
             matches = candidates.filter { !$0.names.isDisjoint(with: names) }
@@ -35,18 +57,79 @@ enum DesktopWorkspaces {
         return repos.count == 1 ? repos.first : nil
     }
 
+    private static func isCodexBundle(_ bundle: String) -> Bool {
+        bundle == TargetPolicy.codex || bundle == "com.openai.chat"
+    }
+
     private static let harnessTitleSuffix = " — DeepSeek Harness"
 
     private static func isHarnessSessionWindow(_ title: String, bundle: String?) -> Bool {
         bundle == TargetPolicy.deepSeekHarness && title.hasSuffix(harnessTitleSuffix)
     }
 
-    static func configured(_ paths: [String]) -> [DesktopWorkspace] {
-        paths.compactMap { candidate(path: NSString(string: $0).expandingTildeInPath) }
+    /// App names that carry no session meaning on their own.
+    private static let appNames: Set<String> = [
+        "codex", "chatgpt", "openai", "cursor", "devin", "windsurf", "deepseek", "deepseek harness",
+        "claude", "claude code", "terminal", "iterm2", "ghostty", "wezterm", "warp", "prompt tab",
+    ]
+
+    /// Extracts the pure session title from a window title, or nil when the title is only an app name.
+    ///
+    /// DeepSeek Harness titles read `<session> — DeepSeek Harness`; other apps often append their own
+    /// name after an em dash or a hyphen. Plain app names are not sessions.
+    package static func sessionTitle(windowTitle: String, bundle: String) -> String? {
+        let trimmed = windowTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if isHarnessSessionWindow(trimmed, bundle: bundle) {
+            let session = String(trimmed.dropLast(harnessTitleSuffix.count))
+            guard let sanitized = sanitizedSessionTitle(session), !isAppName(sanitized) else { return nil }
+            return sanitized
+        }
+        var value = trimmed
+        // Remove at most two trailing app-name segments, for titles such as `Task — repo - Codex`.
+        for _ in 0..<2 {
+            guard let split = trailingAppNameSplit(value) else { break }
+            value = split
+        }
+        guard let session = sanitizedSessionTitle(value), !isAppName(session) else { return nil }
+        return session
     }
 
-    static func read(bundle: String, home: URL) -> [DesktopWorkspace] {
+    /// Session titles travel to the engine, which rejects control characters and very long values.
+    package static func sanitizedSessionTitle(_ value: String) -> String? {
+        let controls = CharacterSet.controlCharacters
+        let cleaned = String(String.UnicodeScalarView(value.unicodeScalars.filter { !controls.contains($0) }))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return nil }
+        return String(cleaned.prefix(sessionTitleLimit))
+    }
+
+    package static let sessionTitleLimit = 180
+
+
+    private static func isAppName(_ value: String) -> Bool {
+        appNames.contains(value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    private static func trailingAppNameSplit(_ value: String) -> String? {
+        for separator in [" — ", " - "] {
+            guard let range = value.range(of: separator, options: .backwards) else { continue }
+            let tail = String(value[range.upperBound...])
+            guard isAppName(tail) else { continue }
+            return String(value[..<range.lowerBound])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return nil
+    }
+
+    static func configured(_ paths: [String]) -> [DesktopWorkspace] {
+        let broad = broadPaths(home: nil)
+        return paths.compactMap { candidate(path: NSString(string: $0).expandingTildeInPath, broad: broad) }
+    }
+
+    package static func read(bundle: String, home: URL) -> [DesktopWorkspace] {
         let root = home.resolvingSymlinksInPath().standardizedFileURL
+        if isCodexBundle(bundle) { return codex(root) }
         if bundle == TargetPolicy.devin { return devin(root) }
         if bundle == TargetPolicy.deepSeekHarness { return deepSeek(root) }
         return []
@@ -61,6 +144,12 @@ enum DesktopWorkspaces {
         name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 
+    private static func normalizedTitle(_ title: String) -> String {
+        let ignored = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters).union(.symbols)
+        let folded = title.precomposedStringWithCompatibilityMapping.lowercased()
+        return String(String.UnicodeScalarView(folded.unicodeScalars.filter { !ignored.contains($0) }))
+    }
+
     private static func localPath(_ value: String?) -> String? {
         guard let value, !value.utf8.contains(0) else { return nil }
         if value.hasPrefix("/") { return value }
@@ -69,13 +158,110 @@ enum DesktopWorkspaces {
         return url.path
     }
 
-    private static func candidate(path: String, alias: String? = nil) -> DesktopWorkspace? {
-        guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path),
-            let repo = ActiveTargetDetector.repoRoot(path)
+    /// Directories that are never a repository: filesystem roots, temp roots, and the user's home itself.
+    ///
+    /// Codex threads and DeepSeek Harness sessions both land in `/` or `/private/tmp` when a test run
+    /// forgets to set a working directory, so both paths share one rule.
+    private static func broadPaths(home: URL?) -> Set<String> {
+        let resolvedHome = (home ?? FileManager.default.homeDirectoryForCurrentUser)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        let temporaryRoot = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path
+        return Set(systemRoots.union([resolvedHome, temporaryRoot]).map { $0.lowercased() })
+    }
+
+    /// One directory as a repository path. A missing `.git` is normal — the directory is its own
+    /// repository — but broad directories are refused so the HUD never names `/private/tmp` or `~`.
+    private static func normalizedRepo(_ path: String, broad: Set<String>) -> String? {
+        guard path.hasPrefix("/"), !path.utf8.contains(0) else { return nil }
+        var isDirectory = ObjCBool(false)
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue
         else { return nil }
+        let resolved = URL(fileURLWithPath: path, isDirectory: true)
+            .resolvingSymlinksInPath().standardizedFileURL.path
+        guard !broad.contains(resolved.lowercased()) else { return nil }
+        let repo = ActiveTargetDetector.repoRoot(resolved) ?? resolved
+        guard !broad.contains(repo.lowercased()) else { return nil }
+        return repo
+    }
+
+    private static func candidate(path: String, alias: String? = nil, broad: Set<String>) -> DesktopWorkspace? {
+        guard let repo = normalizedRepo(path, broad: broad) else { return nil }
+        return workspace(repo: repo, path: URL(fileURLWithPath: path).standardizedFileURL.path, alias: alias)
+    }
+
+    private static func workspace(repo: String, path: String, alias: String? = nil) -> DesktopWorkspace {
         let names = [URL(fileURLWithPath: repo).lastPathComponent, URL(fileURLWithPath: path).lastPathComponent]
             + [alias].compactMap { $0 }
         return DesktopWorkspace(repo: repo, names: Set(names.map(normalizedName).filter { !$0.isEmpty }))
+    }
+
+    private static func codex(_ home: URL) -> [DesktopWorkspace] {
+        let url = home.appendingPathComponent(".codex/state_5.sqlite")
+        guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { return [] }
+        var database: OpaquePointer?
+        let opened = sqlite3_open_v2(url.path, &database, SQLITE_OPEN_READONLY, nil)
+        defer { sqlite3_close(database) }
+        guard opened == SQLITE_OK, let database else { return [] }
+        sqlite3_busy_timeout(database, 50)
+        let columns = codexThreadColumns(database)
+        guard columns.contains("cwd") else { return [] }
+
+        // Codex tracks user-facing activity separately from background updates in newer state databases.
+        let timestamps = [
+            ("recency_at_ms", "NULLIF(recency_at_ms, 0)"),
+            ("recency_at", "NULLIF(recency_at, 0) * 1000"),
+            ("updated_at_ms", "updated_at_ms"),
+            ("updated_at", "updated_at * 1000"),
+        ].compactMap { columns.contains($0.0) ? $0.1 : nil }
+        guard !timestamps.isEmpty else { return [] }
+        let activity = timestamps.count == 1 ? timestamps[0] : "COALESCE(\(timestamps.joined(separator: ", ")))"
+        var filters: [String] = []
+        if columns.contains("archived") { filters.append("archived = 0") }
+        if columns.contains("attached_thread_parent_id") { filters.append("attached_thread_parent_id IS NULL") }
+        if columns.contains("source") {
+            filters.append(#"source NOT IN ('exec', 'subagent') AND source NOT LIKE '{"subagent":%'"#)
+        }
+        let whereClause = filters.isEmpty ? "" : " WHERE " + filters.joined(separator: " AND ")
+        let tieBreaker = columns.contains("id") ? ", id DESC" : ""
+        let hasName = columns.contains("name")
+        let nameColumn = hasName ? "name" : "NULL"
+        let limit = hasName ? 200 : 1
+        let sql = "SELECT cwd, \(nameColumn) FROM threads\(whereClause) ORDER BY \(activity) DESC\(tieBreaker) LIMIT \(limit)"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(statement) }
+
+        let broad = broadPaths(home: home)
+        var workspaces: [DesktopWorkspace] = []
+        var seenTitles: [String: Set<String>] = [:]
+        while sqlite3_step(statement) == SQLITE_ROW {
+            guard let path = columnText(statement, 0), let repo = normalizedRepo(path, broad: broad) else { continue }
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            let title = columnText(statement, 1)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard seenTitles[repo, default: []].insert(title).inserted else { continue }
+            var value = workspace(repo: repo, path: directory.standardizedFileURL.path)
+            if !title.isEmpty { value.sessionTitles.insert(title) }
+            workspaces.append(value)
+        }
+        return workspaces
+    }
+
+    private static func columnText(_ statement: OpaquePointer?, _ index: Int32) -> String? {
+        guard let text = sqlite3_column_text(statement, index) else { return nil }
+        let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(statement, index)))
+        return String(bytes: bytes, encoding: .utf8)
+    }
+
+    private static func codexThreadColumns(_ database: OpaquePointer) -> Set<String> {
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(database, "PRAGMA table_info(threads)", -1, &statement, nil) == SQLITE_OK
+        else { return [] }
+        defer { sqlite3_finalize(statement) }
+        var columns: Set<String> = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            if let name = sqlite3_column_text(statement, 1) { columns.insert(String(cString: name)) }
+        }
+        return columns
     }
 
     private static func devin(_ home: URL) -> [DesktopWorkspace] {
@@ -83,10 +269,11 @@ enum DesktopWorkspaces {
         let storage = root.appendingPathComponent("User/workspaceStorage", isDirectory: true)
         let generated = root.appendingPathComponent("Workspaces", isDirectory: true)
         let stop = ProcessInfo.processInfo.systemUptime + 0.25
+        let broad = broadPaths(home: home)
 
         func workspace(_ metadata: [String: Any]) -> [DesktopWorkspace] {
             if let folder = localPath((metadata["folder"] ?? metadata["folderUri"]) as? String) {
-                return [candidate(path: folder)].compactMap { $0 }
+                return [candidate(path: folder, broad: broad)].compactMap { $0 }
             }
             guard let path = localPath((metadata["workspace"] ?? metadata["configURIPath"] ?? metadata["workspaceUri"]) as? String)
             else { return [] }
@@ -98,7 +285,7 @@ enum DesktopWorkspaces {
                     guard !value.utf8.contains(0) else { return nil }
                     return URL(fileURLWithPath: value, relativeTo: url.deletingLastPathComponent()).standardizedFileURL.path
                 } ?? localPath(folder["uri"] as? String)
-                return path.flatMap { candidate(path: $0, alias: folder["name"] as? String) }
+                return path.flatMap { candidate(path: $0, alias: folder["name"] as? String, broad: broad) }
             }
         }
 
@@ -133,41 +320,45 @@ enum DesktopWorkspaces {
             .appendingPathComponent("storages", isDirectory: true)
         let metadata = readJSON(storage.appendingPathComponent("workspace.json"), under: home)
         let tables = metadata["tables"] as? [String: Any] ?? [:]
-        let workspaces = tables["workspaces"] as? [String: Any] ?? [:]
-        guard workspaces.count <= 256 else { return [] }
+        let records = tables["workspaces"] as? [String: Any] ?? [:]
+        guard records.count <= 256 else { return [] }
+        let broad = broadPaths(home: home)
         var candidates: [String: DesktopWorkspace] = [:]
-        var owners: [String: Set<String>] = [:]
-        for (key, value) in workspaces {
-            guard let record = value as? [String: Any] else { continue }
-            if let path = localPath(record["path"] as? String) {
-                candidates[key] = candidate(path: path, alias: record["title"] as? String)
-            }
-            for id in record["sessionIds"] as? [String] ?? [] {
-                owners[id, default: []].insert(key)
-            }
+        for (key, value) in records {
+            guard let record = value as? [String: Any], let path = localPath(record["path"] as? String),
+                let workspace = candidate(path: path, alias: record["title"] as? String, broad: broad)
+            else { continue }
+            candidates[key] = workspace
         }
-        if !candidates.isEmpty && !owners.isEmpty {
-            for (title, key) in harnessSessionMatches(storage: storage, home: home, owners: owners, candidates: candidates) {
-                candidates[key]?.sessionTitles.insert(title)
-            }
+        guard !candidates.isEmpty else { return [] }
+        // `sessionIds` membership cannot be trusted: the app rewrites it, and most sessions never show
+        // up in any workspace. A session's own working directory is the dependable link, so titles are
+        // mapped back to workspaces by path instead.
+        guard let sessions = harnessSessions(storage: storage, home: home) else { return Array(candidates.values) }
+        for (title, key) in harnessSessionMatches(sessions: sessions, candidates: candidates, broad: broad) {
+            candidates[key]?.sessionTitles.insert(title)
         }
         return Array(candidates.values)
     }
 
-    private static func harnessSessionMatches(
-        storage: URL, home: URL, owners: [String: Set<String>], candidates: [String: DesktopWorkspace]
-    ) -> [String: String] {
+    private struct HarnessSession {
+        let title: String?
+        let cwd: String?
+    }
+
+    /// Reads every session sidecar. Nil means the read was incomplete — over budget, too many entries,
+    /// or one unreadable sidecar — and an incomplete read must yield no mapping instead of a guess.
+    private static func harnessSessions(storage: URL, home: URL) -> [HarnessSession]? {
         var complete = true
         guard let entries = FileManager.default.enumerator(at: storage, includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles], errorHandler: { _, _ in complete = false; return false })
-        else { return [:] }
+        else { return nil }
         let stop = ProcessInfo.processInfo.systemUptime + 0.25
         let decoder = JSONDecoder()
-        var titles: [String: [(id: String, cwd: String?)]] = [:]
-        var idCounts: [String: Int] = [:]
+        var sessions: [HarnessSession] = []
         for (index, entry) in entries.enumerated() {
-            guard index < 4096, ProcessInfo.processInfo.systemUptime < stop else { return [:] }
-            guard let url = entry as? URL else { return [:] }
+            guard index < 4096, ProcessInfo.processInfo.systemUptime < stop else { return nil }
+            guard let url = entry as? URL else { return nil }
             let depth = entries.level
             if depth >= 2 && (depth != 2 || url.lastPathComponent != "sessions") {
                 entries.skipDescendants()
@@ -176,27 +367,79 @@ enum DesktopWorkspaces {
                 url.pathExtension == "json" else { continue }
             guard let data = readMetadata(url, under: home),
                 let sidecar = try? decoder.decode(HarnessSidecar.self, from: data),
-                sidecar.version == 7, sidecar.record.identity.formatVersion == 4 else { return [:] }
-            let id = url.deletingPathExtension().lastPathComponent
-            idCounts[id, default: 0] += 1
+                sidecar.version == 7, sidecar.record.identity.formatVersion == 4 else { return nil }
             let rows = sidecar.record.rows
-            guard let title = rows.title?.val, !title.isEmpty else { continue }
-            let cwd = rows.workingDirectory?.val ?? sidecar.record.identity.cwd
-            titles[title, default: []].append((id, localPath(cwd)))
+            sessions.append(HarnessSession(
+                title: rows.title?.val,
+                cwd: localPath(rows.workingDirectory?.val ?? sidecar.record.identity.cwd)))
         }
-        guard complete else { return [:] }
-        var matches: [String: String] = [:]
-        for (title, sessions) in titles {
+        return complete ? sessions : nil
+    }
+
+    /// Maps each session title to one workspace key, or leaves it out when the answer is not unique.
+    private static func harnessSessionMatches(
+        sessions: [HarnessSession], candidates: [String: DesktopWorkspace], broad: Set<String>
+    ) -> [String: String] {
+        let stop = ProcessInfo.processInfo.systemUptime + 0.25
+        var repos: [String: Set<String>] = [:]
+        // One session with an unusable working directory makes its whole title unreliable.
+        var unresolved: Set<String> = []
+        // Hundreds of sessions share a handful of directories; resolving each one once keeps the
+        // filesystem walk inside the budget.
+        var cwds: [String: String?] = [:]
+        func repo(for cwd: String) -> String? {
+            if let cached = cwds[cwd] { return cached }
+            let value = normalizedRepo(cwd, broad: broad)
+            cwds[cwd] = value
+            return value
+        }
+        for session in sessions {
             guard ProcessInfo.processInfo.systemUptime < stop else { return [:] }
-            // A title in another workspace or an unlisted session still makes the window ambiguous.
-            var isDirectory = ObjCBool(false)
-            guard sessions.count == 1, let session = sessions.first, idCounts[session.id] == 1,
-                owners[session.id]?.count == 1, let owner = owners[session.id]?.first,
-                let repo = candidates[owner]?.repo, let cwd = session.cwd,
-                FileManager.default.fileExists(atPath: cwd, isDirectory: &isDirectory), isDirectory.boolValue,
-                ActiveTargetDetector.repoRoot(cwd) == repo
-            else { continue }
-            matches[title] = owner
+            guard let title = session.title, !title.isEmpty else { continue }
+            guard let cwd = session.cwd, let repo = repo(for: cwd) else {
+                unresolved.insert(title)
+                continue
+            }
+            repos[title, default: []].insert(repo)
+        }
+        var owners: [String: Set<String>] = [:]
+        func workspaces(for repo: String) -> Set<String> {
+            if let cached = owners[repo] { return cached }
+            var exact: Set<String> = []
+            var ancestors: Set<String> = []
+            var longest = 0
+            for (key, workspace) in candidates {
+                if workspace.repo == repo {
+                    exact.insert(key)
+                    continue
+                }
+                guard repo.hasPrefix(workspace.repo + "/") else { continue }
+                if workspace.repo.count > longest {
+                    longest = workspace.repo.count
+                    ancestors = [key]
+                } else if workspace.repo.count == longest {
+                    ancestors.insert(key)
+                }
+            }
+            // An exact workspace wins; otherwise a session in a subdirectory belongs to the closest parent.
+            let value = exact.isEmpty ? ancestors : exact
+            owners[repo] = value
+            return value
+        }
+        var matches: [String: String] = [:]
+        for (title, values) in repos where !unresolved.contains(title) {
+            guard ProcessInfo.processInfo.systemUptime < stop else { return [:] }
+            var keys: Set<String> = []
+            for repo in values {
+                let found = workspaces(for: repo)
+                guard found.count == 1, let key = found.first else {
+                    keys.removeAll()
+                    break
+                }
+                keys.insert(key)
+            }
+            guard keys.count == 1, let key = keys.first else { continue }
+            matches[title] = key
         }
         return matches
     }
