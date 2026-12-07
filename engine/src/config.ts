@@ -31,3 +31,17 @@ export function cloudConfig(file: unknown, environment: NodeJS.ProcessEnv) {
   if (configurationIssue) cloud.BASE_URL = "";
   return { cloud, configurationIssue, cloudEnabled: Boolean(cloud.API_KEY && !configurationIssue) };
 }
+
+
+export function modelRequest(endpoint: URL, key: string, body: object, signal: AbortSignal): RequestInit {
+  return {
+    method: "POST",
+    headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+    redirect: "error",
+    signal,
+    body: JSON.stringify({
+      ...(endpoint.hostname === "api.deepseek.com" ? { thinking: { type: "disabled" } } : {}),
+      ...body,
+    }),
+  };
+}

@@ -75,7 +75,7 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
     expect(payload.max_tokens).toBe(60);
     expect(payload.stream).toBe(true);
     expect(payload.messages.map((message: { role: string }) => message.role)).toEqual(["system", "user"]);
-    for (const constraint of ["跟随 prefix 的语言", "参考 compact_brief", "默认使用简体中文", "只返回", "不重复 prefix",
+    for (const constraint of ["续写用户的草稿", "跟随 prefix 的语言", "参考 compact_brief", "默认使用简体中文", "只返回", "不重复 prefix",
       "衔接空格", "单行、简短", "外层引号、换行或解释"]) {
       expect(payload.messages[0].content).toContain(constraint);
     }
