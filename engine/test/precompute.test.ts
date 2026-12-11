@@ -1321,3 +1321,33 @@ test("a recovered cloud prompt reaches the published brief instead of the offlin
     expect(ready(compute, "/repo").next_prompts).toEqual([kept]);
   } finally { compute.close(); }
 });
+
+test("an unsure brief publishes buttons and a selection refreshes the same draft without asking again", async () => {
+  const requests: { content: string }[][] = [];
+  const fetcher = (async (_url: unknown, init?: RequestInit) => {
+    const { messages } = JSON.parse(String(init?.body));
+    requests.push(messages);
+    const response = messages[0].content.includes('{"type":"verification"')
+      ? { type: "verification", question: "你想先做哪一步？", options: ["核对导出编码", "检查显示字体"] }
+      : { status_line: "正在排查导出", compact_brief: "检查导出问题", next_prompts: ["检查缓存和登录令牌"] };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(response) } }] });
+  }) as typeof fetch;
+  const compute = new Precompute([], { API_KEY: "test-key" }, 5, 0, fetcher);
+  const repo = "/verification";
+  const draft = { sessionKey: "session-a", draftText: "检查导出中文乱码", supportsVerification: true };
+  const choice = { ...draft, verificationAnswer: "核对导出编码" };
+  try {
+    await until(() => {
+      const result = compute.get(repo, draft);
+      return result.state === "ready" && result.brief.verification_mode === "unsure";
+    });
+    expect(ready(compute, repo, draft)).toMatchObject({ next_prompts: [], verification: { options: ["核对导出编码", "检查显示字体"] } });
+    compute.refresh(repo, choice);
+    await until(() => {
+      const result = compute.get(repo, choice);
+      return result.state === "ready" && result.brief.verification_mode === "normal";
+    });
+    expect(requests).toHaveLength(3);
+    expect(requests[2][1].content).toContain("[verification_answer]\n核对导出编码");
+  } finally { compute.close(); }
+});

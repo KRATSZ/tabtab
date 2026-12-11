@@ -35,7 +35,20 @@ struct SuggestionApplyModeChecks {
         }
     }
 
+    func testVerificationReplyDecodesButtons() throws {
+        let reply = """
+        {"jsonrpc":"2.0","id":1,"result":{"state":"ready","brief":{
+            "status_line":"跟进导出","next_prompts":[],"compact_brief":"导出",
+            "verification_mode":"unsure","verification":{"type":"verification","question":"先做哪一步？","options":["查编码","看字体"]}
+        }}}
+        """
+        let result = try RPCCodec.decode(SuggestionContextResult.self, data: Data(reply.utf8), id: 1)
+        checkEqual(result.brief?.brief.verification?.question, "先做哪一步？")
+        checkEqual(result.brief?.brief.verification?.options, ["查编码", "看字体"])
+    }
+
     func testSuggestionStatusAndAppendUndoAreLocalized() throws {
+        try testVerificationReplyDecodesButtons()
         for language in ["en", "zh-Hans", "zh-Hant"] {
             let strings = try AppText.strings(language: language)
             for key in ["Append after draft", "Updating…", "Undo added text", "Added text removed."] {

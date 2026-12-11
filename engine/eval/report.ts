@@ -222,12 +222,17 @@ export async function writeReport(result: EvalResult) {
     const previous = await Bun.file(join(import.meta.dir, "results", reference)).json() as EvalResult;
     const before = averages(previous.cases, previous.runs, "full").match;
     const after = averages(result.cases, result.runs, "full").match;
+    const verificationCount = result.runs.filter(run => run.generations.full.askedVerification).length;
+    const suggestionCount = result.runs.filter(run => run.generations.full.prompts.length).length;
     const heading = result.phase === "P0" ? "## P0 评估" : "## 最终验收评估";
     const section = [
       heading,
       `生成模型 \`${result.generationModel}\`，裁判 \`${result.judgeModel}\`。每组每场景 ${result.repeats} 次，共 ${result.runs.length * arms.length} 次生成、${result.runs.length} 组盲评。总耗时 ${fmt((result.elapsedMs ?? 0) / 1000)} 秒。`,
       "猜中率是意图得 2 分的比例，沿用历史报告的场景等权口径。空候选会降低有效条数和最佳一条分，猜中率按有候选的生成统计。消融组沿用已有上下文和续写消融，并关闭三段式提取。",
       table(result.cases, result, previous),
+      ...(result.phase === "final" ? [
+        `完整组 ${suggestionCount}/${result.runs.length} 次有可评分建议。${verificationCount} 次触发确认问题。回放未模拟用户点选，因此这些问题计入覆盖率，猜中率沿用有候选的口径。`,
+      ] : []),
       ...(before !== undefined && after !== undefined ? [
         `完整组较历史 ${pct(before)} ${after >= before ? "上升" : "下降"} ${Math.abs((after - before) * 100).toFixed(1)} 个百分点。${after >= 0.25 ? "达到" : "未达到"} 25% 目标。`,
       ] : []),

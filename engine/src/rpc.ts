@@ -42,18 +42,20 @@ function optional(value: unknown, max: number, multiline = false): Optional {
   return control ? { ok: false } : { ok: true, value };
 }
 
-const sessionFields = { sessionKey: 512, sessionTitle: 512, appBundle: 256, draftText: 4000, viewportText: 4000 } as const;
+const sessionFields = { sessionKey: 512, sessionTitle: 512, appBundle: 256, draftText: 4000, viewportText: 4000,
+  verificationAnswer: 180 } as const;
 
 function sessionParams(params: Record<string, unknown>) {
   const repo = repoPath(params.repoPath);
-  if (!repo || (params.force !== undefined && typeof params.force !== "boolean")) return;
+  if (!repo || (params.force !== undefined && typeof params.force !== "boolean")
+    || (params.supportsVerification !== undefined && typeof params.supportsVerification !== "boolean")) return;
   const ctx: Partial<Record<keyof typeof sessionFields, string | undefined>> = {};
   for (const field of Object.keys(sessionFields) as (keyof typeof sessionFields)[]) {
     const value = optional(params[field], sessionFields[field], field === "draftText" || field === "viewportText");
     if (!value.ok) return;
     ctx[field] = value.value;
   }
-  return { repo, ctx: { ...ctx, force: params.force === true } };
+  return { repo, ctx: { ...ctx, force: params.force === true, supportsVerification: params.supportsVerification === true } };
 }
 
 const rpcError = (code: number, message: string, id: unknown = null) =>
@@ -103,12 +105,16 @@ export function router(precompute: Precompute, completion = new Completion(),
 
   function recordSuggestion(params: Record<string, unknown>, { fail, success }: Reply) {
     const repo = repoPath(params.repoPath);
-    const { event, text, eventId } = params;
+    const { event, text, eventId, adoptionId, editedTimes } = params;
     if (!repo || !isSuggestionEvent(event) || typeof text !== "string" || text.length > 65_536 ||
-        (eventId !== undefined && !identifier(eventId))) return fail(-32602, "Invalid suggestion feedback");
+        (eventId !== undefined && !identifier(eventId)) ||
+        (adoptionId !== undefined && (event !== "corrected" || !identifier(adoptionId))) ||
+        (editedTimes !== undefined && (event !== "corrected" || typeof editedTimes !== "number"
+          || !Number.isInteger(editedTimes) || editedTimes < 1 || editedTimes > 10_000))) return fail(-32602, "Invalid suggestion feedback");
     if (!habits) return fail(-32603, "Habits unavailable");
     try {
-      habits.recordSuggestion({ repoPath: repo, event, text, eventId });
+      habits.recordSuggestion({ repoPath: repo, event, text, eventId,
+        adoptionId: adoptionId as string | undefined, editedTimes: editedTimes as number | undefined });
       return success({ recorded: true });
     } catch {
       return fail(-32603, "Feedback write failed");

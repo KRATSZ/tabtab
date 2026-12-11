@@ -8,6 +8,53 @@ export interface BriefBody {
   compact_brief: string;
   recap_note?: string;
   chain?: ChainNode[];
+  verification_mode?: "normal" | "unsure";
+  verification?: VerificationQuestion;
+}
+
+export interface VerificationQuestion {
+  type: "verification";
+  question: string;
+  options: string[];
+}
+
+export const verificationInstructions = [
+  "根据当前草稿及问题、已尝试的动作、目标，用用户当前使用的语言提出一个简短的确认问题。",
+  "选项写成可直接选择的具体行动或目标，2 到 3 项，含义各不相同，不能引入对话中没有的技术事实。",
+  '只输出 JSON，例如 {"type":"verification","question":"你想先查导出乱码的原因，还是先修复编码？","options":["先查乱码的原因","先修复导出编码"]}。',
+].join("\n");
+
+const intentSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
+const lowInformation = new Set(["我", "你", "想", "的", "了", "先", "再", "一下", "帮", "请", "已", "会",
+  "the", "a", "an", "to", "is", "i", "we", "you", "and", "of", "please", "first", "then", "draft", "problem", "action", "goal"]);
+
+function intentTerms(text: string) {
+  return new Set([...intentSegmenter.segment(text.normalize("NFKC").toLowerCase().replaceAll("[redacted]", ""))]
+    .filter(({ isWordLike, segment }) => isWordLike && !lowInformation.has(segment))
+    .map(({ segment }) => segment));
+}
+
+export function verificationMode(prompts: string[], anchors: string[]): "normal" | "unsure" {
+  const sources = anchors.map(intentTerms).filter(terms => terms.size > 0);
+  if (!prompts.length || !sources.length) return "normal";
+  for (const prompt of prompts) {
+    const terms = intentTerms(prompt);
+    for (const source of sources) {
+      const shared = [...source].filter(term => terms.has(term)).length;
+      if (shared / (source.size + terms.size - shared) >= 0.3) return "normal";
+    }
+  }
+  return "unsure";
+}
+
+export function parseVerification(value: unknown, scrub: (text: string) => string): VerificationQuestion | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return;
+  const { type, question, options } = value as Record<string, unknown>;
+  if (type !== "verification" || typeof question !== "string" || !Array.isArray(options)) return;
+  const title = singleLine(scrub(question), 180);
+  const choices = [...new Set(options.flatMap(option => typeof option === "string"
+    ? [singleLine(scrub(option), 80)].filter(text => /[\p{L}\p{N}]/u.test(text.replaceAll("[REDACTED]", ""))) : []))].slice(0, 3);
+  if (title && choices.length >= 2) return { type, question: title, options: choices };
 }
 
 /** Field ceilings shared by the prompt, the post-filter and the tests. */

@@ -100,6 +100,7 @@ package final class InputBridge {
     package var dismissHUD: (() -> Bool)?
     package var undoSuggestion: (() -> Bool)?
     var draftInteraction: (() -> Void)?
+    var draftSubmit: (() -> Void)?
     private var swallowingUndoRepeat = false
     var hudContainsPointer: ((CGPoint) -> Bool)?
     var suggestionChanged: (() -> Void)?
@@ -464,6 +465,11 @@ package final class InputBridge {
             return event
         }
         if consumesKey(event) { return nil }
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        if (code == 36 || code == 76), [.init(), .maskCommand].contains(shortcutFlags(event)),
+            event.getIntegerValueField(.keyboardEventAutorepeat) == 0 {
+            draftSubmit?()
+        }
         draftInteraction?()
         return event
     }

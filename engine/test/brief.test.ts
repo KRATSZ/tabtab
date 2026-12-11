@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ContextChunk } from "../src/adapters";
-import { briefInstructions, characterBigramSimilarity, distinctContinuations, joinDraftContinuation, localBrief, normalizePrompts, parseBrief, promptLimits, recentIntentChunk } from "../src/brief";
+import { briefInstructions, characterBigramSimilarity, distinctContinuations, joinDraftContinuation, localBrief, normalizePrompts, parseBrief, promptLimits, recentIntentChunk, parseVerification, verificationMode } from "../src/brief";
 import { SecretScrubber } from "../src/scrubber";
 
 const hanzi = (value: string) => (value.match(/\p{Script=Han}/gu) ?? []).length;
@@ -521,4 +521,14 @@ test("salvages a clipped request from answer-tone output only if the strict pass
   expect(normalizePrompts(payload.next_prompts)).toEqual([]);
   expect(parseBrief(payload, value => value)?.next_prompts).toEqual([raw.slice(3, 83)]);
   expect(parseBrief({ ...payload, next_prompts: [" ", null, "谢谢"] }, value => value)?.next_prompts).toEqual([]);
+});
+
+test("verification checks keyword Jaccard against either anchor and sanitizes button choices", () => {
+  expect(verificationMode(["fix CSV export encoding"], ["CSV export encoding"])).toBe("normal");
+  expect(verificationMode(["重新启动应用"], ["检查导出中文乱码", "想验证编码"])).toBe("unsure");
+  expect(verificationMode(["重新启动应用", "验证编码"], ["检查导出中文乱码", "想验证编码"])).toBe("normal");
+  expect(verificationMode(["Run tests"], [])).toBe("normal");
+  expect(parseVerification({ type: "verification", question: "先做哪一步？\n", options: ["定位原因", "定位原因", " ", "核对编码"] }, x => x))
+    .toEqual({ type: "verification", question: "先做哪一步？", options: ["定位原因", "核对编码"] });
+  expect(parseVerification({ type: "verification", question: "先做哪一步？", options: ["定位原因"] }, x => x)).toBeUndefined();
 });

@@ -34,11 +34,15 @@ package struct PhraseCandidate: Decodable, Equatable, Identifiable {
     package let id: String
     package let name: String
     package let text: String
+    package let count: Int?
+    package let similarity: Double?
 
-    package init(id: String, name: String, text: String) {
+    package init(id: String, name: String, text: String, count: Int? = nil, similarity: Double? = nil) {
         self.id = id
         self.name = name
         self.text = text
+        self.count = count
+        self.similarity = similarity
     }
 }
 

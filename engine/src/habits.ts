@@ -24,18 +24,54 @@ interface SuggestionFeedback {
   event: SuggestionEvent;
   text: string;
   eventId?: string;
+  adoptionId?: string;
+  editedTimes?: number;
 }
 
 type Sample = { kind: "adopted" | "corrected"; text: string };
 type Example = { text: string; occurredAt: number; sequence: number };
 
-export interface PhraseSuggestion { id: string; name: string; text: string }
+export interface PhraseSuggestion { id: string; name: string; text: string; count: number; similarity: number }
 
-const schemaVersion = 4;
+const schemaVersion = 5;
 const sampleLimit = 20;
-const halfLife = 30 * 24 * 60 * 60 * 1000;
+const day = 86_400_000;
+const halfLife = 30 * day;
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 const identityKey = ({ source, id }: PromptIdentity) => JSON.stringify([source, id]);
+
+export function correctionSimilarity(adopted: string, corrected: string) {
+  const left = [...adopted.normalize("NFC").trim()].slice(0, 4000);
+  const right = [...corrected.normalize("NFC").trim()].slice(0, 4000);
+  const length = Math.max(left.length, right.length);
+  if (!length) return 1;
+  let start = 0;
+  while (start < Math.min(left.length, right.length) && left[start] === right[start]) start++;
+  let end = 0;
+  while (end < Math.min(left.length, right.length) - start && left[left.length - end - 1] === right[right.length - end - 1]) end++;
+  const a = left.slice(start, left.length - end);
+  const b = right.slice(start, right.length - end);
+  let prior = Array.from({ length: b.length + 1 }, (_, i) => i);
+  let row = prior.slice();
+  for (let i = 0; i < a.length; i++) {
+    row[0] = i + 1;
+    for (let j = 0; j < b.length; j++) {
+      row[j + 1] = Math.min(prior[j + 1] + 1, row[j] + 1, prior[j] + Number(a[i] !== b[j]));
+    }
+    [prior, row] = [row, prior];
+  }
+  return (length - prior[b.length]) / length;
+}
+
+export function adoptionWeight(similarity: number | null): number {
+  if (similarity === null) return 1;
+  if (similarity > 0.85) return 1.5;
+  return similarity >= 0.6 ? 0.8 : 0.5;
+}
+
+export function dismissalWeight(age: number): number {
+  return 2 ** -Math.floor(Math.max(0, age - discoveryWindow) / (10 * day));
+}
 
 export class HabitStore {
   private db: Database;
@@ -69,22 +105,38 @@ export class HabitStore {
         if (version === schemaVersion) return;
 
         if (version < 3) this.migrateSamples(db);
-        db.exec(`
-          CREATE TABLE phrase_occurrences (
-            repo_hash TEXT NOT NULL,
-            occurred_at INTEGER NOT NULL,
-            fingerprint BLOB NOT NULL,
-            count INTEGER NOT NULL,
-            PRIMARY KEY (repo_hash, occurred_at, fingerprint)
-          ) WITHOUT ROWID;
-          CREATE INDEX phrase_occurrences_age ON phrase_occurrences(occurred_at);
-        `);
-        const cutoff = this.clock() - discoveryWindow;
-        for (const sample of db.query<{ repo_hash: string; occurred_at: number; text: string }, [number]>(`
-          SELECT repo_hash, occurred_at, text FROM suggestion_samples WHERE occurred_at >= ?
-        `).iterate(cutoff)) {
-          this.recordPhraseOccurrences(db, sample.repo_hash, sample.occurred_at, sample.text);
+        if (version < 4) {
+          db.exec(`
+            CREATE TABLE phrase_occurrences (
+              repo_hash TEXT NOT NULL,
+              occurred_at INTEGER NOT NULL,
+              fingerprint BLOB NOT NULL,
+              count INTEGER NOT NULL,
+              PRIMARY KEY (repo_hash, occurred_at, fingerprint)
+            ) WITHOUT ROWID;
+            CREATE INDEX phrase_occurrences_age ON phrase_occurrences(occurred_at);
+          `);
+          const cutoff = this.clock() - discoveryWindow;
+          for (const sample of db.query<{ repo_hash: string; occurred_at: number; text: string }, [number]>(`
+            SELECT repo_hash, occurred_at, text FROM suggestion_samples WHERE occurred_at >= ?
+          `).iterate(cutoff)) {
+            this.recordPhraseOccurrences(db, sample.repo_hash, sample.occurred_at, sample.text);
+          }
         }
+        db.exec(`
+          CREATE TABLE sample_feedback (
+            adoption_sequence INTEGER PRIMARY KEY,
+            repo_hash TEXT NOT NULL,
+            adopted_at INTEGER NOT NULL,
+            corrected_at INTEGER,
+            edited_times INTEGER NOT NULL DEFAULT 0,
+            last_edit_days_ago INTEGER,
+            similarity REAL
+          );
+          CREATE INDEX sample_feedback_repo ON sample_feedback(repo_hash, corrected_at);
+          CREATE INDEX habits_phrase_dismissals ON habit_events(repo_hash, occurred_at)
+          WHERE source = 'phrase-suggestion' AND event = 'ignored';
+        `);
         db.exec(`PRAGMA user_version = ${schemaVersion};`);
       }).immediate();
       return db;
@@ -160,7 +212,7 @@ export class HabitStore {
     }
   }
 
-  recordSuggestion({ repoPath, event, text, eventId }: SuggestionFeedback) {
+  recordSuggestion({ repoPath, event, text, eventId, adoptionId, editedTimes }: SuggestionFeedback) {
     const repoHash = sha256(repoPath);
     const id = sha256(text).slice(0, 16);
     const occurredAt = this.clock();
@@ -172,6 +224,30 @@ export class HabitStore {
       // Reuse the event sequence to break ties with library examples in the same millisecond.
       db.query("INSERT INTO suggestion_samples(rowid, repo_hash, kind, text, occurred_at) VALUES (?, ?, ?, ?, ?)")
         .run(result.lastInsertRowid, repoHash, event, sample, occurredAt);
+      if (event === "adopted") {
+        db.query("INSERT INTO sample_feedback(adoption_sequence, repo_hash, adopted_at) VALUES (?, ?, ?)")
+          .run(result.lastInsertRowid, repoHash, occurredAt);
+      } else if (adoptionId) {
+        const adoption = db.query<{ rowid: number; text: string; occurred_at: number }, [string, string]>(`
+          SELECT s.rowid, s.text, s.occurred_at FROM habit_events e JOIN suggestion_samples s ON s.rowid = e.sequence
+          WHERE e.event_id = ? AND e.repo_hash = ? AND s.kind = 'adopted'
+        `).get(adoptionId, repoHash);
+        if (adoption) {
+          const firstCorrection = db.query("SELECT 1 FROM sample_feedback WHERE adoption_sequence = ? AND corrected_at IS NOT NULL")
+            .get(adoption.rowid) === null;
+          if (firstCorrection) {
+            this.adjustPhraseOccurrences(db, repoHash, adoption.occurred_at, Array.from(adoption.text).slice(0, 300).join(""), -1);
+          }
+          db.query(`
+          INSERT INTO sample_feedback(adoption_sequence, repo_hash, adopted_at, corrected_at, edited_times, last_edit_days_ago, similarity)
+          VALUES (?, ?, ?, ?, ?, 0, ?)
+          ON CONFLICT(adoption_sequence) DO UPDATE SET corrected_at = excluded.corrected_at,
+            edited_times = sample_feedback.edited_times + excluded.edited_times, last_edit_days_ago = 0,
+            similarity = excluded.similarity
+        `).run(adoption.rowid, repoHash, adoption.occurred_at, occurredAt,
+            Math.max(1, editedTimes ?? 1), correctionSimilarity(adoption.text, clean));
+        }
+      }
       db.query(`
         DELETE FROM suggestion_samples WHERE rowid IN (
           SELECT rowid FROM suggestion_samples WHERE repo_hash = ?
@@ -179,11 +255,21 @@ export class HabitStore {
         )
       `).run(repoHash, sampleLimit);
       db.query("DELETE FROM phrase_occurrences WHERE occurred_at < ?").run(occurredAt - discoveryWindow);
-      this.recordPhraseOccurrences(db, repoHash, occurredAt, Array.from(sample).slice(0, 300).join(""));
+      const fingerprints = this.adjustPhraseOccurrences(db, repoHash, occurredAt, Array.from(sample).slice(0, 300).join(""), 1);
+      this.resetExpiredDismissals(db, repoHash, occurredAt, fingerprints);
+      db.query(`
+        UPDATE sample_feedback SET last_edit_days_ago = MAX(0, CAST((? - corrected_at) / ? AS INTEGER))
+        WHERE repo_hash = ? AND corrected_at IS NOT NULL
+          AND last_edit_days_ago != MAX(0, CAST((? - corrected_at) / ? AS INTEGER))
+      `).run(occurredAt, day, repoHash, occurredAt, day);
     }).immediate());
   }
 
   private recordPhraseOccurrences(db: Database, repoHash: string, occurredAt: number, text: string) {
+    this.adjustPhraseOccurrences(db, repoHash, occurredAt, text, 1);
+  }
+
+  private adjustPhraseOccurrences(db: Database, repoHash: string, occurredAt: number, text: string, delta: 1 | -1) {
     const fingerprints: string[] = [];
     for (const sentence of phraseSentences(text)) {
       const fingerprint = phraseFingerprint(sentence);
@@ -192,26 +278,42 @@ export class HabitStore {
       }
     }
     const insert = db.query(`
-      INSERT INTO phrase_occurrences(repo_hash, occurred_at, fingerprint, count) VALUES (?, ?, ?, 1)
-      ON CONFLICT(repo_hash, occurred_at, fingerprint) DO UPDATE SET count = count + 1
+      INSERT INTO phrase_occurrences(repo_hash, occurred_at, fingerprint, count) VALUES (?, ?, ?, ?)
+      ON CONFLICT(repo_hash, occurred_at, fingerprint) DO UPDATE SET count = count + excluded.count
     `);
-    for (const fingerprint of fingerprints) insert.run(repoHash, occurredAt, Buffer.from(fingerprint, "hex"));
+    for (const fingerprint of fingerprints) insert.run(repoHash, occurredAt, Buffer.from(fingerprint, "hex"), delta);
+    if (delta < 0) db.query("DELETE FROM phrase_occurrences WHERE repo_hash = ? AND occurred_at = ? AND count <= 0")
+      .run(repoHash, occurredAt);
+    return fingerprints;
+  }
+
+  private resetExpiredDismissals(db: Database, repoHash: string, occurredAt: number, fingerprints: string[]) {
+    if (!fingerprints.length) return;
+    const expired = db.query<{ sequence: number; prompt_id: string }, [string, number]>(`
+      SELECT sequence, prompt_id FROM habit_events WHERE repo_hash = ?
+      AND source = 'phrase-suggestion' AND event = 'ignored' AND occurred_at <= ?
+    `).all(repoHash, occurredAt - discoveryWindow - 10 * day);
+    const remove = db.query("DELETE FROM habit_events WHERE sequence = ?");
+    for (const entry of expired) {
+      if (fingerprints.some(fingerprint => similarPhrase(entry.prompt_id, fingerprint))) remove.run(entry.sequence);
+    }
   }
 
   phraseSuggestions(repo: string, saved: string[]): PhraseSuggestion[] {
     const repoHash = sha256(repo);
-    const cutoff = this.clock() - discoveryWindow;
+    const now = this.clock();
+    const cutoff = now - discoveryWindow;
     return this.withDatabase(db => {
       const samples = db.query<{ text: string }, [string, number]>(`
         SELECT substr(text, 1, 300) AS text FROM suggestion_samples WHERE repo_hash = ? AND occurred_at >= ?
         ORDER BY occurred_at DESC, rowid DESC
       `).all(repoHash, cutoff);
-      const clusters: { fingerprint: string; text: string; count: number }[] = [];
+      const clusters: { fingerprint: string; text: string; count: number; similarityTotal: number }[] = [];
       for (const sample of samples) {
         for (const text of phraseSentences(sample.text)) {
           const fingerprint = phraseFingerprint(text);
           if (fingerprint && !clusters.some(cluster => similarPhrase(cluster.fingerprint, fingerprint))) {
-            clusters.push({ fingerprint, text, count: 0 });
+            clusters.push({ fingerprint, text, count: 0, similarityTotal: 0 });
           }
         }
       }
@@ -229,21 +331,24 @@ export class HabitStore {
           if (score > similarity) { best = cluster; similarity = score; }
           if (score === 1) break;
         }
-        if (best && similarity >= 0.6) best.count += row.count;
+        if (best && similarity >= 0.6) {
+          best.count += row.count;
+          best.similarityTotal += similarity * row.count;
+        }
       }
-      const dismissed = db.query<{ prompt_id: string; count: number }, [string]>(`
-        SELECT prompt_id, COUNT(*) AS count FROM habit_events
+      const dismissed = db.query<{ prompt_id: string; occurred_at: number }, [string]>(`
+        SELECT prompt_id, occurred_at FROM habit_events
         WHERE repo_hash = ? AND source = 'phrase-suggestion' AND event = 'ignored'
-        GROUP BY prompt_id
       `).all(repoHash);
-      return clusters.filter(({ fingerprint, count }) => count >= 3 &&
+      return clusters.filter(({ fingerprint, count }) => count >= 2 &&
         !saved.some(existing => similarPhrase(existing, fingerprint)) &&
-        dismissed.reduce((total, entry) => similarPhrase(entry.prompt_id, fingerprint) ? total + entry.count : total, 0) < 2)
+        dismissed.reduce((total, entry) => similarPhrase(entry.prompt_id, fingerprint)
+          ? total + dismissalWeight(now - entry.occurred_at) : total, 0) < 2)
         .sort((a, b) => b.count - a.count).slice(0, 3)
-        .map(({ text, fingerprint }) => ({
+        .map(({ text, fingerprint, count, similarityTotal }) => ({
           id: fingerprintId(fingerprint),
           name: Array.from(text.replace(/[。！？.!?]+$/u, "").replace(/\s+/gu, " ").trim() || text).slice(0, 16).join("").trimEnd(),
-          text,
+          text, count, similarity: Math.max(0, Math.min(1, (similarityTotal - 1) / (count - 1))),
         }));
     });
   }
@@ -254,15 +359,20 @@ export class HabitStore {
   }
 
   briefSamples(repo: string, limit: number): Sample[] {
-    return this.withDatabase(db => db.query<Sample, [string, number]>(`
-      SELECT kind, substr(text, 1, 300) AS text FROM suggestion_samples WHERE repo_hash = ?
-      ORDER BY kind = 'corrected' DESC, occurred_at DESC, rowid DESC LIMIT ?
-    `).all(sha256(repo), Math.max(0, limit)));
+    const now = this.clock();
+    return this.withDatabase(db => db.query<Sample & { similarity: number | null; occurred_at: number }, [string]>(`
+      SELECT s.kind, substr(s.text, 1, 300) AS text, s.occurred_at, f.similarity
+      FROM suggestion_samples s LEFT JOIN sample_feedback f ON f.adoption_sequence = s.rowid
+      WHERE s.repo_hash = ? ORDER BY s.occurred_at DESC, s.rowid DESC
+    `).all(sha256(repo)).sort((a, b) => Number(b.kind === "corrected") - Number(a.kind === "corrected")
+      || adoptionWeight(b.similarity) * 2 ** ((b.occurred_at - now) / halfLife)
+      - adoptionWeight(a.similarity) * 2 ** ((a.occurred_at - now) / halfLife))
+      .slice(0, Math.max(0, limit)).map(({ kind, text }) => ({ kind, text })));
   }
 
   clear() {
     const clear = (db: Database) => db.transaction(() => {
-      db.exec("DELETE FROM phrase_occurrences; DELETE FROM suggestion_samples; DELETE FROM habit_events");
+      db.exec("DELETE FROM sample_feedback; DELETE FROM phrase_occurrences; DELETE FROM suggestion_samples; DELETE FROM habit_events");
     }).immediate();
     if (this.inMemory && this.path !== ":memory:") {
       const persistent = this.open(this.path);
@@ -288,16 +398,17 @@ export class HabitStore {
     const now = this.clock();
     const hash = sha256(repo);
     return this.withDatabase(db => {
-      const events = db.query<{ event: FeedbackEvent; occurred_at: number; repo_hash: string }, [string, string]>(`
-        SELECT event, occurred_at, repo_hash FROM habit_events
-        WHERE source = ? AND prompt_id = ? AND event IN ('adopted', 'ignored')
+      const events = db.query<{ event: FeedbackEvent; occurred_at: number; repo_hash: string; similarity: number | null }, [string, string]>(`
+        SELECT e.event, e.occurred_at, e.repo_hash, f.similarity FROM habit_events e
+        LEFT JOIN sample_feedback f ON f.adoption_sequence = e.sequence
+        WHERE e.source = ? AND e.prompt_id = ? AND e.event IN ('adopted', 'ignored')
       `);
       return new Map(prompts.map(prompt => {
         let adopted = 0;
         let ignored = 0;
         for (const row of events.iterate(prompt.source, prompt.id)) {
           const weight = 2 ** (-Math.max(0, now - row.occurred_at) / halfLife) * (row.repo_hash === hash ? 2 : 1);
-          if (row.event === "adopted") adopted += weight;
+          if (row.event === "adopted") adopted += weight * adoptionWeight(row.similarity);
           else ignored += weight;
         }
         // Score = (A - I) / (1 + A + I), with A and I the weighted adopted and ignored totals.

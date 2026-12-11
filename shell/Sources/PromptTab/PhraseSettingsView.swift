@@ -67,10 +67,19 @@ struct PhraseSettingsView: View {
 
     private var suggestions: some View {
         SettingsCard(spacing: 10) {
+            Text(text("Suggested phrases")).font(.subheadline.weight(.semibold))
             Text(text("You say this often. Save it?")).font(.headline)
             ForEach(state.candidates) { candidate in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(candidate.text).fixedSize(horizontal: false, vertical: true)
+                    if let similarity = candidate.similarity, let count = candidate.count {
+                        HStack(spacing: 10) {
+                            Text(text.format("Similarity %@", similarity.formatted(.percent.precision(.fractionLength(0)))))
+                            Text(text.format("Used %@", count.formatted()))
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
                     HStack {
                         Button(text("Keep Phrase")) { Task { await respond(to: candidate, accept: true) } }
                             .buttonStyle(.borderedProminent)

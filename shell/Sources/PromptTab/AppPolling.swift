@@ -82,6 +82,8 @@ package struct ContextPolling {
     private(set) var forceRequested = false
     private(set) var applyMode: SuggestionApplyMode = .append
     private(set) var generatedFrom: String?
+    private(set) var verificationAnswer: String?
+    private var evaluatedDraft: String?
     var nextFetch = Date.distantPast
     var lastDraft = ""
     package private(set) var brief: Brief?
@@ -101,11 +103,15 @@ package struct ContextPolling {
             fetching = true
             return .draftChanged
         }
-        if let draft, DesktopDraft.hasSignificantChange(from: lastDraft, to: draft) {
-            lastDraft = draft
-            updating = brief != nil
-            fetching = true
-            return .draftChanged
+        if let draft, draft != evaluatedDraft {
+            evaluatedDraft = draft
+            if DesktopDraft.hasSignificantChange(from: lastDraft, to: draft) {
+                lastDraft = draft
+                verificationAnswer = nil
+                updating = brief != nil
+                fetching = true
+                return .draftChanged
+            }
         }
         guard !draftOnly, now >= nextFetch else { return nil }
         fetching = true
@@ -124,8 +130,11 @@ package struct ContextPolling {
             && !DesktopDraft.hasSignificantChange(from: generatedFrom, to: text)
     }
 
-    mutating func requestFreshDraft(_ text: String?) {
+    mutating func requestFreshDraft(_ text: String?, answer: String? = nil) {
+        if answer != nil || text != lastDraft { verificationAnswer = answer }
         lastDraft = text ?? ""
+        evaluatedDraft = text
+        if answer != nil { brief = brief?.resolvingVerification() }
         forceRequested = true
         updating = brief != nil
     }
@@ -168,6 +177,8 @@ package struct ContextPolling {
         forceRequested = false
         applyMode = .append
         generatedFrom = nil
+        verificationAnswer = nil
+        evaluatedDraft = nil
         nextFetch = .distantPast
         lastDraft = ""
         watched = nil

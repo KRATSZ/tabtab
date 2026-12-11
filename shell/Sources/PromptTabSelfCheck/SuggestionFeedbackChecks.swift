@@ -61,14 +61,20 @@ struct SuggestionFeedbackChecks {
         checkNil(feedback.observeDraft("", at: 5))
 
         checkNil(feedback.show(["Check the export tests"], at: 6))
-        _ = feedback.adopt("Check the export tests", expectedDraft: expectation, at: 7)
+        let secondAdoption = feedback.adopt("Check the export tests", expectedDraft: expectation, at: 7)
         checkNil(feedback.observeDraft("Stale before adoption", at: 6.5))
         checkNil(feedback.observeDraft("", at: 8))
         checkEqual(feedback.dismiss(at: 9)?.event, .dismissed)
         checkNil(feedback.show([], at: 10))
         let edited = expectation + ", especially for empty values"
         checkNil(feedback.observeDraft(edited, at: 11))
-        checkEqual(feedback.observeDraft("", at: 12)?.text, edited)
+        let correction = feedback.observeDraft("", at: 12)
+        checkEqual(correction?.text, edited)
+        checkEqual(correction?.adoptionID, secondAdoption.eventID)
+        checkEqual(correction?.editedTimes, 1)
+        checkNil(feedback.observeDraft("Check the separate report", at: 13))
+        feedback.expectSubmission(at: 14)
+        checkEqual(feedback.observeDraft("", at: 14.1)?.text, "Check the separate report")
     }
 
     func testUnverifiedPasteNeedsAnObservedBaseline() {

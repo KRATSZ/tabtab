@@ -63,14 +63,20 @@ final class SuggestionFeedbackTests: XCTestCase {
         XCTAssertNil(feedback.observeDraft("", at: 5))
 
         XCTAssertNil(feedback.show(["Check the export tests"], at: 6))
-        _ = feedback.adopt("Check the export tests", expectedDraft: expectation, at: 7)
+        let secondAdoption = feedback.adopt("Check the export tests", expectedDraft: expectation, at: 7)
         XCTAssertNil(feedback.observeDraft("Stale before adoption", at: 6.5))
         XCTAssertNil(feedback.observeDraft("", at: 8))
         XCTAssertEqual(feedback.dismiss(at: 9)?.event, .dismissed)
         XCTAssertNil(feedback.show([], at: 10))
         let edited = expectation + ", especially for empty values"
         XCTAssertNil(feedback.observeDraft(edited, at: 11))
-        XCTAssertEqual(feedback.observeDraft("", at: 12)?.text, edited)
+        let correction = feedback.observeDraft("", at: 12)
+        XCTAssertEqual(correction?.text, edited)
+        XCTAssertEqual(correction?.adoptionID, secondAdoption.eventID)
+        XCTAssertEqual(correction?.editedTimes, 1)
+        XCTAssertNil(feedback.observeDraft("Check the separate report", at: 13))
+        feedback.expectSubmission(at: 14)
+        XCTAssertEqual(feedback.observeDraft("", at: 14.1)?.text, "Check the separate report")
     }
 
     func testUnverifiedPasteNeedsAnObservedBaseline() {

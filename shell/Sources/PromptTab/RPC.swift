@@ -2,6 +2,12 @@ import Darwin
 import Foundation
 
 package struct Brief: Codable, Equatable {
+    package struct Verification: Codable, Equatable {
+        package let type: String
+        package let question: String
+        package let options: [String]
+    }
+
     let statusLine: String
     let nextPrompts: [String]
     let compactBrief: String
@@ -11,10 +17,13 @@ package struct Brief: Codable, Equatable {
     let sessionKey: String?
     package let recapNote: String?
     package let chain: [ChainStep]?
+    package let verificationMode: String?
+    package let verification: Verification?
 
     package init(
         statusLine: String, nextPrompts: [String], compactBrief: String,
-        updatedAt: Double? = nil, sessionKey: String? = nil, recapNote: String? = nil, chain: [ChainStep]? = nil
+        updatedAt: Double? = nil, sessionKey: String? = nil, recapNote: String? = nil, chain: [ChainStep]? = nil,
+        verificationMode: String? = "normal", verification: Verification? = nil
     ) {
         self.statusLine = statusLine
         self.nextPrompts = nextPrompts
@@ -23,10 +32,12 @@ package struct Brief: Codable, Equatable {
         self.sessionKey = sessionKey
         self.recapNote = Self.normalizedRecap(recapNote)
         self.chain = ChainStep.usable(chain)
+        self.verificationMode = verificationMode
+        self.verification = verification
     }
 
     private enum CodingKeys: String, CodingKey {
-        case statusLine, nextPrompts, compactBrief, updatedAt, sessionKey, recapNote, chain
+        case statusLine, nextPrompts, compactBrief, updatedAt, sessionKey, recapNote, chain, verificationMode, verification
     }
 
     // The decoder uses `.convertFromSnakeCase`; an unexpected freshness value must not
@@ -40,6 +51,16 @@ package struct Brief: Codable, Equatable {
         recapNote = Self.normalizedRecap(try? fields.decode(String.self, forKey: .recapNote))
         let elements = try? fields.decode([ChainStep.WireElement].self, forKey: .chain)
         chain = ChainStep.usable(elements?.compactMap(\.step))
+        let choice = try? fields.decode(Verification.self, forKey: .verification)
+        if (try? fields.decode(String.self, forKey: .verificationMode)) == "unsure",
+            let choice, choice.type == "verification", (2...3).contains(choice.options.count),
+            !choice.question.isEmpty, choice.options.allSatisfy({ !$0.isEmpty }) {
+            verificationMode = "unsure"
+            verification = choice
+        } else {
+            verificationMode = "normal"
+            verification = nil
+        }
         if let value = try? fields.decodeIfPresent(Double.self, forKey: .updatedAt) {
             updatedAt = value
         } else if let text = try? fields.decodeIfPresent(String.self, forKey: .updatedAt) {
@@ -56,11 +77,18 @@ package struct Brief: Codable, Equatable {
 
     func withChain(_ chain: [ChainStep]) -> Brief {
         return Brief(statusLine: statusLine, nextPrompts: nextPrompts, compactBrief: compactBrief,
-                     updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain)
+                     updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain,
+                     verificationMode: verificationMode, verification: verification)
     }
 
     func withPrompts(_ prompts: [String]) -> Brief {
         Brief(statusLine: statusLine, nextPrompts: prompts, compactBrief: compactBrief,
+              updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain,
+              verificationMode: verificationMode, verification: verification)
+    }
+
+    func resolvingVerification() -> Brief {
+        Brief(statusLine: statusLine, nextPrompts: nextPrompts, compactBrief: compactBrief,
               updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain)
     }
 }
@@ -113,6 +141,10 @@ package struct RPCRequest: Encodable {
         let event: FeedbackEvent?
         let text: String?
         let eventId: String?
+        let adoptionId: String?
+        let editedTimes: Int?
+        let verificationAnswer: String?
+        let supportsVerification: Bool?
         /// Stable fingerprint of the frontmost app plus its current session.
         let sessionKey: String?
         /// Human readable session title, when the host app exposes one.
@@ -132,7 +164,8 @@ package struct RPCRequest: Encodable {
             source: String? = nil, id: String? = nil, event: FeedbackEvent? = nil, text: String? = nil,
             eventId: String? = nil, sessionKey: String? = nil, sessionTitle: String? = nil,
             appBundle: String? = nil, viewportText: String? = nil, draftText: String? = nil, force: Bool? = nil,
-            steps: [String]? = nil
+            steps: [String]? = nil, adoptionId: String? = nil, editedTimes: Int? = nil,
+            verificationAnswer: String? = nil, supportsVerification: Bool? = nil
         ) {
             self.repoPath = repoPath
             self.prefix = prefix
@@ -143,6 +176,10 @@ package struct RPCRequest: Encodable {
             self.event = event
             self.text = text
             self.eventId = eventId
+            self.adoptionId = adoptionId
+            self.editedTimes = editedTimes
+            self.verificationAnswer = verificationAnswer
+            self.supportsVerification = supportsVerification
             self.sessionKey = sessionKey
             self.sessionTitle = sessionTitle
             self.appBundle = appBundle
@@ -170,7 +207,9 @@ extension RPCRequest.Params {
         .init(
             repoPath: repoPath, prefix: prefix, query: query, trigger: trigger, source: source, id: id,
             event: event, text: text, eventId: eventId, sessionKey: sessionKey, sessionTitle: sessionTitle,
-            appBundle: appBundle, viewportText: viewportText, draftText: draftText, force: true, steps: steps)
+            appBundle: appBundle, viewportText: viewportText, draftText: draftText, force: true, steps: steps,
+            adoptionId: adoptionId, editedTimes: editedTimes, verificationAnswer: verificationAnswer,
+            supportsVerification: supportsVerification)
     }
 }
 
@@ -522,8 +561,10 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    func recordSuggestion(event: FeedbackEvent, text: String, repo: String) {
-        let params = RPCRequest.Params(repoPath: repo, event: event, text: text, eventId: UUID().uuidString)
+    func recordSuggestion(_ feedback: SuggestionFeedback.Observation, repo: String) {
+        let params = RPCRequest.Params(repoPath: repo, event: feedback.event, text: feedback.text,
+            eventId: feedback.eventID ?? UUID().uuidString, adoptionId: feedback.adoptionID,
+            editedTimes: feedback.editedTimes)
         queue.async {
             _ = try? self.send("feedback.suggestion", params: params, as: FeedbackResult.self)
         }

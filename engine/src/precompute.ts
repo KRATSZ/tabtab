@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { CodexAdapter, GitAdapter, activeAppId, extractIntentTriad, isTranscript, lastTurnChunk, transcriptTurns, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
 import { SecretScrubber } from "./scrubber";
 import { chatCompletionsURL, modelRequest, type CloudConfig } from "./config";
-import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, localBrief, parseModelBrief, pinDraftChain, recentIntentChunk, type BriefBody } from "./brief";
+import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, localBrief, parseModelBrief, parseVerification,
+  pinDraftChain, recentIntentChunk, verificationInstructions, verificationMode, type BriefBody } from "./brief";
 import { fileChainSteps } from "./chain";
 import { honorsDraft, mergeDraftPriority, respectDraftConstraints } from "./draft-priority";
 import type { MainlineStore } from "./mainline";
@@ -67,6 +68,7 @@ export function withReplyContext(chunks: ContextChunk[], scrubber: SecretScrubbe
 }
 
 function contextPriority(chunk: ContextChunk, noDraft: boolean) {
+  if (chunk.id === "verification_answer") return 11;
   if (chunk.id === "intent_triadic") return 6.5;
   if (noDraft) {
     if (chunk.id === "last_turn") return 6;
@@ -260,10 +262,12 @@ export class Precompute {
     entry.session = {
       sessionKey: ctx.sessionKey, sessionTitle: ctx.sessionTitle,
       appBundle: ctx.appBundle, viewportText: ctx.viewportText,
+      ...(ctx.verificationAnswer && { verificationAnswer: ctx.verificationAnswer }),
+      ...(ctx.supportsVerification && { supportsVerification: true }),
       ...(ctx.draftText !== undefined ? { draftText: ctx.draftText } : {}),
     };
     const signature = JSON.stringify([ctx.sessionKey ?? "", ctx.sessionTitle ?? "", ctx.appBundle ?? "",
-      draftVersion, this.viewportSignature(ctx)]);
+      draftVersion, this.viewportSignature(ctx), this.visibleText(ctx.verificationAnswer), ctx.supportsVerification === true]);
     const changed = signature !== entry.signature;
     const switched = entry.signature !== "" && !sameSession;
     entry.signature = signature;
@@ -416,6 +420,7 @@ export class Precompute {
 
       const cloud = await this.cloudBrief(
         repo, withReplyContext(chunks, this.scrubber), controller.signal, chainRoadmap,
+        { verify: session.supportsVerification === true },
       ).catch(() => undefined);
       if (!isCurrent()) return;
       let body = local;
@@ -423,10 +428,12 @@ export class Precompute {
         const candidate = cloud && draft
           ? { ...cloud.body, next_prompts: respectDraftConstraints(cloud.body.next_prompts, draft) }
           : cloud?.body;
-        if (draft && (!candidate?.next_prompts.length || !honorsDraft({
+        if (candidate?.verification) {
+          body = draft ? pinDraftChain(candidate, draft) : candidate;
+        } else if (draft && (!candidate?.next_prompts.length || (!session.verificationAnswer && !honorsDraft({
           next_prompts: candidate.next_prompts,
           chain: cloud?.hasExplicitCurrent ? candidate.chain : undefined,
-        }, draft))) {
+        }, draft)))) {
           local ??= await this.fillBrief(repo, chunks, primary, chainChunks);
           body = mergeDraftPriority(local, candidate, draft);
         } else {
@@ -457,12 +464,14 @@ export class Precompute {
       && promptKey(body.next_prompts) === promptKey(previous.next_prompts);
     const sameChain = JSON.stringify(body.chain) === JSON.stringify(previous?.chain);
     const sameVisibleContent = samePrompts && sameChain && previous.status_line === body.status_line
-      && previous.apply_mode === mode && previous.draft_id === draftId;
+      && previous.apply_mode === mode && previous.draft_id === draftId
+      && JSON.stringify(previous.verification) === JSON.stringify(body.verification);
     entry.refreshing = false;
     if (sameVisibleContent && previous.compact_brief === body.compact_brief
       && previous.recap_note === body.recap_note && previous.session_key === sessionKey) return;
     entry.published = {
       ...body,
+      verification_mode: body.verification ? "unsure" : "normal",
       apply_mode: mode,
       ...(draftId ? { draft_id: draftId } : {}),
       next_prompts: samePrompts ? previous.next_prompts : body.next_prompts,
@@ -495,6 +504,8 @@ export class Precompute {
     if (intent) ordered.unshift(intent);
     if (viewport) ordered.unshift({ id: "viewport", text: viewport });
     if (draft) ordered.unshift({ id: "draft", text: draft });
+    const verificationAnswer = this.visibleText(session.verificationAnswer);
+    if (verificationAnswer) ordered.unshift({ id: "verification_answer", text: verificationAnswer });
     const chainRoadmap = thread ? chunks.find(chunk => chunk.id === "roadmap" && chunk.text.trim()) : undefined;
     return { chunks: ordered, primary, chainRoadmap };
   }
@@ -554,7 +565,7 @@ export class Precompute {
   }
 
   private async cloudBrief(repo: string, chunks: ContextChunk[], signal: AbortSignal, chainRoadmap?: ContextChunk,
-    { continuation = true, intentTriad = true } = {}) {
+    { continuation = true, intentTriad = true, verify = true } = {}) {
     const { API_KEY, BASE_URL, MODEL = "gpt-4o-mini" } = this.cloud;
     if (!API_KEY) return;
     const endpoint = chatCompletionsURL(BASE_URL);
@@ -577,20 +588,33 @@ export class Precompute {
     }
     if (chainRoadmap && !hasDraft(chunks)) modelChunks.push(chainRoadmap);
     if (habits) modelChunks.push(habits);
-    const response = await this.fetcher(endpoint, modelRequest(endpoint, API_KEY, {
-      model: this.scrubber.scrub(MODEL),
-      temperature: 0.25,
-      response_format: { type: "json_object" },
-      messages: [
-        { role: "system", content: continuation ? briefInstructions : briefInstructionsWithoutContinuation },
-        { role: "user", content: renderModelContext(modelChunks) },
-      ],
-    }, AbortSignal.any([signal, AbortSignal.timeout(12_000)])));
-    if (!response.ok) return;
-    const data = await response.json() as { choices?: { message?: { content?: string } }[] };
-    let candidate: unknown;
-    try { candidate = JSON.parse(data.choices?.[0]?.message?.content ?? "null"); } catch { return; }
+    const request = async (instructions: string, context: ContextChunk[]) => {
+      const response = await this.fetcher(endpoint, modelRequest(endpoint, API_KEY, {
+        model: this.scrubber.scrub(MODEL),
+        temperature: 0.25,
+        response_format: { type: "json_object" },
+        messages: [{ role: "system", content: instructions },
+          { role: "user", content: renderModelContext(context) }],
+      }, AbortSignal.any([signal, AbortSignal.timeout(12_000)])));
+      if (!response.ok) return;
+      const data = await response.json() as { choices?: { message?: { content?: string } }[] };
+      try { return JSON.parse(data.choices?.[0]?.message?.content ?? "null") as unknown; } catch { return; }
+    };
+    const answer = chunks.some(chunk => chunk.id === "verification_answer");
+    const instructions = (continuation ? briefInstructions : briefInstructionsWithoutContinuation)
+      + (answer ? "\n[verification_answer] 是用户刚点选的方向，建议要按这个方向接续当前草稿或对话。" : "");
+    const candidate = await request(instructions, modelChunks);
     const draft = continuation ? chunks.find(chunk => chunk.id === "draft")?.text : undefined;
-    return parseModelBrief(candidate, value => this.scrubber.scrub(value), draft && this.scrubber.scrub(draft));
+    const scrub = (value: string) => this.scrubber.scrub(value);
+    const parsed = parseModelBrief(candidate, scrub, draft && scrub(draft));
+    if (!parsed) return;
+    parsed.body.verification_mode = "normal";
+    const anchors = modelChunks.filter(chunk => chunk.id === "intent_triadic" || chunk.id === "draft");
+    if (verify && !answer && !signal.aborted
+      && verificationMode(parsed.body.next_prompts, anchors.map(chunk => chunk.text)) === "unsure") {
+      const verification = parseVerification(await request(verificationInstructions, anchors).catch(() => undefined), scrub);
+      if (verification) parsed.body = { ...parsed.body, verification_mode: "unsure", verification, next_prompts: [] };
+    }
+    return parsed;
   }
 }

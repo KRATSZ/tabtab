@@ -4,6 +4,9 @@ package struct SuggestionFeedback {
     package struct Observation: Equatable {
         package let event: FeedbackEvent
         package let text: String
+        package var eventID: String? = nil
+        package var adoptionID: String? = nil
+        package var editedTimes: Int? = nil
     }
 
     private struct Display {
@@ -12,9 +15,11 @@ package struct SuggestionFeedback {
     }
 
     private struct Paste {
+        let adoptionID: String
         let baseline: String
         let before: String?
         var established: Bool
+        var edits = 0
     }
 
     private struct Correction {
@@ -26,6 +31,7 @@ package struct SuggestionFeedback {
     private var display: Display?
     private var correction: Correction?
     private var lastDraft: String?
+    private var submittedAt: TimeInterval?
 
     package init() {}
 
@@ -52,16 +58,18 @@ package struct SuggestionFeedback {
 
     package mutating func adopt(_ text: String, expectedDraft: String?, at now: TimeInterval) -> Observation {
         display?.interacted = true
-        let paste = Paste(baseline: Self.trim(expectedDraft ?? text), before: lastDraft.map(Self.trim),
+        let id = UUID().uuidString
+        let paste = Paste(adoptionID: id, baseline: Self.trim(expectedDraft ?? text), before: lastDraft.map(Self.trim),
                          established: expectedDraft != nil)
         correction = Correction(startedAt: now, paste: paste)
         lastDraft = nil
-        return Observation(event: .adopted, text: text)
+        return Observation(event: .adopted, text: text, eventID: id)
     }
+
+    package mutating func expectSubmission(at now: TimeInterval) { submittedAt = now }
 
     package mutating func observeDraft(_ draft: String?, at now: TimeInterval) -> Observation? {
         if let correction, now - correction.startedAt > Self.window { self.correction = nil }
-        guard display != nil || correction != nil else { lastDraft = nil; return nil }
         guard let draft else { return nil }
         if let correction, now < correction.startedAt { return nil }
         let trimmed = Self.trim(draft)
@@ -69,21 +77,27 @@ package struct SuggestionFeedback {
             if let paste = correction?.paste {
                 if trimmed == paste.baseline { correction?.paste?.established = true }
                 else if !paste.established || (lastDraft == nil && trimmed == paste.before) { return nil }
+                else if lastDraft.map(Self.trim) != trimmed { correction?.paste?.edits += 1 }
             }
             lastDraft = draft
             return nil
         }
         let previous = lastDraft
         lastDraft = nil
-        guard let correction, let previous, Self.trim(previous).count >= 6 else { return nil }
+        let submitted = submittedAt.map { now >= $0 && now - $0 <= 2 } ?? false
+        submittedAt = nil
+        guard correction != nil || submitted, let previous, Self.trim(previous).count >= 6 else { return nil }
+        let paste = correction?.paste
         self.correction = nil
-        if let paste = correction.paste, Self.trim(previous) == paste.baseline { return nil }
-        return Observation(event: .corrected, text: previous)
+        if let paste, Self.trim(previous) == paste.baseline { return nil }
+        return Observation(event: .corrected, text: previous, adoptionID: paste?.adoptionID,
+                           editedTimes: paste.map { min(10_000, max(1, $0.edits)) })
     }
 
     package mutating func discardDraft() {
         correction = nil
         lastDraft = nil
+        submittedAt = nil
     }
 
     private static func trim(_ text: String) -> String {

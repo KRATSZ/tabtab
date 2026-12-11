@@ -20,6 +20,8 @@ export interface SessionContext {
   draftText?: string;
   /** Other visible chat text. Older clients may still include the draft here. */
   viewportText?: string;
+  verificationAnswer?: string;
+  supportsVerification?: boolean;
 }
 
 export interface ContextAdapter {

@@ -141,10 +141,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         syncGeneral()
         hud.text = text
         hud.select = { [weak self] index in _ = self?.applySuggestion(index) }
+        hud.selectChoice = { [weak self] index in self?.selectChoice(index) }
         hud.dismiss = { [weak self] in _ = self?.dismissHUD() }
         hud.undo = { [weak self] in _ = self?.undoSuggestion() }
         input.undoSuggestion = { [weak self] in self?.undoSuggestion() ?? false }
         input.draftInteraction = { [weak self] in self?.undoInterruptedByInput() }
+        input.draftSubmit = { [weak self] in
+            guard let self, let target = self.target, self.canReadDraft(for: target) else { return }
+            self.suggestionFeedback.expectSubmission(at: ProcessInfo.processInfo.systemUptime)
+        }
         input.suggestionCount = { [weak self] in self?.hud.suggestionCount ?? 0 }
         input.hudVisibleForTarget = { [weak self] fresh in
             guard let self, let target = self.target else { return false }
@@ -546,13 +551,15 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func contextParams(for target: ActiveTarget) -> RPCRequest.Params {
-        guard let sessionKey = target.contextSessionKey else { return .init(repoPath: target.repo) }
+        guard let sessionKey = target.contextSessionKey else {
+            return .init(repoPath: target.repo, verificationAnswer: context.verificationAnswer, supportsVerification: true)
+        }
         let draftText = canReadDraft(for: target) ? context.lastDraft : nil
         return RPCRequest.Params(
             repoPath: target.repo, sessionKey: sessionKey,
             sessionTitle: target.repositorySource == .sessionUnlocated ? nil : target.sessionTitle,
             appBundle: target.appBundle, viewportText: detector.viewportText(for: target),
-            draftText: draftText)
+            draftText: draftText, verificationAnswer: context.verificationAnswer, supportsVerification: true)
     }
 
     private func fetchContext(for target: ActiveTarget, generation: Int, draftChanged: Bool) {
@@ -683,6 +690,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             hideHUD()
             return
         }
+        let verification = draft.isTyping ? nil : context.brief?.verification
+        let choices = verification.map { HUDChoices(title: $0.question, options: $0.options) }
         hud.show(
             context.presenting(draft: draft.latest), continuation: input.continuation(for: target), library: library, on: target.frame,
             anchor: target.inputFrame, pasteEnabled: target.acceptsPaste,
@@ -691,10 +700,18 @@ final class AppController: NSObject, NSApplicationDelegate {
             showWhenEmpty: hudRevealed && target.acceptsPaste, showsUndo: undoOffer != nil && target.acceptsPaste,
             largeMainlineText: settings?.largeMainlineText ?? false,
             appending: context.applyMode == .continue,
-            updating: (draft.isTyping || context.updating) && !engineFailed)
+            updating: (draft.isTyping || context.updating) && !engineFailed, choices: choices)
         let prompts = hud.suggestionCount > 0 ? context.brief?.nextPrompts ?? [] : []
         let feedback = suggestionFeedback.show(prompts, at: ProcessInfo.processInfo.systemUptime)
         recordSuggestion(feedback, repo: target.repo)
+    }
+
+    private func selectChoice(_ index: Int) {
+        guard let verification = context.brief?.verification, verification.options.indices.contains(index),
+            let target, detector.current()?.sameSwitch(as: target) == true, !draft.isTyping else { return }
+        context.requestFreshDraft(draft.latest, answer: verification.options[index])
+        render()
+        fetchIfNeeded(draftOnly: true)
     }
 
     private func hideHUD(immediately: Bool = false) {
@@ -705,7 +722,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func recordSuggestion(_ feedback: SuggestionFeedback.Observation?, repo: String) {
         guard let feedback else { return }
-        engine.recordSuggestion(event: feedback.event, text: feedback.text, repo: repo)
+        engine.recordSuggestion(feedback, repo: repo)
     }
 
     private func makeProcessObserver(_ session: TTYSession) -> DispatchSourceProcess {

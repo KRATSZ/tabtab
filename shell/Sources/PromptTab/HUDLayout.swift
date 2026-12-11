@@ -248,6 +248,7 @@ package enum HUDLayout {
     }
 
     static let suggestionStatusHeight: CGFloat = 15
+    static let choiceTitleHeight: CGFloat = 44
 
     static func suggestionStatusSpace(shown: Bool) -> CGFloat { shown ? suggestionStatusHeight + spacing : 0 }
 
@@ -261,7 +262,7 @@ package enum HUDLayout {
     package static func hit(
         at point: CGPoint, size: CGSize, suggestions: Int, rowHeight: CGFloat,
         showsRecap: Bool = false, recapExpanded: Bool = false, shortcutWidth: CGFloat? = nil, showsUndo: Bool = false,
-        progressHeight: CGFloat? = nil, showsSuggestionStatus: Bool = false
+        progressHeight: CGFloat? = nil, showsSuggestionStatus: Bool = false, choiceTitle: Bool = false
     ) -> Hit? {
         let y = size.height - point.y
         let right = size.width - horizontalInset
@@ -278,6 +279,7 @@ package enum HUDLayout {
         if showsUndo, (afterProgress..<(afterProgress + undoHeight)).contains(y) { return .undo }
         let firstRow = afterProgress + undoSpace(shown: showsUndo)
             + suggestionStatusSpace(shown: showsSuggestionStatus)
+            + (choiceTitle ? choiceTitleHeight + spacing : 0)
         for index in 0..<min(3, max(0, suggestions)) {
             let top = firstRow + CGFloat(index) * (rowHeight + spacing)
             if (top..<(top + rowHeight)).contains(y) { return .suggestion(index) }
@@ -311,7 +313,7 @@ package struct HUDPlacement {
         for target: CGRect, primary: CGRect, displays: [Display], rows: Int,
         showsFooter: Bool, wrapsSuggestions: Bool, anchor: CGRect? = nil, recapExpanded: Bool = false,
         showsUndo: Bool = false, mainline: HUDLayout.MainlineMetrics? = nil, chainCount: Int = 0,
-        minimumSuggestionWidth: CGFloat = 0, showsSuggestionStatus: Bool = false
+        minimumSuggestionWidth: CGFloat = 0, showsSuggestionStatus: Bool = false, choiceTitle: Bool = false
     ) -> Self? {
         // AX and AppKit both use points. Only the origin and vertical direction differ.
         let window = CGRect(x: target.minX, y: primary.maxY - target.maxY, width: target.width, height: target.height)
@@ -331,6 +333,7 @@ package struct HUDPlacement {
         let fixedHeight = 2 * HUDLayout.verticalInset + HUDLayout.headerHeight + (showsFooter ? 20 : 1)
             + HUDLayout.undoSpace(shown: showsUndo)
             + HUDLayout.suggestionStatusSpace(shown: showsSuggestionStatus)
+            + (choiceTitle ? HUDLayout.choiceTitleHeight + HUDLayout.spacing : 0)
         let rowHeight = wrapsSuggestions ? HUDLayout.expandedRowHeight : HUDLayout.compactRowHeight
         func availableHeight(in bounds: CGRect) -> CGFloat {
             let height = bounds.height - 20

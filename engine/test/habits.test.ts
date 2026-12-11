@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { chmod, mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HabitStore } from "../src/habits";
+import { adoptionWeight, correctionSimilarity, dismissalWeight, HabitStore } from "../src/habits";
 
 const day = 86_400_000;
 const repoPath = "/repository";
@@ -46,7 +46,7 @@ test("habit migrations are idempotent and secure new and existing databases", as
 
     const db = new Database(path, { readonly: true });
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
       expect(db.query("SELECT source, prompt_id, repo_hash, event, occurred_at FROM habit_events").all()).toEqual([{
         source: "template", prompt_id: "daily", event: "adopted", occurred_at: 1234,
         repo_hash: createHash("sha256").update(repoPath).digest("hex"),
@@ -136,7 +136,7 @@ test("version-one database migration clears existing draft bytes and preserves r
   }
 });
 
-test("v2 to v4 preserves rows, indexes, scores and existing event IDs, and accepts dismissals", async () => {
+test("v2 to v5 preserves rows, indexes, scores and existing event IDs, and accepts dismissals", async () => {
   const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
   const path = join(dir, "habits.sqlite");
   seedLegacyDatabase(path, 2, null);
@@ -149,7 +149,7 @@ test("v2 to v4 preserves rows, indexes, scores and existing event IDs, and accep
     expect(store.briefSamples(repoPath, 6)).toEqual([]);
     const db = new Database(path, { readonly: true });
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
       expect(db.query("SELECT * FROM habit_events ORDER BY sequence").all()).toEqual([
         { sequence: 17, source: "template", prompt_id: "daily", repo_hash: hash(repoPath),
           event: "adopted", occurred_at: 1234, example_text: null, event_id: "legacy-17" },
@@ -159,7 +159,7 @@ test("v2 to v4 preserves rows, indexes, scores and existing event IDs, and accep
           event: "dismissed", occurred_at: 1234, example_text: null, event_id: "event-20" },
       ]);
       expect(db.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name LIKE 'habits_%' ORDER BY name").all())
-        .toEqual([{ name: "habits_prompt" }, { name: "habits_repo" }]);
+        .toEqual([{ name: "habits_phrase_dismissals" }, { name: "habits_prompt" }, { name: "habits_repo" }]);
     } finally { db.close(); }
   } finally {
     store.close();
@@ -248,6 +248,48 @@ test("clearing habits removes persistent events and in-memory examples", async (
       expect(reopened.briefSamples(repoPath, 6)).toEqual([]);
     } finally { reopened.close(); }
     expect(await Bun.file(path).text()).not.toContain("Fixture correction");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("grades normalized Unicode edits and decays dismissals in ten-day steps", () => {
+  expect(correctionSimilarity("abcdefghij", "abcdefghiX")).toBe(0.9);
+  expect(correctionSimilarity("abcdefghij", "abcdefXXXX")).toBe(0.6);
+  expect(correctionSimilarity("🟢你好", "🟢你好呀")).toBe(0.75);
+  expect([null, 0.9, 0.85, 0.6, 0.59].map(adoptionWeight)).toEqual([1, 1.5, 0.8, 0.8, 0.5]);
+  expect([0, 30, 39, 40, 50].map(days => dismissalWeight(days * day))).toEqual([1, 1, 1, 0.5, 0.25]);
+});
+
+test("weights the linked adoption once and stores only correction metadata", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "prompt-tab-feedback-"));
+  const path = join(dir, "habits.sqlite");
+  let now = 60 * day;
+  const store = new HabitStore(path, () => now);
+  try {
+    const cases = [
+      ["high", "abcdefghij", "abcdefghiX", 1.5],
+      ["mid", "klmnopqrst", "klmnopXXXX", 0.8],
+      ["low", "0123456789", "01234XXXXX", 0.5],
+    ] as const;
+    for (const [id, original, edited] of cases) {
+      store.recordSuggestion({ repoPath, event: "adopted", text: original, eventId: id });
+      const correction = { repoPath, event: "corrected", text: edited, eventId: id + "-edit", adoptionId: id, editedTimes: 3 } as const;
+      store.recordSuggestion(correction);
+      store.recordSuggestion(correction);
+    }
+    const prompts = cases.map(([, text]) => ({ source: "brief", id: hash(text).slice(0, 16) }));
+    const scores = store.scores(prompts, repoPath);
+    expect(prompts.map(prompt => HabitStore.scoreFor(scores, prompt))).toEqual(cases.map(([, , , weight]) => 2 * weight / (1 + 2 * weight)));
+    expect(store.phraseSuggestions(repoPath, [])).toEqual([]);
+    now += 2 * day;
+    store.recordSuggestion({ repoPath, event: "corrected", text: "Independent submitted example" });
+    const db = new Database(path, { readonly: true });
+    try {
+      expect(db.query("SELECT edited_times, last_edit_days_ago FROM sample_feedback ORDER BY adoption_sequence").all())
+        .toEqual(Array(3).fill({ edited_times: 3, last_edit_days_ago: 2 }));
+    } finally { db.close(); }
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

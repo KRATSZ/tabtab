@@ -4,7 +4,7 @@ import {
   mkdtempSync, openSync, readdirSync, readSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync,
 } from "node:fs";
 import { basename, dirname, join, relative, sep } from "node:path";
-import { HabitStore } from "./habits";
+import { HabitStore, type PhraseSuggestion } from "./habits";
 import { parseTemplate, templatesDirectory, type PhraseOrigin } from "./library";
 import { phraseFingerprint, phraseSentences } from "./phrase-discovery";
 
@@ -257,7 +257,7 @@ export class PhraseStore {
     });
   }
 
-  suggestions(repo: string) {
+  suggestions(repo: string): PhraseSuggestion[] {
     return this.inDirectory(directory => this.suggestionsAt(directory, repo));
   }
 

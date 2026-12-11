@@ -124,11 +124,14 @@ test("discovery clusters variants, uses the newest sentence, and suppresses twic
     habits.recordSuggestion({ repoPath: repo, event: "corrected", text: phraseText, eventId: "once" });
     advance(1);
     habits.recordSuggestion({ repoPath: repo, event: "adopted", text: "先跑失败用例，把报错和原因贴出来。" });
-    expect(phrases.suggestions(repo)).toEqual([]);
+    expect(phrases.suggestions(repo)[0]).toMatchObject({ count: 2 });
     advance(1);
     habits.recordSuggestion({ repoPath: repo, event: "corrected", text: "上下文无关。先跑失败用例，把完整报错和原因贴出来！" });
     const [suggestion] = phrases.suggestions(repo);
     expect(suggestion.text).toBe("先跑失败用例，把完整报错和原因贴出来！");
+    expect(suggestion.count).toBe(3);
+    expect(suggestion.similarity).toBeGreaterThanOrEqual(0.6);
+    expect(suggestion.similarity).toBeLessThan(1);
     expect(phrases.suggestions("/elsewhere")).toEqual([]);
     phrases.dismiss(repo, suggestion.id);
     expect(phrases.suggestions(repo)).toEqual([suggestion]);
@@ -176,7 +179,7 @@ test("only the three most frequent candidates appear and accepting inserts a dis
     expect(phrases.list()).toContainEqual(created);
   }));
 
-test("v3 migrates transactionally to v4 and backfills only recent samples without changing existing rows", () =>
+test("v3 migrates transactionally to v5 and backfills only recent samples without changing existing rows", () =>
   fixture(({ home }) => {
     const path = join(home, "v3.sqlite");
     const db = new Database(path);
@@ -201,7 +204,7 @@ test("v3 migrates transactionally to v4 and backfills only recent samples withou
       const habits = new HabitStore(path, () => 60 * day);
       const check = new Database(path, { readonly: true });
       try {
-        expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+        expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 5 });
         expect(check.query("SELECT * FROM habit_events").all()).toEqual(oldEvents);
         expect(check.query("SELECT * FROM suggestion_samples").all()).toEqual(oldSamples);
         expect(check.query("SELECT SUM(count) AS total, typeof(fingerprint) AS type FROM phrase_occurrences").get())
@@ -294,4 +297,24 @@ test("model habits include five ranked personal phrases, preserve existing top e
       expect(modelInput).not.toContain("先给方案");
       expect(modelInput).not.toContain("fixture-secret");
     } finally { compute.close(); library.close(); }
+  }));
+
+test("a repeated phrase after the dismissal decay starts a fresh count", () =>
+  fixture(({ phrases, habits, advance }) => {
+    const send = () => habits.recordSuggestion({ repoPath: repo, event: "corrected", text: phraseText });
+    send();
+    expect(phrases.suggestions(repo)).toEqual([]);
+    send();
+    const [candidate] = phrases.suggestions(repo);
+    expect(candidate).toMatchObject({ count: 2, similarity: 1 });
+    phrases.dismiss(repo, candidate.id);
+    phrases.dismiss(repo, candidate.id);
+    advance(40);
+    send();
+    expect(phrases.suggestions(repo)).toEqual([]);
+    send();
+    const [again] = phrases.suggestions(repo);
+    expect(again).toMatchObject({ count: 2, similarity: 1 });
+    phrases.dismiss(repo, again.id);
+    expect(phrases.suggestions(repo)).toHaveLength(1);
   }));

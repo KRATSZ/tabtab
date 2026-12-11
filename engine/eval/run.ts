@@ -25,7 +25,7 @@ export type EvalCase = {
 type ModelResponse = { model?: string; choices?: { finish_reason?: string; message?: { content?: string } }[] };
 type Generation = {
   prompts: string[]; judgedPrompts?: string[]; raw: string; finishReason?: string; model?: string;
-  elapsedMs?: number; requestMs?: number[];
+  elapsedMs?: number; requestMs?: number[]; askedVerification?: boolean;
 };
 export type ScoredRun = {
   caseId: string; repeat: number; generations: Record<Arm, Generation>;
@@ -39,7 +39,7 @@ export type EvalResult = {
   example?: { caseId: string; repeat: number; userMessage: string };
 };
 type CloudRunner = {
-  cloudBrief: (...args: any[]) => Promise<{ body: { next_prompts: string[] } } | undefined>;
+  cloudBrief: (...args: any[]) => Promise<{ body: { next_prompts: string[]; verification_mode?: string } } | undefined>;
   close(): void;
 };
 type RunnerClass = new (adapters: [], config: CloudConfig, debounce: number, poll: number, fetcher: typeof fetch) => CloudRunner;
@@ -91,7 +91,7 @@ async function generate(Runner: RunnerClass, arm: Arm, example: EvalCase, cloud:
   const draft = arm === "full" ? example.chunks.find(chunk => chunk.id === "draft")?.text : undefined;
   let reply: ModelResponse | undefined;
   const fetcher = (async (url: URL, request: RequestInit) => {
-    if (capture) {
+    if (capture && !requestMs.length) {
       const sent = JSON.parse(String(request.body));
       capture(sent.messages.find((message: { role: string }) => message.role === "user").content);
     }
@@ -109,11 +109,12 @@ async function generate(Runner: RunnerClass, arm: Arm, example: EvalCase, cloud:
     const parsed = arm === "baseline"
       ? await compute.cloudBrief(chunks, new AbortController().signal)
       : await compute.cloudBrief(root, chunks, new AbortController().signal, undefined,
-        { continuation: arm === "full", intentTriad: arm === "full" });
+        { continuation: arm === "full", intentTriad: arm === "full", verify: arm === "full" });
     const choice = reply?.choices?.[0];
     const prompts = (parsed?.body.next_prompts ?? []).map(redact);
     return {
       prompts,
+      ...(parsed?.body.verification_mode === "unsure" && { askedVerification: true }),
       ...(draft?.trim() && { judgedPrompts: prompts.map(text => redact(joinDraftContinuation(draft, text))) }),
       raw: redact(choice?.message?.content ?? ""),
       ...(choice?.finish_reason && { finishReason: redact(choice.finish_reason) }),
