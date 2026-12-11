@@ -88,7 +88,7 @@ package struct Brief: Codable, Equatable {
     }
 
     func resolvingVerification() -> Brief {
-        Brief(statusLine: statusLine, nextPrompts: nextPrompts, compactBrief: compactBrief,
+        Brief(statusLine: statusLine, nextPrompts: [], compactBrief: compactBrief,
               updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain)
     }
 }

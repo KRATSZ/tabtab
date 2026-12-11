@@ -101,7 +101,7 @@ package enum DesktopDraft {
         let left = Array(previous)
         let right = Array(current)
         let length = max(left.count, right.count)
-        if abs(left.count - right.count) * 5 > length { return true }
+        if abs(left.count - right.count) * 5 > left.count { return true }
         let prefix = zip(left, right).prefix { $0.0 == $0.1 }.count
         let suffix = zip(left.dropFirst(prefix).reversed(), right.dropFirst(prefix).reversed())
             .prefix { $0.0 == $0.1 }.count
@@ -122,9 +122,9 @@ package enum DesktopDraft {
         return prior[b.count] > threshold
     }
 
-    static func adjust(_ prompts: [String], for draft: String) -> [String] {
+    static func adjust(_ prompts: [String], for value: String) -> [String] {
         let punctuation = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
-        let draft = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let tail = draft.suffix(80).trimmingCharacters(in: punctuation)
         var seen = Set<String>()
         return prompts.compactMap { prompt in
@@ -138,10 +138,11 @@ package enum DesktopDraft {
             let clipped = String(remainder.prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
             let key = clipped.trimmingCharacters(in: punctuation)
             guard !key.isEmpty, seen.insert(key).inserted else { return nil }
-            if let last = draft.unicodeScalars.last, punctuation.contains(last) {
+            if let last = value.unicodeScalars.last, punctuation.contains(last) {
                 return clipped.trimmingCharacters(in: punctuation)
             }
-            return clipped
+            let separator = DraftSeparator.beforeSuggestion(after: value, suggestion: clipped, terminal: false)
+            return separator == .comma ? separator.rawValue + String(clipped.prefix(79)) : clipped
         }
     }
 }

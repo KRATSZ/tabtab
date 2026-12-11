@@ -53,4 +53,41 @@ struct SummonPresentationChecks {
             checkFalse(presentation.hideForSwitch)
         }
     }
+    func testAccessibilityGrantRetriesOnceInTheOriginalApplication() {
+        var retry = AccessibilityRetry()
+        checkEqual(AccessibilityRetry.interval, 2)
+        checkEqual(AccessibilityRetry.settingsPane.lastPathComponent, "Security.prefPane")
+        checkFalse(retry.isChecking)
+        retry.opened(for: 42)
+        checkTrue(retry.isChecking)
+        checkFalse(retry.observed(granted: false))
+        checkFalse(retry.takeRetry(for: 42))
+        checkTrue(retry.observed(granted: true))
+        checkFalse(retry.isChecking)
+        checkFalse(retry.takeRetry(for: 43))
+        checkTrue(retry.takeRetry(for: 42))
+        checkFalse(retry.takeRetry(for: 42))
+    }
+
+    func testStarterCardsAppearOnlyOnTheFirstEmptyHUD() throws {
+        var guide = WarmupGuide(seen: false)
+        checkFalse(guide.offersCards(draft: nil))
+        checkFalse(guide.offersCards(draft: "已有草稿"))
+        checkTrue(guide.offersCards(draft: ""))
+        checkTrue(guide.presented(cards: true))
+        checkTrue(guide.isShowing)
+        checkFalse(guide.presented(cards: true))
+        guide.finish()
+        checkFalse(guide.offersCards(draft: ""))
+        checkFalse(WarmupGuide(seen: true).offersCards(draft: ""))
+
+        let keys = IntentCopy.starters + [IntentCopy.starterTitle, IntentCopy.verify, IntentCopy.accessibility,
+            IntentCopy.openAccessibility, IntentCopy.waitingForAccessibility, IntentCopy.settingsFailed,
+            IntentCopy.phraseTitle, IntentCopy.phraseQuestion, IntentCopy.phraseSimilarity, IntentCopy.phraseCount]
+        for language in ["en", "zh-Hans", "zh-Hant"] {
+            let strings = try AppText.strings(language: language)
+            for key in keys { checkTrue(strings[key]?.isEmpty == false) }
+        }
+    }
+
 }

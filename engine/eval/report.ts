@@ -232,6 +232,7 @@ export async function writeReport(result: EvalResult) {
       table(result.cases, result, previous),
       ...(result.phase === "final" ? [
         `完整组 ${suggestionCount}/${result.runs.length} 次有可评分建议。${verificationCount} 次触发确认问题。回放未模拟用户点选，因此这些问题计入覆盖率，猜中率沿用有候选的口径。`,
+        `把所有无候选的生成按 0 分计入，完整组猜中率为 ${pct(mean(result.runs.map(run => measures(run, "full").match)))}。`,
       ] : []),
       ...(before !== undefined && after !== undefined ? [
         `完整组较历史 ${pct(before)} ${after >= before ? "上升" : "下降"} ${Math.abs((after - before) * 100).toFixed(1)} 个百分点。${after >= 0.25 ? "达到" : "未达到"} 25% 目标。`,

@@ -269,3 +269,16 @@
 "Couldn’t save the phrase." = "Couldn’t save the phrase.";
 "Couldn’t delete the phrase." = "Couldn’t delete the phrase.";
 "Couldn’t update the phrase suggestion." = "Couldn’t update the phrase suggestion.";
+
+"Help me write a unit test" = "Help me write a unit test";
+"Check why Chinese text is garbled in the export" = "Check why Chinese text is garbled in the export";
+"Run the tests first and fix the failures" = "Run the tests first and fix the failures";
+"Pick a starter prompt" = "Pick a starter prompt";
+"Confirm your intent" = "Confirm your intent";
+"Accessibility permission is needed" = "Accessibility permission is needed";
+"Open Accessibility Settings" = "Open Accessibility Settings";
+"Waiting for Accessibility permission…" = "Waiting for Accessibility permission…";
+"Couldn’t open System Settings." = "Couldn’t open System Settings.";
+"Suggested phrases" = "Suggested phrases";
+"Similarity %@" = "Similarity %@";
+"Used %@ times" = "Used %@ times";

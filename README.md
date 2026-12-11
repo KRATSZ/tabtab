@@ -177,4 +177,8 @@ Devin 和 Harness 可用 `repositories` 补充通过窗口标题匹配的 Git �
 
 粘贴通过短暂替换系统剪贴板完成。宿主先备份全部条目和类型。提示词库回填会先模拟与缓冲区中触发符和查询词等长的退格，再模拟 ⌘V，约 450 毫秒后恢复剪贴板。期间检测到新复制操作时会保留后者。延迟读取剪贴板的应用可能错过回填，系统剪贴板历史工具也可能记录短暂出现的草稿。
 
+## Recent improvements
+
+- Intent reasoning with P0/P1/P2 framework。根据问题、尝试和目标生成建议，利用纠偏调整采纳权重，并在首次使用时提供可直接回填的示例。评估数据见 [32 条场景盲评](engine/eval/REPORT.md#p0-评估)。
+
 [路线图](docs/ROADMAP.md) · [人工验收](docs/MANUAL_TEST.md) · [第 2 轮用户测试](docs/USER_TEST_REPORT.md) · [性能与冒烟](docs/PERF.md) · [MIT License](LICENSE)

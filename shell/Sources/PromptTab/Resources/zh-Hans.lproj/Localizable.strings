@@ -269,3 +269,16 @@
 "Couldn’t save the phrase." = "无法保存这条常用语。";
 "Couldn’t delete the phrase." = "无法删除这条常用语。";
 "Couldn’t update the phrase suggestion." = "无法更新这条推荐。";
+
+"Help me write a unit test" = "帮我写一个单元测试";
+"Check why Chinese text is garbled in the export" = "检查一下导出时中文乱码";
+"Run the tests first and fix the failures" = "先跑一遍测试，把失败的修掉";
+"Pick a starter prompt" = "选一个示例开始";
+"Confirm your intent" = "确认你的意图";
+"Accessibility permission is needed" = "需要辅助功能权限";
+"Open Accessibility Settings" = "打开辅助功能设置";
+"Waiting for Accessibility permission…" = "正在等待辅助功能授权…";
+"Couldn’t open System Settings." = "无法打开系统设置。";
+"Suggested phrases" = "推荐收藏";
+"Similarity %@" = "相似度 %@";
+"Used %@ times" = "计数 %@ 次";

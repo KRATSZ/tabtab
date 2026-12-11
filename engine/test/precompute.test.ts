@@ -1351,3 +1351,25 @@ test("an unsure brief publishes buttons and a selection refreshes the same draft
     expect(requests[2][1].content).toContain("[verification_answer]\n核对导出编码");
   } finally { compute.close(); }
 });
+
+test("a draft-grounded continuation is assessed as the text the user will actually submit", async () => {
+  let calls = 0;
+  const fetcher = (async () => {
+    calls++;
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      status_line: "正在检查导出编码", compact_brief: "正在核对导出条件",
+      next_prompts: ["先列出复现步骤并补上覆盖空值的回归测试"],
+      chain: [{ label: "核对导出编码", state: "current" }],
+    }) } }] });
+  }) as typeof fetch;
+  const compute = new Precompute([], { API_KEY: "test-key" }, 5, 0, fetcher);
+  const repo = "/grounded-draft";
+  const ctx = { draftText: "核对表格导出时中文乱码与编码问题", supportsVerification: true };
+  try {
+    compute.refresh(repo, ctx);
+    await until(() => compute.get(repo, ctx).state === "ready");
+    expect(ready(compute, repo, ctx).verification_mode).toBe("normal");
+    expect(ready(compute, repo, ctx).next_prompts).toEqual(["先列出复现步骤并补上覆盖空值的回归测试"]);
+    expect(calls).toBe(1);
+  } finally { compute.close(); }
+});

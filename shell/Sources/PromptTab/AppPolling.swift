@@ -136,6 +136,7 @@ package struct ContextPolling {
         evaluatedDraft = text
         if answer != nil { brief = brief?.resolvingVerification() }
         forceRequested = true
+        loading = brief == nil
         updating = brief != nil
     }
 

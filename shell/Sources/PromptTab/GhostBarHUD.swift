@@ -74,6 +74,7 @@ private final class HUDHostingView: NSHostingView<HUDContent> {
 struct HUDChoices: Equatable {
     let title: String
     let options: [String]
+    var accessibilityTitle: String? = nil
 }
 
 struct HUDContent: View {
@@ -166,6 +167,7 @@ struct HUDContent: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .frame(height: HUDLayout.choiceTitleHeight, alignment: .topLeading)
                 .help(choices.title)
+                .accessibilityLabel(choices.accessibilityTitle ?? choices.title)
             ForEach(choices.options.indices, id: \.self) { index in
                 Button { select?(index) } label: {
                     HStack(spacing: 7) {
@@ -835,19 +837,31 @@ final class GhostBarHUD {
 }
 
 @MainActor
-final class SummonNotice {
+final class SummonNotice: NSObject {
     private let panel = GhostPanel(interactive: false)
     private lazy var surface = panel.makeSurface()
     private let label = NSTextField(wrappingLabelWithString: "")
+    private let button = NSButton(title: "", target: nil, action: nil)
     private let dismissal = DeferredAction()
+    private var action: (() -> Void)?
 
-    init() {
+    override init() {
+        super.init()
         label.font = .systemFont(ofSize: 14, weight: .medium)
         label.alignment = .center
         surface.addSubview(label)
+        button.target = self
+        button.action = #selector(activate)
+        button.bezelStyle = .rounded
+        surface.addSubview(button)
+        panel.hit = { [weak self] point in
+            self?.action != nil && self?.surface.bounds.contains(point) == true ? .suggestion(0) : nil
+        }
+        panel.activateHit = { [weak self] _ in self?.activate() }
     }
 
-    func show(_ message: String, near window: CGRect?) {
+    func show(_ message: String, near window: CGRect?, buttonTitle: String? = nil, retain: Bool = false,
+              action: (() -> Void)? = nil) {
         let screens = NSScreen.screens
         guard let primary = screens.first else { return }
         let appWindow = window.map {
@@ -858,23 +872,35 @@ final class SummonNotice {
         let visible = screen.visibleFrame
         let inset: CGFloat = 12
         label.stringValue = message
+        button.title = buttonTitle ?? ""
+        button.isHidden = buttonTitle == nil
+        self.action = action
+        panel.ignoresMouseEvents = action == nil
+        panel.cancelPress()
         let maxWidth = min(420, visible.width - 4 * inset)
         let size = label.attributedStringValue.boundingRect(
             with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading])
-        let width = ceil(size.width) + 2 * inset
-        let height = ceil(size.height) + 2 * inset
+        let buttonHeight: CGFloat = buttonTitle == nil ? 0 : 30
+        let width = max(ceil(size.width), button.isHidden ? 0 : min(maxWidth, button.intrinsicContentSize.width)) + 2 * inset
+        let height = ceil(size.height) + buttonHeight + 2 * inset
         let x = min(max((appWindow?.midX ?? visible.midX) - width / 2, visible.minX + inset),
                     visible.maxX - width - inset)
         let y = min(appWindow?.maxY ?? visible.maxY, visible.maxY) - height - inset
         panel.setFrame(CGRect(x: x, y: max(y, visible.minY + inset), width: width, height: height), display: false)
-        label.frame = surface.bounds.insetBy(dx: inset, dy: inset)
+        label.frame = CGRect(x: inset, y: inset + buttonHeight, width: width - 2 * inset, height: ceil(size.height))
+        button.frame = CGRect(x: inset, y: inset - 2, width: width - 2 * inset, height: buttonHeight)
         panel.orderFrontRegardless()
-        dismissal.schedule(after: 2) { [weak self] in self?.hide() }
+        dismissal.cancel()
+        if !retain { dismissal.schedule(after: 2) { [weak self] in self?.hide() } }
     }
+
+    @objc private func activate() { action?() }
 
     func hide() {
         dismissal.cancel()
+        action = nil
+        panel.cancelPress()
         panel.orderOut(nil)
     }
 }

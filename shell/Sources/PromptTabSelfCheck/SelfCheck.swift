@@ -50,6 +50,10 @@ enum PromptTabSelfCheck {
             SummonPresentationChecks().testFirstPressOnNewInputRevealsWithoutHidingForTheSwitch)
         run("SummonPresentationTests.testExplicitSummonClearsDismissalAndKeepsVisibleHUDOpen",
             SummonPresentationChecks().testExplicitSummonClearsDismissalAndKeepsVisibleHUDOpen)
+        run("SummonPresentationTests.testAccessibilityGrantRetriesOnceInTheOriginalApplication",
+            SummonPresentationChecks().testAccessibilityGrantRetriesOnceInTheOriginalApplication)
+        run("SummonPresentationTests.testStarterCardsAppearOnlyOnTheFirstEmptyHUD",
+            SummonPresentationChecks().testStarterCardsAppearOnlyOnTheFirstEmptyHUD)
         run(
             "CodexComposerTests.testDraftPrefersValueAndFallsBackToOrderedStaticText",
             CodexComposerChecks().testDraftPrefersValueAndFallsBackToOrderedStaticText)

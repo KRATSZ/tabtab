@@ -67,15 +67,15 @@ struct PhraseSettingsView: View {
 
     private var suggestions: some View {
         SettingsCard(spacing: 10) {
-            Text(text("Suggested phrases")).font(.subheadline.weight(.semibold))
-            Text(text("You say this often. Save it?")).font(.headline)
+            Text(text(IntentCopy.phraseTitle)).font(.subheadline.weight(.semibold))
+            Text(text(IntentCopy.phraseQuestion)).font(.headline)
             ForEach(state.candidates) { candidate in
                 VStack(alignment: .leading, spacing: 6) {
                     Text(candidate.text).fixedSize(horizontal: false, vertical: true)
                     if let similarity = candidate.similarity, let count = candidate.count {
                         HStack(spacing: 10) {
-                            Text(text.format("Similarity %@", similarity.formatted(.percent.precision(.fractionLength(0)))))
-                            Text(text.format("Used %@", count.formatted()))
+                            Text(text.format(IntentCopy.phraseSimilarity, similarity.formatted(.percent.precision(.fractionLength(0)))))
+                            Text(text.format(IntentCopy.phraseCount, count.formatted()))
                         }
                         .font(.caption)
                         .foregroundStyle(.secondary)

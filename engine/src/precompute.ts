@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { CodexAdapter, GitAdapter, activeAppId, extractIntentTriad, isTranscript, lastTurnChunk, transcriptTurns, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
 import { SecretScrubber } from "./scrubber";
 import { chatCompletionsURL, modelRequest, type CloudConfig } from "./config";
-import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, localBrief, parseModelBrief, parseVerification,
+import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, joinDraftContinuation, localBrief, parseModelBrief, parseVerification,
   pinDraftChain, recentIntentChunk, verificationInstructions, verificationMode, type BriefBody } from "./brief";
 import { fileChainSteps } from "./chain";
 import { honorsDraft, mergeDraftPriority, respectDraftConstraints } from "./draft-priority";
@@ -610,8 +610,15 @@ export class Precompute {
     if (!parsed) return;
     parsed.body.verification_mode = "normal";
     const anchors = modelChunks.filter(chunk => chunk.id === "intent_triadic" || chunk.id === "draft");
+    // An anchored continuation is read with the draft, just as it is when the user applies it.
+    // A suffix without evidence of draft grounding cannot gain overlap from the draft alone.
+    const grounded = draft && honorsDraft({
+      next_prompts: parsed.body.next_prompts, chain: parsed.hasExplicitCurrent ? parsed.body.chain : undefined,
+    }, draft);
+    const suggestions = grounded && draft
+      ? parsed.body.next_prompts.map(suffix => joinDraftContinuation(draft, suffix)) : parsed.body.next_prompts;
     if (verify && !answer && !signal.aborted
-      && verificationMode(parsed.body.next_prompts, anchors.map(chunk => chunk.text)) === "unsure") {
+      && verificationMode(suggestions, anchors.map(chunk => chunk.text)) === "unsure") {
       const verification = parseVerification(await request(verificationInstructions, anchors).catch(() => undefined), scrub);
       if (verification) parsed.body = { ...parsed.body, verification_mode: "unsure", verification, next_prompts: [] };
     }

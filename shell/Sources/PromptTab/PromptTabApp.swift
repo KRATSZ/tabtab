@@ -43,6 +43,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let log = Logger(subsystem: "com.prompttab.app", category: "Engine")
     private let permissions = InputPermissions()
     private var permissionStatus = InputPermissions.Status(accessibility: false, inputMonitoring: false)
+    private var accessibilityRetry = AccessibilityRetry()
+    private let accessibilityRetryWork = DeferredAction()
     private let requestTermination: @MainActor (AppController) -> Void
     private let hud = GhostBarHUD()
     private let summonNotice = SummonNotice()
@@ -83,6 +85,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var target: ActiveTarget?
     private var context = ContextPolling()
     private var draft = DraftPolling()
+    private static let warmupPreference = "didSeeFirstSuggestionHUD"
+    private var warmup = WarmupGuide(seen: UserDefaults.standard.bool(forKey: AppController.warmupPreference))
     private var suggestionFeedback = SuggestionFeedback()
     private let draftWork = DeferredAction()
     private var terminating = false
@@ -275,6 +279,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         cancelUndoSelection()
         undoCheck.cancel()
         cancelSummon()
+        accessibilityRetryWork.cancel()
         hideHUD()
         resetDraft()
         input.stopListening()
@@ -303,7 +308,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                     case NSWorkspace.didActivateApplicationNotification:
                         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return }
                         if self.target?.pid != app.processIdentifier { self.hideHUD(immediately: true) }
-                        self.summonNotice.hide()
+                        if !self.accessibilityRetry.isChecking { self.summonNotice.hide() }
                         if let pending = self.undoOffer, pending.target.pid != app.processIdentifier {
                             self.finishUndo(Self.undoTargetChanged)
                         }
@@ -354,7 +359,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func update(_ reason: UpdateReason = .periodic) {
         guard !terminating else { return }
-        permissionStatus = permissions.check()
+        if !accessibilityRetry.isChecking { permissionStatus = permissions.check() }
         settings?.updatePermissions(permissionStatus)
         let enabled = !paused && permissionStatus.allGranted && !reloading
         if !enabled {
@@ -365,6 +370,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         input.setListening(enabled)
         updateStatusItem()
         let app = enabled ? detector.watchedApplication() : nil
+        let reason = accessibilityRetry.takeRetry(for: app?.processIdentifier) ? .summon : reason
         let now = ProcessInfo.processInfo.systemUptime
         if enabled { prepareAccessibility(for: app, now: now, reason: reason) }
         focusObserver.observe(pid: app?.processIdentifier)
@@ -690,8 +696,14 @@ final class AppController: NSObject, NSApplicationDelegate {
             hideHUD()
             return
         }
+        let canWarmUp = library == nil && input.continuation(for: target) == nil && canReadDraft(for: target)
+        let offersWarmup = canWarmUp && warmup.offersCards(draft: draft.latest)
+        if warmup.isShowing && !offersWarmup { warmup.finish() }
         let verification = draft.isTyping ? nil : context.brief?.verification
-        let choices = verification.map { HUDChoices(title: $0.question, options: $0.options) }
+        let choices = offersWarmup
+            ? HUDChoices(title: text(IntentCopy.starterTitle), options: IntentCopy.starters.map { text($0) })
+            : verification.map { HUDChoices(title: $0.question, options: $0.options,
+                accessibilityTitle: text(IntentCopy.verify) + ". " + $0.question) }
         hud.show(
             context.presenting(draft: draft.latest), continuation: input.continuation(for: target), library: library, on: target.frame,
             anchor: target.inputFrame, pasteEnabled: target.acceptsPaste,
@@ -701,12 +713,20 @@ final class AppController: NSObject, NSApplicationDelegate {
             largeMainlineText: settings?.largeMainlineText ?? false,
             appending: context.applyMode == .continue,
             updating: (draft.isTyping || context.updating) && !engineFailed, choices: choices)
+        if hud.isVisible && library == nil && target.acceptsPaste && (!canWarmUp || draft.latest != nil)
+            && warmup.presented(cards: offersWarmup) {
+            UserDefaults.standard.set(true, forKey: Self.warmupPreference)
+        }
         let prompts = hud.suggestionCount > 0 ? context.brief?.nextPrompts ?? [] : []
         let feedback = suggestionFeedback.show(prompts, at: ProcessInfo.processInfo.systemUptime)
         recordSuggestion(feedback, repo: target.repo)
     }
 
     private func selectChoice(_ index: Int) {
+        if warmup.isShowing {
+            applyStarter(index)
+            return
+        }
         guard let verification = context.brief?.verification, verification.options.indices.contains(index),
             let target, detector.current()?.sameSwitch(as: target) == true, !draft.isTyping else { return }
         context.requestFreshDraft(draft.latest, answer: verification.options[index])
@@ -714,7 +734,28 @@ final class AppController: NSObject, NSApplicationDelegate {
         fetchIfNeeded(draftOnly: true)
     }
 
+    private func applyStarter(_ index: Int) {
+        guard IntentCopy.starters.indices.contains(index), draft.latest == "", let target,
+            permissionStatus.allGranted, canReadDraft(for: target) else { return }
+        let prompt = text(IntentCopy.starters[index])
+        var undo: SuggestionUndo?
+        guard injector.insert(prompt, into: target.pid, validate: {
+            guard let fresh = self.validInsertionTarget(target), let focus = fresh.focus,
+                let before = DraftSnapshot(focus: focus), before.matchesText("") else { return false }
+            undo = SuggestionUndo(before: before, inserted: prompt)
+            return true
+        }) else { return }
+        warmup.finish()
+        freshDraftRequestedAt = nil
+        draftWork.cancel()
+        draft.capture(prompt)
+        context.requestFreshDraft(prompt, answer: prompt)
+        offerUndo(undo, for: target)
+        fetchIfNeeded(draftOnly: true)
+    }
+
     private func hideHUD(immediately: Bool = false) {
+        warmup.finish()
         let feedback = suggestionFeedback.show([], at: ProcessInfo.processInfo.systemUptime)
         if let target { recordSuggestion(feedback, repo: target.repo) }
         hud.hide(immediately: immediately)
@@ -1022,12 +1063,50 @@ final class AppController: NSObject, NSApplicationDelegate {
         let feedback = detector.summonFailure(
             bundle: app?.bundleIdentifier, permissionsGranted: permissionStatus.allGranted,
             canGuide: !paused && !reloading && !IsSecureEventInputEnabled())
+        if accessibilityRetry.isChecking { return }
+        if feedback == .permissions && !permissionStatus.accessibility {
+            let frame = app.flatMap { detector.focusedWindowFrame(pid: $0.processIdentifier) }
+            summonNotice.show(text(IntentCopy.accessibility), near: frame,
+                buttonTitle: text(IntentCopy.openAccessibility), retain: true) { [weak self] in
+                self?.openAccessibilitySettings(for: app?.processIdentifier, near: frame)
+            }
+            return
+        }
         if let key = feedback.messageKey {
             let frame = app.flatMap { detector.focusedWindowFrame(pid: $0.processIdentifier) }
             summonNotice.show(text(key), near: frame)
         } else {
             summonNotice.hide()
             flashStatusItem()
+        }
+    }
+
+    private func openAccessibilitySettings(for pid: pid_t?, near frame: CGRect?) {
+        let workspace = NSWorkspace.shared
+        let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+        guard url.map({ workspace.open($0) }) == true || workspace.open(AccessibilityRetry.settingsPane) else {
+            summonNotice.show(text(IntentCopy.settingsFailed), near: frame,
+                buttonTitle: text(IntentCopy.openAccessibility), retain: true) { [weak self] in
+                self?.openAccessibilitySettings(for: pid, near: frame)
+            }
+            return
+        }
+        accessibilityRetry.opened(for: pid)
+        summonNotice.show(text(IntentCopy.waitingForAccessibility), near: frame, retain: true)
+        scheduleAccessibilityRetry()
+    }
+
+    private func scheduleAccessibilityRetry() {
+        accessibilityRetryWork.schedule(after: AccessibilityRetry.interval) { [weak self] in
+            guard let self, !self.terminating else { return }
+            self.permissionStatus = self.permissions.check()
+            if self.accessibilityRetry.observed(granted: self.permissionStatus.accessibility) {
+                self.summonNotice.hide()
+                self.update()
+            } else {
+                self.settings?.updatePermissions(self.permissionStatus)
+                self.scheduleAccessibilityRetry()
+            }
         }
     }
 
@@ -1122,7 +1201,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     @objc private func accessibilityHelp() {
-        PermissionKind.accessibility.open(permissions: permissions)
+        openAccessibilitySettings(for: NSWorkspace.shared.frontmostApplication?.processIdentifier, near: nil)
     }
 
     @objc private func inputMonitoringHelp() {

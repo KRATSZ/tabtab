@@ -54,4 +54,41 @@ final class SummonPresentationTests: XCTestCase {
             XCTAssertFalse(presentation.hideForSwitch)
         }
     }
+    func testAccessibilityGrantRetriesOnceInTheOriginalApplication() {
+        var retry = AccessibilityRetry()
+        XCTAssertEqual(AccessibilityRetry.interval, 2)
+        XCTAssertEqual(AccessibilityRetry.settingsPane.lastPathComponent, "Security.prefPane")
+        XCTAssertFalse(retry.isChecking)
+        retry.opened(for: 42)
+        XCTAssertTrue(retry.isChecking)
+        XCTAssertFalse(retry.observed(granted: false))
+        XCTAssertFalse(retry.takeRetry(for: 42))
+        XCTAssertTrue(retry.observed(granted: true))
+        XCTAssertFalse(retry.isChecking)
+        XCTAssertFalse(retry.takeRetry(for: 43))
+        XCTAssertTrue(retry.takeRetry(for: 42))
+        XCTAssertFalse(retry.takeRetry(for: 42))
+    }
+
+    func testStarterCardsAppearOnlyOnTheFirstEmptyHUD() throws {
+        var guide = WarmupGuide(seen: false)
+        XCTAssertFalse(guide.offersCards(draft: nil))
+        XCTAssertFalse(guide.offersCards(draft: "已有草稿"))
+        XCTAssertTrue(guide.offersCards(draft: ""))
+        XCTAssertTrue(guide.presented(cards: true))
+        XCTAssertTrue(guide.isShowing)
+        XCTAssertFalse(guide.presented(cards: true))
+        guide.finish()
+        XCTAssertFalse(guide.offersCards(draft: ""))
+        XCTAssertFalse(WarmupGuide(seen: true).offersCards(draft: ""))
+
+        let keys = IntentCopy.starters + [IntentCopy.starterTitle, IntentCopy.verify, IntentCopy.accessibility,
+            IntentCopy.openAccessibility, IntentCopy.waitingForAccessibility, IntentCopy.settingsFailed,
+            IntentCopy.phraseTitle, IntentCopy.phraseQuestion, IntentCopy.phraseSimilarity, IntentCopy.phraseCount]
+        for language in ["en", "zh-Hans", "zh-Hant"] {
+            let strings = try AppText.strings(language: language)
+            for key in keys { XCTAssertTrue(strings[key]?.isEmpty == false) }
+        }
+    }
+
 }
