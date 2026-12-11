@@ -44,4 +44,4 @@ struct LibraryList: Equatable {
     }
 }
 
-package enum FeedbackEvent: String, Encodable { case adopted, edited, ignored }
+package enum FeedbackEvent: String, Encodable { case adopted, edited, ignored, dismissed, corrected }

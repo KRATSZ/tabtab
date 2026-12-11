@@ -8,6 +8,27 @@ import { HabitStore } from "../src/habits";
 
 const day = 86_400_000;
 const repoPath = "/repository";
+const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+
+function seedLegacyDatabase(path: string, version: 1 | 2, example: string | null) {
+  const db = new Database(path);
+  try {
+    db.exec(`
+      CREATE TABLE habit_events (
+        sequence INTEGER PRIMARY KEY, source TEXT NOT NULL, prompt_id TEXT NOT NULL, repo_hash TEXT NOT NULL,
+        event TEXT NOT NULL CHECK (event IN ('adopted', 'edited', 'ignored')),
+        occurred_at INTEGER NOT NULL, example_text TEXT, event_id TEXT UNIQUE
+      );
+      CREATE INDEX habits_prompt ON habit_events(source, prompt_id, event);
+      CREATE INDEX habits_repo ON habit_events(repo_hash, event, occurred_at DESC, sequence DESC);
+      PRAGMA user_version = ${version};
+    `);
+    db.query("INSERT INTO habit_events VALUES (17, 'template', 'daily', ?, 'adopted', 1234, ?, 'legacy-17')")
+      .run(hash(repoPath), example);
+    db.query("INSERT INTO habit_events VALUES (19, 'template', 'daily', ?, 'ignored', 1234, NULL, 'legacy-19')")
+      .run(hash("/other"));
+  } finally { db.close(); }
+}
 
 test("habit migrations are idempotent and secure new and existing databases", async () => {
   const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
@@ -25,7 +46,7 @@ test("habit migrations are idempotent and secure new and existing databases", as
 
     const db = new Database(path, { readonly: true });
     try {
-      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 2 });
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
       expect(db.query("SELECT source, prompt_id, repo_hash, event, occurred_at FROM habit_events").all()).toEqual([{
         source: "template", prompt_id: "daily", event: "adopted", occurred_at: 1234,
         repo_hash: createHash("sha256").update(repoPath).digest("hex"),
@@ -102,14 +123,8 @@ test("version-one database migration clears existing draft bytes and preserves r
   const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
   const path = join(dir, "habits.sqlite");
   const oldDraft = "previous private draft marker";
-  const original = new HabitStore(path);
-  original.record({ source: "template", id: "daily", repoPath, event: "adopted" });
-  original.close();
-  const db = new Database(path);
-  db.query("UPDATE habit_events SET example_text = ?").run(oldDraft);
-  db.exec("PRAGMA user_version = 1");
-  db.close();
-  const updated = new HabitStore(path);
+  seedLegacyDatabase(path, 1, oldDraft);
+  const updated = new HabitStore(path, () => 1234);
   try {
     expect(updated.recentExamples(repoPath)).toEqual([]);
     expect(HabitStore.scoreFor(updated.scores([{ source: "template", id: "daily" }], repoPath),
@@ -121,6 +136,95 @@ test("version-one database migration clears existing draft bytes and preserves r
   }
 });
 
+test("v2 to v4 preserves rows, indexes, scores and existing event IDs, and accepts dismissals", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
+  const path = join(dir, "habits.sqlite");
+  seedLegacyDatabase(path, 2, null);
+  const store = new HabitStore(path, () => 1234);
+  try {
+    const prompt = { source: "template", id: "daily" };
+    expect(HabitStore.scoreFor(store.scores([prompt], repoPath), prompt)).toBe(1 / 4);
+    store.recordSuggestion({ repoPath, event: "corrected", text: "Duplicate legacy ID", eventId: "legacy-17" });
+    store.recordSuggestion({ repoPath, event: "dismissed", text: "Dismiss this full suggestion", eventId: "event-20" });
+    expect(store.briefSamples(repoPath, 6)).toEqual([]);
+    const db = new Database(path, { readonly: true });
+    try {
+      expect(db.query("PRAGMA user_version").get()).toEqual({ user_version: 4 });
+      expect(db.query("SELECT * FROM habit_events ORDER BY sequence").all()).toEqual([
+        { sequence: 17, source: "template", prompt_id: "daily", repo_hash: hash(repoPath),
+          event: "adopted", occurred_at: 1234, example_text: null, event_id: "legacy-17" },
+        { sequence: 19, source: "template", prompt_id: "daily", repo_hash: hash("/other"),
+          event: "ignored", occurred_at: 1234, example_text: null, event_id: "legacy-19" },
+        { sequence: 20, source: "brief", prompt_id: hash("Dismiss this full suggestion").slice(0, 16), repo_hash: hash(repoPath),
+          event: "dismissed", occurred_at: 1234, example_text: null, event_id: "event-20" },
+      ]);
+      expect(db.query("SELECT name FROM sqlite_schema WHERE type = 'index' AND name LIKE 'habits_%' ORDER BY name").all())
+        .toEqual([{ name: "habits_prompt" }, { name: "habits_repo" }]);
+    } finally { db.close(); }
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("suggestion feedback persists complete scrubbed adoptions and reopens bounded examples", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
+  const path = join(dir, "habits.sqlite");
+  const store = new HabitStore(path, () => 1234);
+  const prefix = "😀".repeat(290) + " ";
+  const suggestion = prefix + 'TOKEN="do-not-save-adoption-secret"' + "，再跑验证";
+  const corrected = "检查中文报错\nBearer correction-secret";
+  try {
+    store.recordSuggestion({ repoPath, event: "corrected", text: corrected, eventId: "once" });
+    store.recordSuggestion({ repoPath, event: "ignored", text: suggestion });
+    store.record({ repoPath, source: "template", id: "daily", event: "adopted", text: "Library example" });
+    store.recordSuggestion({ repoPath, event: "adopted", text: suggestion });
+    store.recordSuggestion({ repoPath, event: "corrected", text: "Duplicate correction", eventId: "once" });
+    expect(store.briefSamples(repoPath, 1)).toEqual([{ kind: "corrected", text: "检查中文报错\n[REDACTED]" }]);
+    expect(store.briefSamples(repoPath, 0)).toEqual([]);
+    const truncated = prefix + "[REDACTED";
+    expect([...truncated]).toHaveLength(300);
+    expect(store.briefSamples(repoPath, 6)).toEqual([
+      { kind: "corrected", text: "检查中文报错\n[REDACTED]" }, { kind: "adopted", text: truncated },
+    ]);
+    expect(store.recentExamples(repoPath)).toEqual([truncated, "Library example"]);
+    const reopened = new HabitStore(path);
+    try { expect(reopened.recentExamples(repoPath)).toEqual([truncated]); }
+    finally { reopened.close(); }
+    const db = new Database(path, { readonly: true });
+    try {
+      expect(db.query("SELECT text FROM suggestion_samples WHERE kind = 'adopted'").get())
+        .toEqual({ text: prefix + "[REDACTED]，再跑验证" });
+      expect(db.query("SELECT event, prompt_id FROM habit_events WHERE source = 'brief' ORDER BY sequence").all()).toEqual([
+        { event: "edited", prompt_id: hash(corrected).slice(0, 16) },
+        { event: "ignored", prompt_id: hash(suggestion).slice(0, 16) },
+        { event: "adopted", prompt_id: hash(suggestion).slice(0, 16) },
+      ]);
+    } finally { db.close(); }
+    const contents = await Bun.file(path).text();
+    expect(contents).not.toContain("adoption-secret");
+    expect(contents).not.toContain("correction-secret");
+  } finally {
+    store.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("suggestion samples share a 20-row cap per repository, pruning the oldest regardless of kind", () => {
+  const store = new HabitStore(":memory:", () => 1234);
+  try {
+    const texts = Array.from({ length: 22 }, (_, index) => `Sample ${index}`);
+    store.recordSuggestion({ repoPath: "/other", event: "adopted", text: "Keep other repo" });
+    texts.forEach((text, index) => store.recordSuggestion({
+      repoPath, event: index === 0 || index === 2 ? "corrected" : "adopted", text,
+    }));
+    expect(store.briefSamples(repoPath, 100).map(sample => sample.text)).toEqual([
+      texts[2], ...texts.slice(3).reverse(),
+    ]);
+    expect(store.briefSamples("/other", 6)).toEqual([{ kind: "adopted", text: "Keep other repo" }]);
+  } finally { store.close(); }
+});
+
 test("clearing habits removes persistent events and in-memory examples", async () => {
   const dir = await mkdtemp(join(tmpdir(), "prompt-tab-habits-"));
   const path = join(dir, "habits.sqlite");
@@ -128,17 +232,22 @@ test("clearing habits removes persistent events and in-memory examples", async (
   try {
     const prompt = { source: "template", id: "daily" };
     store.record({ ...prompt, repoPath, event: "adopted", text: "Fixture example" });
+    store.recordSuggestion({ repoPath, event: "adopted", text: "Fixture adoption" });
+    store.recordSuggestion({ repoPath, event: "corrected", text: "Fixture correction" });
     expect(HabitStore.scoreFor(store.scores([prompt], repoPath), prompt)).toBeGreaterThan(0);
-    expect(store.recentExamples(repoPath)).toEqual(["Fixture example"]);
+    expect(store.recentExamples(repoPath)).toEqual(["Fixture adoption", "Fixture example"]);
     store.clear();
     store.clear();
     expect(store.recentExamples(repoPath)).toEqual([]);
+    expect(store.briefSamples(repoPath, 6)).toEqual([]);
     expect(HabitStore.scoreFor(store.scores([prompt], repoPath), prompt)).toBe(0);
     const reopened = new HabitStore(path);
     try {
       expect(HabitStore.scoreFor(reopened.scores([prompt], repoPath), prompt)).toBe(0);
       expect(reopened.recentExamples(repoPath)).toEqual([]);
+      expect(reopened.briefSamples(repoPath, 6)).toEqual([]);
     } finally { reopened.close(); }
+    expect(await Bun.file(path).text()).not.toContain("Fixture correction");
   } finally {
     store.close();
     await rm(dir, { recursive: true, force: true });

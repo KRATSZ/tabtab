@@ -8,8 +8,8 @@ package enum DesktopDraft {
     static let messagingTimeout: Float = 0.05
 
     static func isTarget(_ target: ActiveTarget) -> Bool {
-        DesktopInputPolicy.requiresChatFocus(target.appBundle) && target.acceptsPaste
-            && target.terminalSession == nil && !target.secureInput && target.focus != nil
+        // The target detector already verified a desktop AI composer before enabling paste.
+        target.acceptsPaste && target.terminalSession == nil && !target.secureInput && target.focus != nil
     }
 
     package static func canRead(_ target: ActiveTarget, frontmostPID: pid_t?, secureEventInput: Bool) -> Bool {
@@ -105,6 +105,11 @@ package struct DesktopDraftDebounce {
     package private(set) var value: String?
 
     package init() {}
+
+    init(captured text: String?) {
+        candidate = text
+        value = text
+    }
 
     package var deadline: TimeInterval? {
         candidate == value ? nil : changedAt + Self.interval

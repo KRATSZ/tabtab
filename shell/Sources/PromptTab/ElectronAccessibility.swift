@@ -90,22 +90,3 @@ package struct ElectronAccessibility {
         }
     }
 }
-
-package struct CodexSummonRetry {
-    package enum Decision: Equatable { case retry, reveal, timeout, cancel }
-
-    static let interval: TimeInterval = 0.2
-    private let pid: pid_t
-    let deadline: TimeInterval
-
-    package init(pid: pid_t, startedAt: TimeInterval) {
-        self.pid = pid
-        deadline = startedAt + 2
-    }
-
-    package func decision(frontmostPID: pid_t?, hasFocus: Bool, now: TimeInterval) -> Decision {
-        guard frontmostPID == pid else { return .cancel }
-        if hasFocus { return .reveal }
-        return now < deadline ? .retry : .timeout
-    }
-}

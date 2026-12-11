@@ -50,7 +50,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let summon = SummonHotkey()
     private var electronAccessibility = ElectronAccessibility()
     private var lastElectronCheck: TimeInterval = -.infinity
-    private var summonRetry: CodexSummonRetry?
+    private var summonRetry: SummonRetry?
+    private var freshDraftRequestedAt: TimeInterval?
     private let summonWork = DeferredAction()
     private var triggerMode: HUDTriggerMode = .manual
     private var hudRevealed = false
@@ -63,6 +64,8 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
     private var undoOffer: UndoOffer?
     private let undoCheck = DeferredAction()
+    private let suggestionAppendWork = DeferredAction()
+    private var suggestionAppendSelection: (target: ActiveTarget, before: DraftSnapshot)?
     private var undoMessage: String?
     private static let undoTargetChanged = "Couldn’t undo because the AI input changed."
     private var statusItem: NSStatusItem?
@@ -80,6 +83,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var target: ActiveTarget?
     private var context = ContextPolling()
     private var draft = DraftPolling()
+    private var suggestionFeedback = SuggestionFeedback()
     private let draftWork = DeferredAction()
     private var terminating = false
     private var engineStatus: SuggestionStatus = .starting
@@ -178,6 +182,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             self.engine.request("mainline.set", params: .init(repoPath: path, steps: steps),
                                 as: MainlineSaveResult.self, completion: completion)
         }
+        settings?.requestPhrases = { [weak self] request, completion in
+            guard let self, !self.reloading else { completion(.failure(RPCProblem.unavailable)); return }
+            self.engine.requestPhrases(request, completion: completion)
+        }
         settings?.updatePermissions(permissions.check(), initial: true)
     }
 
@@ -203,7 +211,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         input.suggestionChanged = { [weak self] in
             guard let self else { return }
             guard let target = self.target, self.input.isTracking(target) else {
-                self.hud.hide()
+                self.hideHUD()
                 return
             }
             self.render()
@@ -253,6 +261,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func stopObserving() {
+        cancelSuggestionAppend()
         settings?.stopKeychainWork()
         timer?.invalidate()
         timer = nil
@@ -261,6 +270,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         cancelUndoSelection()
         undoCheck.cancel()
         cancelSummon()
+        hideHUD()
         resetDraft()
         input.stopListening()
         injector.restoreClipboard()
@@ -269,7 +279,6 @@ final class AppController: NSObject, NSApplicationDelegate {
         focusObserver.observe(pid: nil)
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         workspaceObservers.removeAll()
-        hud.hide()
         summonNotice.hide()
         summon.unregister()
         undoOffer = nil
@@ -287,7 +296,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                     else { return }
                     switch note.name {
                     case NSWorkspace.didActivateApplicationNotification:
-                        if self.target?.pid != app.processIdentifier { self.hud.hide(immediately: true) }
+                        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return }
+                        if self.target?.pid != app.processIdentifier { self.hideHUD(immediately: true) }
                         self.summonNotice.hide()
                         if let pending = self.undoOffer, pending.target.pid != app.processIdentifier {
                             self.finishUndo(Self.undoTargetChanged)
@@ -307,7 +317,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                         self.electronAccessibility.processExited(app.processIdentifier)
                         if self.undoOffer?.target.pid == app.processIdentifier {
                             self.finishUndo(Self.undoTargetChanged)
-                            self.hud.hide()
+                            self.hideHUD()
                         }
                     default: break
                     }
@@ -364,6 +374,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             {
             case .retry:
                 scheduleSummonRetry(until: retry.deadline)
+                return
             case .reveal, .timeout:
                 cancelSummon()
                 updateTarget(current, reason: .summon)
@@ -374,9 +385,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 return
             }
         }
-        // Wait for the Codex focus retry before displaying summon feedback.
-        let updateReason = summonRetry != nil || reason == .summonRetry ? .periodic : reason
-        updateTarget(current, reason: updateReason)
+        updateTarget(current, reason: reason)
     }
 
     private func prepareAccessibility(for app: NSRunningApplication?, now: TimeInterval, reason: UpdateReason) {
@@ -395,16 +404,14 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func beginSummon(in app: NSRunningApplication?, now: TimeInterval) {
-        guard let app, app.bundleIdentifier == TargetPolicy.codex else { cancelSummon(); return }
-        if let summonRetry, summonRetry.decision(frontmostPID: app.processIdentifier, hasFocus: false, now: now) != .cancel {
-            return
-        }
-        summonRetry = CodexSummonRetry(pid: app.processIdentifier, startedAt: now)
+        guard let app, !IsSecureEventInputEnabled() else { cancelSummon(); return }
+        cancelSummon()
+        summonRetry = SummonRetry(pid: app.processIdentifier, startedAt: now)
     }
 
     private func scheduleSummonRetry(until deadline: TimeInterval) {
         guard !summonWork.isScheduled else { return }
-        let delay = min(CodexSummonRetry.interval, max(0, deadline - ProcessInfo.processInfo.systemUptime))
+        let delay = min(SummonRetry.interval, max(0, deadline - ProcessInfo.processInfo.systemUptime))
         summonWork.schedule(after: delay) { [weak self] in self?.update(.summonRetry) }
     }
 
@@ -414,29 +421,33 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func updateTarget(_ current: ActiveTarget?, reason: UpdateReason) {
-        if current == nil { hudRevealed = false }
+        let sessionChanged = SessionSwitch.isSwitch(from: target, to: current)
+        let destinationChanged = target.map { current?.sameDestination(as: $0) != true } ?? (current != nil)
+        let presentation = SummonPresentation(
+            explicit: reason == .summon, acceptsPaste: current?.acceptsPaste == true, wasRevealed: hudRevealed,
+            hasTarget: current != nil, sessionChanged: sessionChanged, destinationChanged: destinationChanged,
+            hadTarget: target != nil)
+        hudRevealed = presentation.revealed
         if let current { settings?.record(current) }
-        if let dismissedTarget,
+        if presentation.clearDismissal {
+            dismissedTarget = nil
+        } else if let dismissedTarget,
             (NSWorkspace.shared.frontmostApplication?.processIdentifier != dismissedTarget.pid
                 || current.map { !$0.sameSwitch(as: dismissedTarget) } == true) {
             self.dismissedTarget = nil
         }
-        if SessionSwitch.isSwitch(from: target, to: current) {
-            hud.hide(immediately: true)
+        if presentation.hideForSwitch { hideHUD(immediately: sessionChanged) }
+        if sessionChanged {
             context.switchTarget(hasTarget: current != nil)
             if let previous = target {
                 engine.notify("context.unwatch", params: .init(repoPath: previous.repo, sessionKey: previous.contextSessionKey))
             }
         }
-        let destinationChanged = target.map { current?.sameDestination(as: $0) != true } ?? (current != nil)
         if destinationChanged {
-            resetDraft()
+            cancelSuggestionAppend()
             undoCheck.cancel()
             if undoOffer != nil { finishUndo(Self.undoTargetChanged) }
-            if target != nil, current != nil {
-                hud.hide()
-                hudRevealed = false
-            }
+            resetDraft()
         }
         if current?.terminalSession != target?.terminalSession {
             processObserver?.cancel()
@@ -444,19 +455,17 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         target = current
         focusObserver.observeDraft(current.flatMap { DesktopDraft.isTarget($0) ? $0.focus : nil })
-        sampleDraft()
         input.updateTarget(current)
         if reason == .summon {
-            if current?.acceptsPaste == true {
-                summonNotice.hide()
-                dismissedTarget = nil
-                hudRevealed = true
-            } else {
-                hudRevealed = false
-                showSummonFailure()
-            }
+            if presentation.showFailure { showSummonFailure() }
+            else { summonNotice.hide() }
         }
         render()
+        if reason == .summon, let current, canReadDraft(for: current) {
+            refreshDraftAfterDisplay()
+        } else {
+            sampleDraft()
+        }
         fetchIfNeeded()
     }
 
@@ -485,7 +494,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func resetDraft() {
         draft.reset()
+        freshDraftRequestedAt = nil
         draftWork.cancel()
+        suggestionFeedback.discardDraft()
     }
 
     private func canReadDraft(for target: ActiveTarget) -> Bool {
@@ -493,12 +504,35 @@ final class AppController: NSObject, NSApplicationDelegate {
                              secureEventInput: IsSecureEventInputEnabled())
     }
 
+    private func refreshDraftAfterDisplay() {
+        freshDraftRequestedAt = ProcessInfo.processInfo.systemUptime
+        sampleDraft()
+    }
+
     private func sampleDraft() {
-        guard !terminating, let target, canReadDraft(for: target), let generation = draft.beginRead() else { return }
+        guard !terminating, let target else { return }
+        guard canReadDraft(for: target) else { suggestionFeedback.discardDraft(); return }
+        guard let generation = draft.beginRead() else { return }
         detector.readDraft(for: target) { [weak self] text, sampledAt in
             guard let self else { return }
-            let valid = !self.terminating && self.canReadDraft(for: target)
-            guard self.draft.finishRead(generation, text: valid ? text : nil, at: sampledAt) else { return }
+            let valid = !self.terminating && self.target?.sameDestination(as: target) == true
+                && self.canReadDraft(for: target)
+            let requestedAt = self.freshDraftRequestedAt
+            let predatesRequest = requestedAt.map { sampledAt < $0 } ?? false
+            let observed = self.draft.finishRead(generation, text: valid && !predatesRequest ? text : nil, at: sampledAt)
+            if predatesRequest || (!valid && requestedAt != nil) {
+                self.sampleDraft()
+                return
+            }
+            guard observed, let text else { return }
+            if requestedAt != nil {
+                self.freshDraftRequestedAt = nil
+                self.draft.capture(text)
+                self.context.requestFreshDraft(text)
+                self.render()
+            }
+            let feedback = self.suggestionFeedback.observeDraft(text, at: sampledAt)
+            self.recordSuggestion(feedback, repo: target.repo)
             self.draftWork.cancel()
             if let delay = self.draft.delay(at: ProcessInfo.processInfo.systemUptime) {
                 // Confirm the AX text at the debounce deadline even between UI ticks.
@@ -542,9 +576,15 @@ final class AppController: NSObject, NSApplicationDelegate {
             case .success(let status):
                 self.context.markWatched(expected, refreshed: force)
                 self.updateCloudStatus(status)
+                if self.context.forceRequested {
+                    self.context.finishFetch()
+                    self.fetchIfNeeded(draftOnly: true)
+                    return
+                }
                 self.loadContext(params: params, expected: expected, generation: generation, refresh: false)
             case .failure(let error):
                 self.context.finishFetch()
+                self.context.updating = false
                 self.context.loading = error as? RPCProblem == .starting
                 self.updateEngineStatus(error)
                 self.render()
@@ -561,20 +601,21 @@ final class AppController: NSObject, NSApplicationDelegate {
             context.markRefreshed(expected)
             engine.notify("context.refresh", params: params.forced())
         }
-        engine.request("context.get", params: params, as: ContextResult.self) { [weak self] response in
+        engine.request("context.get", params: params, as: SuggestionContextResult.self) { [weak self] response in
             guard let self, !self.terminating, self.engineGeneration == generation else { return }
             self.context.finishFetch()
             defer { self.fetchIfNeeded(draftOnly: true) }
-            guard self.isCurrent(expected) else { return }
+            guard self.isCurrent(expected), !self.context.forceRequested else { return }
             switch response {
             case .success(let result):
-                guard self.accepts(result.brief, for: expected) else { return }
+                guard self.accepts(result.brief?.brief, for: expected) else { return }
                 self.updateEngineStatus()
                 let ready = result.state == "ready"
-                self.context.receive(result.brief, ready: ready)
+                self.context.receiveSuggestions(result, draft: params.draftText)
                 self.context.loading = !ready && self.context.brief == nil
                 self.context.schedule(ready ? .ready : .pending)
             case .failure(let error):
+                self.context.updating = false
                 self.context.loading = error as? RPCProblem == .starting
                 self.updateEngineStatus(error)
             }
@@ -631,12 +672,12 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func render() {
         guard !terminating, let target, dismissedTarget?.sameSwitch(as: target) != true else {
-            hud.hide()
+            hideHUD()
             return
         }
         let library = input.libraryList(for: target)
         guard triggerMode == .automatic || hudRevealed || library != nil || undoOffer != nil else {
-            hud.hide()
+            hideHUD()
             return
         }
         hud.show(
@@ -645,7 +686,23 @@ final class AppController: NSObject, NSApplicationDelegate {
             mode: input.mode, project: target.projectLabel(text),
             loading: context.loading && !engineFailed, numberShortcuts: input.numberShortcuts,
             showWhenEmpty: hudRevealed && target.acceptsPaste, showsUndo: undoOffer != nil && target.acceptsPaste,
-            largeMainlineText: settings?.largeMainlineText ?? false)
+            largeMainlineText: settings?.largeMainlineText ?? false,
+            appending: context.applyMode == .continue,
+            updating: context.updating && !engineFailed)
+        let prompts = (0..<hud.suggestionCount).compactMap { hud.prompt(at: $0) }
+        let feedback = suggestionFeedback.show(prompts, at: ProcessInfo.processInfo.systemUptime)
+        recordSuggestion(feedback, repo: target.repo)
+    }
+
+    private func hideHUD(immediately: Bool = false) {
+        let feedback = suggestionFeedback.show([], at: ProcessInfo.processInfo.systemUptime)
+        if let target { recordSuggestion(feedback, repo: target.repo) }
+        hud.hide(immediately: immediately)
+    }
+
+    private func recordSuggestion(_ feedback: SuggestionFeedback.Observation?, repo: String) {
+        guard let feedback else { return }
+        engine.recordSuggestion(event: feedback.event, text: feedback.text, repo: repo)
     }
 
     private func makeProcessObserver(_ session: TTYSession) -> DispatchSourceProcess {
@@ -658,50 +715,103 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func dismissHUD() -> Bool {
+        cancelSuggestionAppend()
         guard hud.isVisible, let target, let fresh = detector.current(), fresh.sameSwitch(as: target) else { return false }
+        let feedback = suggestionFeedback.dismiss(at: ProcessInfo.processInfo.systemUptime)
+        recordSuggestion(feedback, repo: target.repo)
         dismissedTarget = target
         hudRevealed = false
         cancelUndoSelection()
         undoOffer = nil
-        hud.hide()
+        hideHUD()
         return true
     }
 
     private func applySuggestion(_ index: Int) -> Bool {
-        guard let draft = hud.prompt(at: index) else { return false }
-        return insertDraft(draft, separateFromDraft: true)
+        guard !terminating, !paused, !isSelectingForUndo, permissionStatus.allGranted,
+            let suggestion = hud.prompt(at: index), let target, let fresh = validInsertionTarget(target) else { return false }
+        guard suggestionAppendSelection == nil else { return true }
+        if fresh.terminalSession != nil {
+            let separator = DraftSeparator.beforeSuggestion(after: nil, suggestion: suggestion, terminal: true)
+            guard injector.insert(suggestion, into: fresh.pid, separator: separator,
+                                  validate: { self.validInsertionTarget(fresh) != nil }) else { return false }
+            adoptSuggestion(separator.rawValue + suggestion, repo: fresh.repo, expectedDraft: nil)
+            offerUndo(nil, for: fresh)
+            return true
+        }
+        guard let focus = fresh.focus, let before = DraftSnapshot(focus: focus) else { return false }
+        if context.applyMode == .replace || (context.applyMode == .continue
+            && context.generatedFrom?.utf16.elementsEqual(DesktopDraft.boundedText(before.text).utf16) != true) {
+            refreshDraftAfterDisplay()
+            return true
+        }
+        if before.selection == before.endCaret {
+            return appendSuggestion(suggestion, to: before, in: fresh)
+        }
+        guard injector.moveCaretToDraftEnd(before, in: fresh) else { return false }
+        suggestionAppendSelection = (fresh, before)
+        // Chromium acknowledges the caret request before its renderer applies it.
+        suggestionAppendWork.schedule(after: 0.06) { [weak self] in
+            guard let self, let pending = self.suggestionAppendSelection else { return }
+            if self.appendSuggestion(suggestion, to: pending.before, in: pending.target) {
+                self.suggestionAppendSelection = nil
+            } else {
+                self.cancelSuggestionAppend()
+            }
+        }
+        return true
+    }
+
+    private func appendSuggestion(_ suggestion: String, to before: DraftSnapshot, in target: ActiveTarget) -> Bool {
+        let separator = DraftSeparator.beforeSuggestion(after: before.text, suggestion: suggestion, terminal: false)
+        let added = separator.rawValue + suggestion
+        let atEnd = DraftSnapshot(text: before.text, selection: before.endCaret)
+        let undo = SuggestionUndo(before: atEnd, inserted: added)
+        let inserted = injector.insert(suggestion, into: target.pid, separator: separator) {
+            guard !self.terminating, !self.paused, self.permissionStatus.allGranted,
+                let focus = self.validInsertionTarget(target)?.focus, let current = DraftSnapshot(focus: focus)
+            else { return false }
+            return current.selection == atEnd.selection && current.matchesText(before.text)
+        }
+        guard inserted else { return false }
+        let complete = before.text + added
+        adoptSuggestion(complete, repo: target.repo, expectedDraft: DesktopDraft.boundedText(complete))
+        offerUndo(undo, for: target)
+        return true
+    }
+
+    private func cancelSuggestionAppend() {
+        suggestionAppendWork.cancel()
+        guard let pending = suggestionAppendSelection else { return }
+        suggestionAppendSelection = nil
+        injector.restoreCaretAfterCancelledAppend(pending.before, in: pending.target)
+    }
+
+    private func adoptSuggestion(_ text: String, repo: String, expectedDraft: String?) {
+        let feedback = suggestionFeedback.adopt(text, expectedDraft: expectedDraft,
+                                                at: ProcessInfo.processInfo.systemUptime)
+        recordSuggestion(feedback, repo: repo)
     }
 
     private func applyContinuation(_ suffix: String?) -> Bool {
-        guard let suffix, suffix == hud.visibleContinuation else { return false }
-        return insertDraft(suffix, separateFromDraft: false)
-    }
-
-    private func insertDraft(_ draft: String, separateFromDraft: Bool) -> Bool {
-        guard !terminating, !paused, !isSelectingForUndo, permissionStatus.allGranted, let target,
-            target.acceptsPaste else { return false }
-        let terminal = target.terminalSession != nil
-        let position = separateFromDraft ? target.precedingDraftText() : nil
-        guard position?.selecting != true else { return false }
-        let separator = DraftSeparator.beforeSuggestion(after: position?.text, terminal: terminal)
-        let added = separator.rawValue + draft
+        guard !terminating, !paused, !isSelectingForUndo, suggestionAppendSelection == nil, permissionStatus.allGranted,
+            let suffix, suffix == hud.visibleContinuation, let target, target.acceptsPaste else { return false }
         var undo: SuggestionUndo?
-        let inserted = injector.insert(draft, into: target.pid, separator: separator) {
+        let inserted = injector.insert(suffix, into: target.pid) {
             guard let fresh = self.validInsertionTarget(target) else { return false }
-            if separateFromDraft, !separator.matchesPosition(fresh.precedingDraftText(), terminal: terminal) {
-                return false
-            }
-            undo = self.makeUndo(for: fresh, adding: added)
+            undo = self.makeUndo(for: fresh, adding: suffix)
             return true
         }
-        if inserted {
-            undoCheck.cancel()
-            undoOffer = UndoOffer(target: target, state: undo.map(UndoOffer.State.ready) ?? .unavailable)
-            undoMessage = nil
-            updateStatusItem()
-            render()
-        }
+        if inserted { offerUndo(undo, for: target) }
         return inserted
+    }
+
+    private func offerUndo(_ undo: SuggestionUndo?, for target: ActiveTarget) {
+        undoCheck.cancel()
+        undoOffer = UndoOffer(target: target, state: undo.map(UndoOffer.State.ready) ?? .unavailable)
+        undoMessage = nil
+        updateStatusItem()
+        render()
     }
 
     private func makeUndo(for target: ActiveTarget, adding text: String) -> SuggestionUndo? {
@@ -713,7 +823,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func validInsertionTarget(_ target: ActiveTarget) -> ActiveTarget? {
         guard let fresh = detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target) else {
-            hud.hide()
+            hideHUD()
             return nil
         }
         return fresh
@@ -725,6 +835,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func undoInterruptedByInput() {
+        cancelSuggestionAppend()
         switch undoOffer?.state {
         case .selecting:
             cancelUndoSelection()
@@ -746,7 +857,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func undoSuggestion() -> Bool {
         guard !terminating, !paused, permissionStatus.allGranted, hud.isUndoVisible,
             let offer = undoOffer else { return false }
-        if isSelectingForUndo { return true }
+        if isSelectingForUndo || suggestionAppendSelection != nil { return true }
         guard let fresh = validInsertionTarget(offer.target) else {
             finishUndo(Self.undoTargetChanged)
             return true
@@ -757,7 +868,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             if result == .selecting {
                 undoOffer?.state = .selecting(edit)
                 // Chromium applies AX selection through its renderer. Read it back on the next turn.
-                undoCheck.schedule(after: 0.06) { [weak self] in self?.deleteSelectedSuggestion() }
+                undoCheck.schedule(after: 0.06) { [weak self] in self?.applySelectedUndo() }
             } else {
                 showUndoFailure(result, near: fresh.frame)
             }
@@ -768,13 +879,13 @@ final class AppController: NSObject, NSApplicationDelegate {
         return true
     }
 
-    private func deleteSelectedSuggestion() {
+    private func applySelectedUndo() {
         guard let offer = undoOffer, case .selecting(let edit) = offer.state else { return }
         guard let fresh = validInsertionTarget(offer.target) else {
             finishUndo(Self.undoTargetChanged)
             return
         }
-        let result = injector.deleteUndoRange(edit, in: fresh)
+        let result = injector.applyUndo(edit, in: fresh)
         if result == .posted {
             finishUndo(result.messageKey)
             input.reset()
@@ -794,7 +905,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func confirmUndo(_ edit: SuggestionUndo, in target: ActiveTarget) {
         guard !terminating, let fresh = detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target),
-            let focus = fresh.focus, let draft = DraftSnapshot(focus: focus), edit.isRestored(draft) else { return }
+            let focus = fresh.focus else { return }
+        guard let draft = DraftSnapshot(focus: focus) else { return }
+        guard edit.isRestored(draft) else { return }
         undoMessage = "Added text removed."
         updateStatusItem()
     }
@@ -880,6 +993,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     @objc private func summonHUD() {
         guard !terminating else { return }
+        dismissedTarget = nil
         update(.summon)
     }
 

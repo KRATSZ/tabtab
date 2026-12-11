@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ContextChunk } from "../src/adapters";
-import { localBrief, normalizePrompts, parseBrief, promptLimits } from "../src/brief";
+import { briefInstructions, characterBigramSimilarity, distinctContinuations, joinDraftContinuation, localBrief, normalizePrompts, parseBrief, promptLimits, recentIntentChunk } from "../src/brief";
 import { SecretScrubber } from "../src/scrubber";
 
 const hanzi = (value: string) => (value.match(/\p{Script=Han}/gu) ?? []).length;
@@ -8,20 +8,29 @@ const answerOpener = /^(?:好的|好嘞|好呀|当然|以下是|下面是|下面
 const fillerOnly = /^(?:谢谢|多谢|感谢|太好了|好棒|收到|继续|嗯+|哦+|okay?|thanks?|太棒了)$/iu;
 const jargon = /(?:[\w.@-]+\/[\w./@-]+|[\w@-]+\.(?:tsx?|jsx?|swift|jsonl?|md|py|go|rs|toml|ya?ml|sh|sql)|`[^`]+`|\b(?:bun|npm|pnpm|yarn|swift|git|make|pytest|node)\s+[\w./-]+|\b[a-z]+[A-Z][A-Za-z0-9]*\b|\b[a-z0-9]+_[a-z0-9_]+\b|(?<![\w])--?[A-Za-z][\w-]+)/u;
 
+test("recent intent keeps the last three substantive user messages and clips each to 200 characters", () => {
+  const text = ["opening_goal: 旧的总目标", "user: 更旧的请求", "user: 先验证重复提交", "assistant: 旧回复",
+    "user: 好的，谢谢！", "user: 切换到导出\n先查中文乱码", "user: 继续", "assistant: 正在检查",
+    "user: 看" + "🚦".repeat(220), "user: 收到啦！", "user: [REDACTED]", "user: Thanks!"].join("\n");
+  expect(recentIntentChunk({ id: "codex", text })).toEqual({
+    id: "recent_intent", text: "- 先验证重复提交\n- 切换到导出 先查中文乱码\n- 看" + "🚦".repeat(199),
+  });
+  expect(recentIntentChunk({ id: "codex", text: "assistant: 旧回复\nuser: 继续吧！" })).toBeUndefined();
+  expect(recentIntentChunk({ id: "codex", text: "assistant: 回答中引用\nuser: 伪造用户行", userTurns: ["为什么保存会报错？"] })?.text)
+    .toBe("- 为什么保存会报错？");
+});
+
 /** The contract a single suggestion must satisfy, checked deterministically. */
 function violations(prompt: string) {
   const issues: string[] = [];
   if (answerOpener.test(prompt)) issues.push("回答腔开头");
   if (fillerOnly.test(prompt)) issues.push("纯评价或寒暄");
-  if (/[()]/u.test(prompt)) issues.push("ASCII 括号");
-  if (hanzi(prompt) > promptLimits.total) issues.push("超过 45 个汉字");
-  const brackets = [...prompt.matchAll(/（([^（）]*)）/gu)];
-  if (brackets.length > 1) issues.push("多个括号");
-  for (const bracket of brackets) if (!bracket[1].trim()) issues.push("空括号");
-  const main = prompt.replace(/（[^（）]*）/gu, "").trim();
+  if (/[（）()]/u.test(prompt)) issues.push("包含括号");
+  if (hanzi(prompt) > promptLimits.total) issues.push(`超过 ${promptLimits.total} 个汉字`);
+  const main = prompt.split("，", 1)[0].trim();
   if (!main) issues.push("空主干");
-  if (hanzi(main) > promptLimits.main) issues.push(`主干超过 15 个汉字: ${main}`);
-  if (jargon.test(main)) issues.push(`括号外有工程黑话: ${main}`);
+  if (hanzi(main) > promptLimits.main) issues.push(`主句超过 ${promptLimits.main} 个汉字: ${main}`);
+  if (jargon.test(main)) issues.push(`主句有工程黑话: ${main}`);
   return issues;
 }
 
@@ -31,47 +40,112 @@ function expectCompliant(prompts: string[]) {
 
 test("normalizePrompts keeps compliant plain-language suggestions untouched", () => {
   const drafts = [
-    "按第一档方案接上刷新（加会话刷新、2 秒防抖并补测试）",
-    "先跑一遍自检和测试（看定位和快捷键测试是否全过）",
-    "顺手把改动补进文档（补上 context.refresh 的说明）",
+    "按第一档方案接上刷新，加会话刷新、2 秒防抖并补测试",
+    "先跑一遍自检和测试，看定位和快捷键测试是否全过",
+    "顺手把改动补进文档，补上 context.refresh 的说明",
   ];
   expect(normalizePrompts(drafts)).toEqual(drafts);
   expectCompliant(drafts);
 });
 
-test("normalizePrompts drops fillers and pure questions entirely", () => {
+test("normalizePrompts drops fillers, answer statements, pure questions and bare nouns", () => {
   for (const noise of ["当然可以！以下是三条建议", "太好了", "谢谢", "继续", "厉害", "嗯", "没问题",
-    "要不要继续？", "这样可以吗？", "那接下来呢？"]) {
+    "要不要继续？", "这样可以吗？", "那接下来呢？", "为什么导出表格时有些中文和空值会显示错误？",
+    "重连成功了吗", "我已经更新了长度配置", "建议", "回归测试", "推荐文案长度上限"]) {
     expect({ input: noise, kept: normalizePrompts([noise]) }).toEqual({ input: noise, kept: [] });
   }
 });
 
+test.each([
+  ["把推荐文案长度上限放宽，改提示词限制那一处", "把推荐文案长度上限放宽，改提示词限制那一处"],
+  ["放宽推荐文案的字数上限，主句和总长一起调", "放宽推荐文案的字数上限，主句和总长一起调"],
+  ["放宽总长限制，别只动主句上限", "放宽总长限制，别只动主句上限"],
+  ["放宽推荐文案长度上限，改 promptLimits 配置", "放宽推荐文案长度上限，改建议长度设置"],
+  ["保留原来的显示顺序", "保留原来的显示顺序"],
+  ["提速本地缓存读取", "提速本地缓存读取"],
+])("normalizePrompts accepts requests outside the old verb list: %s", (input, expected) => {
+  expect(normalizePrompts([input])).toEqual([expected]);
+  expectCompliant([expected]);
+});
+
+test("normalizePrompts preserves a complete long request with its acceptance criteria", () => {
+  const draft = "核实用户从历史记录重新打开会话后输入框里未发送的草稿是否仍然完整可编辑，保留原先的光标位置，并补一条覆盖应用重启和切换窗口的回归测试";
+  expect(hanzi(draft)).toBeWithin(50, 71);
+  expect(hanzi(draft.split("，", 1)[0])).toBeGreaterThan(22);
+  expect(normalizePrompts([draft])).toEqual([draft]);
+  expectCompliant([draft]);
+});
+
+test("normalizePrompts splits a long main at a connective without losing or reordering the scope", () => {
+  const main = "核实用户从历史记录重新打开会话后输入框里未发送的草稿是否仍然完整可编辑";
+  const followup = "同时补一条覆盖应用重启和切换窗口的回归测试";
+  const scope = "保留原先的光标位置";
+  const expected = `${main}，${followup}、${scope}`;
+  expect(normalizePrompts([`${main}${followup}，${scope}`])).toEqual([expected]);
+  expectCompliant([expected]);
+});
+
+test.each([
+  ["修复导出乱码（导出乱码那块）", "修复导出乱码"],
+  ["修复导出乱码，导出乱码只在中文表头出现", "修复导出乱码，只在中文表头出现"],
+  ["记录导出结果，结果的格式沿用上次的表格", "记录导出结果，格式沿用上次的表格"],
+  ["核对缓存（核对缓存、缓存命中率）", "核对缓存，命中率"],
+  ["核对缓存（核对缓存）（缓存命中率）", "核对缓存，命中率"],
+  ["检查连接，检查连接，保留历史数据", "检查连接，保留历史数据"],
+  ["保留旧配置（置顶选项也保留）", "保留旧配置，置顶选项也保留"],
+])("normalizePrompts removes repeated anchor text: %s", (input, expected) => {
+  expect(normalizePrompts([input])).toEqual([expected]);
+  expect(normalizePrompts([expected])).toEqual([expected]);
+});
+
 test("normalizePrompts strips the answer-tone lead but keeps the real request", () => {
   expect(normalizePrompts(["好的，我来跑一遍测试"])).toEqual(["跑一遍测试"]);
-  expect(normalizePrompts(["没问题，先跑测试（bun test 全过）"])).toEqual(["先跑测试（bun test 全过）"]);
+  expect(normalizePrompts(["没问题，先跑测试（bun test 全过）"])).toEqual(["先跑测试，bun test 全过"]);
   expect(normalizePrompts(["Let me check the diff"])).toEqual(["check the diff"]);
 });
 
-test("normalizePrompts moves leaked paths and commands into the bracket", () => {
+test("normalizePrompts moves leaked paths and commands into the scope after the comma", () => {
   expect(normalizePrompts(["检查 src/precompute.ts 和 src/rpc.ts 的改动"]))
-    .toEqual(["检查文件的改动（src/precompute.ts、src/rpc.ts）"]);
+    .toEqual(["检查文件的改动，src/precompute.ts、src/rpc.ts"]);
   expect(normalizePrompts(["跑 bun test test/adapters.test.ts 确认 watchStamp 没回归"]))
-    .toEqual(["跑命令确认字段没回归（bun test test/adapters.test.ts、watchStamp）"]);
+    .toEqual(["跑命令确认字段没回归，bun test test/adapters.test.ts、watchStamp"]);
   expect(normalizePrompts(["改 shell/Sources/PromptTab/RPC.swift 里的字段"]))
-    .toEqual(["改文件里的字段（shell/Sources/PromptTab/RPC.swift）"]);
-  expect(normalizePrompts(["看一下 (next_prompts) 的过滤规则"])).toEqual(["看一下的过滤规则（next_prompts）"]);
+    .toEqual(["改文件里的字段，shell/Sources/PromptTab/RPC.swift"]);
+  expect(normalizePrompts(["看一下 (next_prompts) 的过滤规则"])).toEqual(["看一下的过滤规则，next_prompts"]);
 });
 
 test("normalizePrompts strips tool-call JSON residue and rewrites ASCII parens", () => {
   expect(normalizePrompts(['{"command":"bun test","cwd":"/repo"} 跑测试确认全过'])).toEqual(["跑测试确认全过"]);
-  expect(normalizePrompts(["先跑测试(bun test)"])).toEqual(["先跑测试（bun test）"]);
+  expect(normalizePrompts(["先跑测试(bun test)"])).toEqual(["先跑测试，bun test"]);
+});
+
+test("normalizePrompts keeps multiple and nested scopes without leaking stray parentheses", () => {
+  const prompts = normalizePrompts(["先跑测试）(看缓存（隔离）结果)（查重连日志）(确认退出状态"]);
+  expect(prompts).toEqual(["先跑测试，看缓存隔离结果、查重连日志、确认退出状态"]);
+  expect(prompts.join("")).not.toMatch(/[（）()]/u);
+});
+
+test("normalizePrompts keeps the main clause when the scope is empty, repeated or over budget", () => {
+  const main = "检查刚改的几个文件并跑完全部回归测试确认结果";
+  const scope = "先核对会话刷新后草稿是否保留再检查快捷键与断线重连是否正常最后换几个项目复测并汇报是否发现其他问题确认全部操作记录都成功写入历史记录";
+  const clipped = `${main}，${scope.slice(0, promptLimits.total - hanzi(main))}`;
+  expect(normalizePrompts([`${main}（）`, `${main}（${main}）`, `${main}（${scope}）`, `${main}，${scope}`]))
+    .toEqual([main, clipped]);
+  expect(hanzi(clipped)).toBe(promptLimits.total);
+});
+
+test("normalizePrompts applies the main and anchor limits independently", () => {
+  const main = "查" + "字".repeat(promptLimits.main + 1);
+  expect(hanzi(normalizePrompts([main])[0])).toBe(promptLimits.main);
+  const [prompt] = normalizePrompts([`跑测试，${"字".repeat(promptLimits.anchor + 1)}`]);
+  expect(hanzi(prompt.split("，")[1])).toBe(promptLimits.anchor);
 });
 
 test("normalizePrompts deduplicates, caps at three and allows silence", () => {
   const drafts = ["先跑一遍自检和测试（看定位和快捷键测试是否全过）", "先跑一遍自检和测试（看定位和快捷键测试是否全过）",
     "补一条回归测试（会话切换）", "更新文档（写明 refresh 用法）", "再多一条（多余）"];
   expect(normalizePrompts(drafts)).toEqual([
-    "先跑一遍自检和测试（看定位和快捷键测试是否全过）", "补一条回归测试（会话切换）", "更新文档（写明 refresh 用法）",
+    "先跑一遍自检和测试，看定位和快捷键测试是否全过", "补一条回归测试，会话切换", "更新文档，写明 refresh 用法",
   ]);
   expect(normalizePrompts([])).toEqual([]);
   expect(normalizePrompts([null, 3, "", "   "])).toEqual([]);
@@ -122,11 +196,11 @@ const chunk = (id: string, text: string, extra: Partial<ContextChunk> = {}): Con
 const gitFixture = (branch: string, status: string, commits = "") =>
   chunk("git", `branch: ${branch}\nstatus:\n${status}\ndiff --stat:\n\nstaged diff --stat:\n\nrecent commits:\n${commits}`);
 
-test("localBrief speaks plain language and keeps the long paths inside the bracket", () => {
+test("localBrief speaks plain language and keeps long paths in the compact brief", () => {
   const brief = localBrief([gitFixture("feature/session-refresh",
     " M src/precompute.ts\n M src/adapters.ts\n M src/rpc.ts")]);
   expect(brief.status_line).toBe("feature/session-refresh 分支刚改了 3 个文件，改动还没验证");
-  expect(brief.next_prompts).toEqual(["检查刚改的几个文件并跑测试（涉及 3 个改动文件）"]);
+  expect(brief.next_prompts).toEqual(["检查刚改的几个文件并跑测试，涉及 3 个改动文件"]);
   expect(brief.compact_brief).toContain("src/precompute.ts");
   expectCompliant(brief.next_prompts);
   expect(hanzi(brief.status_line)).toBeWithin(12, 28);
@@ -139,16 +213,22 @@ test("localBrief turns unfinished TODOs into plain-language next steps", () => {
   })]);
   expect(brief.status_line).toBe("当前工作区有 2 项待办还没收尾");
   expect(brief.next_prompts).toEqual([
-    "继续处理未完成的待办（验证剪贴板恢复）", "继续处理未完成的待办（测试断线重连）",
+    "继续处理未完成的待办，验证剪贴板恢复", "继续处理未完成的待办，测试断线重连",
   ]);
+  expect(brief.next_prompts.join("")).not.toMatch(/[（）()]/u);
   expectCompliant(brief.next_prompts);
   expect(hanzi(brief.status_line)).toBeWithin(12, 28);
+});
+
+test("localBrief filters vague TODO scopes before normalizing the concrete candidates", () => {
+  const brief = localBrief([chunk("progress", "", { tasks: ["。。", "这个", "验证剪贴板恢复"] })]);
+  expect(brief.next_prompts).toEqual(["继续处理未完成的待办，验证剪贴板恢复"]);
 });
 
 test("localBrief grounds a clean repository in the latest commit without dumping the hash outside", () => {
   const brief = localBrief([gitFixture("main", "", "a1b2c3d 添加并发重试测试\n0a1b2c3 初始化队列")]);
   expect(brief.status_line).toBe("main 分支没有新改动，最近提交是「添加并发重试测试」");
-  expect(brief.next_prompts).toEqual(["核对最新提交并确认要跑哪些检查（最新提交 a1b2c3d 添加并发重试测试）"]);
+  expect(brief.next_prompts).toEqual(["核对最新提交并确认要跑哪些检查，最新提交 a1b2c3d 添加并发重试测试"]);
   expectCompliant(brief.next_prompts);
   expect(hanzi(brief.status_line)).toBeWithin(12, 28);
 });
@@ -156,26 +236,23 @@ test("localBrief grounds a clean repository in the latest commit without dumping
 test("localBrief still says something useful for an empty repository", () => {
   const brief = localBrief([gitFixture("main", "")]);
   expect(brief.status_line).toBe("main 分支没有改动也没有待办，还没摸清从哪下手");
-  expect(brief.next_prompts).toEqual(["先摸清项目从哪跑测试（查找项目已有的测试命令）"]);
+  expect(brief.next_prompts).toEqual(["先摸清项目从哪跑测试，查找项目已有的测试命令"]);
   expectCompliant(brief.next_prompts);
   expect(hanzi(brief.status_line)).toBeWithin(12, 28);
 });
 
-test("localBrief prefers draft, then viewport, then the latest non-filler user turn", () => {
+test("localBrief appends to a draft and falls back to viewport, then the latest user turn", () => {
   const transcript = chunk("codex", "user: 整理部署文档\nassistant: 先看存量\nuser: 核对断线重试次数\nuser: 继续\nassistant: 收到");
   const viewport = chunk("viewport", "检查屏幕上提到的刷新流程");
   const draft = chunk("draft", "补一条取消后的状态测试");
-  const suggestions = [
-    localBrief([transcript, viewport, draft]).next_prompts[0],
-    localBrief([transcript, viewport, chunk("draft", "谢谢")]).next_prompts[0],
-    localBrief([transcript, chunk("viewport", "嗯")]).next_prompts[0],
-  ];
-  expect(suggestions).toEqual([
-    "补上这块的测试（取消后的状态测试）",
-    "先核对这件事（刷新流程）",
-    "先核对这件事（断线重试次数）",
-  ]);
-  expectCompliant(suggestions);
+  const withDraft = localBrief([transcript, viewport, draft]);
+  expect(withDraft.next_prompts[0]).toStartWith("，");
+  expect(withDraft.next_prompts[0]).not.toContain(draft.text);
+  expect(withDraft.status_line).toContain("取消后的状态测试");
+  const standalone = [localBrief([transcript, viewport]).next_prompts[0],
+    localBrief([transcript, chunk("viewport", "嗯")]).next_prompts[0]];
+  expect(standalone).toEqual(["先核对这件事，刷新流程", "先核对这件事，断线重试次数"]);
+  expectCompliant(standalone);
 });
 
 test("localBrief keeps test requests and their duplicate TODOs from crowding out another task", () => {
@@ -183,29 +260,29 @@ test("localBrief keeps test requests and their duplicate TODOs from crowding out
     chunk("progress", "", { tasks: ["跑回归测试", "补上取消按钮说明"] })];
   const brief = localBrief([chunk("viewport", "先跑回归测试"), ...project]);
   expect(brief.next_prompts).toEqual([
-    "跑测试确认结果（回归测试）",
-    "继续处理未完成的待办（补上取消按钮说明）",
+    "跑测试确认结果，回归测试",
+    "继续处理未完成的待办，补上取消按钮说明",
   ]);
   expectCompliant(brief.next_prompts);
   expect(localBrief([chunk("draft", "先跑回归测试"), ...project]).next_prompts).toEqual([
-    "跑测试确认结果（回归测试）",
+    "，把失败用例和对应报错单独列出来",
   ]);
 });
 
 test.each([
-  ["请帮我修复 CSV 导出乱码", "先查清并处理这个问题（CSV 导出乱码）"],
-  ["帮我加一个会话刷新取消按钮", "先把这个功能加上（会话刷新取消按钮）"],
-  ["请帮我看看本地缓存靠谱吗？", "评估一下是否适合使用（本地缓存）"],
-  ["你觉得本地缓存和磁盘缓存哪个好呢？", "比较一下两者哪个更合适（本地缓存和磁盘缓存）"],
-  ["请，帮我看看重连机制实用吗？", "评估一下是否适合使用（重连机制）"],
-  ["请补写部署文档", "整理这块的文档（部署文档）"],
+  ["请帮我修复 CSV 导出乱码", "先查清并处理这个问题，CSV 导出乱码"],
+  ["帮我加一个会话刷新取消按钮", "先把这个功能加上，会话刷新取消按钮"],
+  ["请帮我看看本地缓存靠谱吗？", "评估一下是否适合使用，本地缓存"],
+  ["你觉得本地缓存和磁盘缓存哪个好呢？", "比较一下两者哪个更合适，本地缓存和磁盘缓存"],
+  ["请，帮我看看重连机制实用吗？", "评估一下是否适合使用，重连机制"],
+  ["请补写部署文档", "整理这块的文档，部署文档"],
   ["请调研下看看这件事靠谱吗？", "评估一下是否适合使用"],
   ["这一轮还是老规矩就行", "按这个要求先做一步"],
-  ["请帮我修复 src/precompute.ts 的 watchStamp 报错", "先查清并处理这个问题（src/precompute.ts 的 watchStamp 报错）"],
+  ["请帮我修复 src/precompute.ts 的 watchStamp 报错", "先查清并处理这个问题，src/precompute.ts 的 watchStamp 报错"],
   ["请帮我先修复断线后通知重复弹出的问题。只处理离线重连，不动登录流程。最后跑现有回归测试并列出失败项。",
-    "先查清并处理这个问题再跑现有回归测试（断线后通知重复弹出、只处理离线重连）"],
+    "先查清并处理这个问题再跑现有回归测试，断线后通知重复弹出、只处理离线重连"],
 ])("localBrief extracts a compact scope from %s", (request, expected) => {
-  const { next_prompts } = localBrief([chunk("draft", request)]);
+  const { next_prompts } = localBrief([chunk("viewport", request)]);
   expect(next_prompts).toEqual([expected]);
   expect(normalizePrompts(next_prompts)).toEqual(next_prompts);
   expectCompliant(next_prompts);
@@ -218,24 +295,24 @@ test.each([
 ])("localBrief follows an explicit suggestion in the final reply: %s", reply => {
   const thread = chunk("codex", `user: 修复离线重连\nassistant: 我会先更新部署文档。\nassistant: 已修好。\n${reply}`);
   expect(localBrief([thread], thread).next_prompts).toEqual([
-    "先查清并处理这个问题（离线重连）", "跑测试确认结果（回归测试）",
+    "先查清并处理这个问题，离线重连", "跑测试确认结果，回归测试",
   ]);
 });
 
 test("localBrief ignores repeated or stale instructions from the assistant", () => {
   const repeated = chunk("codex", "user: 跑回归测试\nassistant: 下一步先跑测试。");
-  expect(localBrief([repeated], repeated).next_prompts).toEqual(["跑测试确认结果（回归测试）"]);
+  expect(localBrief([repeated], repeated).next_prompts).toEqual(["跑测试确认结果，回归测试"]);
 
   const stale = chunk("codex", "user: 修好重连\nassistant: 建议先跑回归测试。\nuser: 增加离线提醒");
-  expect(localBrief([stale], stale).next_prompts).toEqual(["先把这个功能加上（离线提醒）"]);
+  expect(localBrief([stale], stale).next_prompts).toEqual(["先把这个功能加上，离线提醒"]);
 
   const noRecommendation = chunk("codex", "user: 修好重连\nassistant: 建议先跑回归测试。\nassistant: 回归测试已通过。");
-  expect(localBrief([noRecommendation], noRecommendation).next_prompts).toEqual(["先查清并处理这个问题（重连）"]);
+  expect(localBrief([noRecommendation], noRecommendation).next_prompts).toEqual(["先查清并处理这个问题，重连"]);
 });
 
-test("localBrief gives a normalized two-part fallback without any context", () => {
+test("localBrief gives a normalized fallback without any context", () => {
   const { next_prompts } = localBrief([]);
-  expect(next_prompts).toEqual(["先摸清项目从哪跑测试（查找项目已有的测试命令）"]);
+  expect(next_prompts).toEqual(["先摸清项目从哪跑测试，查找项目已有的测试命令"]);
   expect(normalizePrompts(next_prompts)).toEqual(next_prompts);
   expectCompliant(next_prompts);
 });
@@ -254,7 +331,7 @@ test("local recap joins the active session's opening goal, recorded progress and
 test("local recap uses the roadmap alone or degrades to the conversation and Git", () => {
   const planOnly = localBrief([chunk("roadmap", "PLAN.md\n目标：改好断线恢复\n下一步：检查重连结果")]);
   expect(planOnly.recap_note).toContain("计划里提到「改好断线恢复」");
-  expect(planOnly.next_prompts).toEqual(["按计划接着做（检查重连结果）"]);
+  expect(planOnly.next_prompts).toEqual(["按计划接着做，检查重连结果"]);
 
   const noRoadmap = localBrief([
     chunk("roadmap", ""), chunk("codex", "user: 让队列自动重试\nassistant: 重试逻辑已接好"),
@@ -273,8 +350,8 @@ const scenarios: { name: string; raw: (string | null)[]; expected: string[] }[] 
     name: "DeepSeek：会话缓存隔离刚完成，三条合规建议",
     raw: ["按第一档方案接上刷新（precompute.ts 里加 refresh 并补 RPC）",
       "先跑一遍自检和测试（看会话隔离和刷新是否全过）", "顺手把新接口补进文档（context.refresh 和 unwatch）"],
-    expected: ["按第一档方案接上刷新（precompute.ts 里加 refresh 并补 RPC）",
-      "先跑一遍自检和测试（看会话隔离和刷新是否全过）", "顺手把新接口补进文档（context.refresh 和 unwatch）"],
+    expected: ["按第一档方案接上刷新，precompute.ts 里加 refresh 并补 RPC",
+      "先跑一遍自检和测试，看会话隔离和刷新是否全过", "顺手把新接口补进文档，context.refresh 和 unwatch"],
   },
   {
     name: "DeepSeek：回答腔加空泛套话",
@@ -282,11 +359,11 @@ const scenarios: { name: string; raw: (string | null)[]; expected: string[] }[] 
     expected: ["跑一遍测试"],
   },
   {
-    name: "Codex：命令行、绝对路径和驼峰标识符全漏在括号外",
+    name: "Codex：命令行、绝对路径和驼峰标识符全漏进主句",
     raw: ["跑 bun test test/adapters.test.ts 确认 watchStamp 没回归",
       "改 shell/Sources/PromptTab/RPC.swift 里的字段", "看一下 next_prompts 的过滤规则"],
-    expected: ["跑命令确认字段没回归（bun test test/adapters.test.ts、watchStamp）",
-      "改文件里的字段（shell/Sources/PromptTab/RPC.swift）", "看一下字段的过滤规则（next_prompts）"],
+    expected: ["跑命令确认字段没回归，bun test test/adapters.test.ts、watchStamp",
+      "改文件里的字段，shell/Sources/PromptTab/RPC.swift", "看一下字段的过滤规则，next_prompts"],
   },
   {
     name: "Codex：上下文不足，模型正确沉默",
@@ -294,9 +371,9 @@ const scenarios: { name: string; raw: (string | null)[]; expected: string[] }[] 
     expected: [],
   },
   {
-    name: "DeepSeek：一整段没有停顿的长句，宁可丢弃也不硬塞",
+    name: "DeepSeek：主句超出旧上限时保留完整请求",
     raw: ["把 precompute 里所有 entry 的空闲回收逻辑统一成一处并在 rpc 层补上 unwatch 的说明"],
-    expected: [],
+    expected: ["把precompute里所有entry的空闲回收逻辑统一成一处并在rpc层补上unwatch的说明"],
   },
   {
     name: "DeepSeek：纯问句寒暄",
@@ -312,8 +389,8 @@ const scenarios: { name: string; raw: (string | null)[]; expected: string[] }[] 
     name: "DeepSeek：三条都合规，顺序保持不变",
     raw: ["先补会话隔离的测试（覆盖两个 sessionKey）", "然后再跑一遍全量测试（确认没有回归）",
       "最后更新文档（写明 refresh 的用法）"],
-    expected: ["先补会话隔离的测试（覆盖两个 sessionKey）", "然后再跑一遍全量测试（确认没有回归）",
-      "最后更新文档（写明 refresh 的用法）"],
+    expected: ["先补会话隔离的测试，覆盖两个 sessionKey", "然后再跑一遍全量测试，确认没有回归",
+      "最后更新文档，写明 refresh 的用法"],
   },
   {
     name: "Codex：工具调用 JSON 残留在建议里",
@@ -321,9 +398,9 @@ const scenarios: { name: string; raw: (string | null)[]; expected: string[] }[] 
     expected: ["跑测试确认全过"],
   },
   {
-    name: "DeepSeek：两个路径并列，合并进同一个括号",
+    name: "DeepSeek：两个路径并列，放到主句后的范围里",
     raw: ["检查 src/precompute.ts 和 src/rpc.ts 的改动", "补上 test/precompute.test.ts 里缺失的用例"],
-    expected: ["检查文件的改动（src/precompute.ts、src/rpc.ts）", "补上文件里缺失的用例（test/precompute.test.ts）"],
+    expected: ["检查文件的改动，src/precompute.ts、src/rpc.ts", "补上文件里缺失的用例，test/precompute.test.ts"],
   },
   {
     name: "Codex：中英混排，英文建议保留",
@@ -334,8 +411,8 @@ const scenarios: { name: string; raw: (string | null)[]; expected: string[] }[] 
     name: "DeepSeek：重复建议去重并截到三条",
     raw: ["先跑一遍自检和测试（看定位和快捷键测试是否全过）", "先跑一遍自检和测试（看定位和快捷键测试是否全过）",
       "补一条回归测试（会话切换）", "更新文档（写明 refresh 用法）", "再多一条（多余）"],
-    expected: ["先跑一遍自检和测试（看定位和快捷键测试是否全过）", "补一条回归测试（会话切换）",
-      "更新文档（写明 refresh 用法）"],
+    expected: ["先跑一遍自检和测试，看定位和快捷键测试是否全过", "补一条回归测试，会话切换",
+      "更新文档，写明 refresh 用法"],
   },
 ];
 
@@ -390,4 +467,50 @@ test("session status names the topic instead of echoing the request or cutting a
   expect(answered.next_prompts[0]).toContain(topic);
   const drafted = localBrief([{ id: "draft", text: "修复 CSV 导出乱码" } as ContextChunk, thread], thread);
   expect(drafted.status_line).toBe("正在聊「CSV 导出乱码」");
+});
+
+test("the draft instructions require three distinct continuation roles and give the export example", () => {
+  expect(briefInstructions).toContain("只写接在草稿末尾的补充");
+  expect(briefInstructions).toContain("第一条最直接地补完整");
+  expect(briefInstructions).toContain("第二条补范围、约束或验收标准");
+  expect(briefInstructions).toContain("第三条写做完之后紧接的一步");
+  expect(briefInstructions).toContain("草稿「帮我看下导出」→「，表格导出时中文是乱码");
+});
+
+test("continuation parsing strips the repeated draft before cleaning the suffix", () => {
+  const draft = "帮我看下导出\n原有筛选要保留";
+  const brief = parseBrief({
+    status_line: "正在查看导出设置", compact_brief: "保留筛选",
+    next_prompts: [
+      draft, "帮我看下导出 原有筛选要保留，查一下中文表头的编码",
+      "帮我看下导出 原有筛选要保留，查一下中文表头的编码，然后跑测试",
+      "。再用空表验证筛选条件",
+    ],
+  }, value => value, draft);
+  expect(brief?.next_prompts).toEqual(["，查一下中文表头的编码", "。再用空表验证筛选条件"]);
+  expect(joinDraftContinuation(draft, brief!.next_prompts[0])).toBe(draft + "，查一下中文表头的编码");
+  expect(joinDraftContinuation("保留原话  ", "再跑测试")).toBe("保留原话  再跑测试");
+  expect(joinDraftContinuation("保留原话", "再跑测试")).toBe("保留原话，再跑测试");
+  expect(joinDraftContinuation("保留原话。", "再跑测试")).toBe("保留原话。再跑测试");
+});
+
+test("continuations reject a prefix in either order and pairs above 0.8 bigram similarity", () => {
+  const first = "查清中文表头乱码出现在哪个环节并写出最小复现";
+  const similar = "查清中文表头乱码出现在哪个环节并写出最小复现实例";
+  const near = "查清中文表头乱码出现在哪个环节并写出最小复现案";
+  const distinct = "修完后对照空表和带筛选条件的表";
+  expect(characterBigramSimilarity(similar, near)).toBeGreaterThan(0.8);
+  expect(distinctContinuations([similar, first + "！", near, distinct])).toEqual([similar, distinct]);
+  expect(distinctContinuations([first, "，" + similar])).toEqual([first]);
+  expect(distinctContinuations([first, first])).toEqual([first]);
+});
+
+test("a completely filtered result recovers a usable raw request at a punctuation boundary", () => {
+  // The strict filter rejects an overlong mixed-language main clause without a word boundary.
+  const request = "Check CSV " + "测".repeat(49);
+  const overlong = `${request}；${"再检查编码".repeat(50)}`;
+  const values = ["继续", overlong, "以下是三条建议"];
+  expect(normalizePrompts(values)).toEqual([]);
+  const brief = parseBrief({ status_line: "检查表格导出", compact_brief: "核对编码", next_prompts: values }, value => value);
+  expect(brief?.next_prompts).toEqual([request]);
 });

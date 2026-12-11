@@ -40,8 +40,11 @@ final class DesktopDraftTests: XCTestCase {
             }, children: { index, limit in Array(nodes[index].children.prefix(limit)) })
     }
 
-    func testDshAndDevinReadFocusedAXValueWithNewlines() {
-        for (bundle, role) in [(TargetPolicy.deepSeekHarness, "AXTextArea"), (TargetPolicy.devin, "AXTextField")] {
+    func testSupportedDesktopComposersReadFocusedAXValueWithNewlines() {
+        for (bundle, role) in [
+            (TargetPolicy.deepSeekHarness, "AXTextArea"), (TargetPolicy.devin, "AXTextField"),
+            ("com.todesktop.230313mzl4w4u92", "AXTextArea"),
+        ] {
             let nodes = [Node(role: role, value: "  第一行\r\n\r\n第二行\n第 3 行", focused: true, children: [1]),
                          Node(role: "AXStaticText", value: "可见的一行")]
             XCTAssertEqual(read(nodes, in: target(bundle: bundle), frontmostPID: pid), "  第一行\n\n第二行\n第 3 行")

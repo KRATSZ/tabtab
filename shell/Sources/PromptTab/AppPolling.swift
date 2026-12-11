@@ -32,9 +32,11 @@ package struct DraftPolling {
 
     package init() {}
 
-    package mutating func reset() {
+    package mutating func reset() { capture(nil) }
+
+    mutating func capture(_ text: String?) {
         generation += 1
-        debounce = DesktopDraftDebounce()
+        debounce = DesktopDraftDebounce(captured: text)
     }
 
     package mutating func beginRead() -> Int? {
@@ -74,6 +76,10 @@ package struct ContextPolling {
 
     private(set) var fetching = false
     var loading = false
+    var updating = false
+    private(set) var forceRequested = false
+    private(set) var applyMode: SuggestionApplyMode = .append
+    private(set) var generatedFrom: String?
     var nextFetch = Date.distantPast
     var lastDraft = ""
     package private(set) var brief: Brief?
@@ -88,6 +94,11 @@ package struct ContextPolling {
 
     package mutating func beginFetch(draft: String?, draftOnly: Bool, now: Date = Date()) -> Fetch? {
         guard !fetching else { return nil }
+        if forceRequested {
+            forceRequested = false
+            fetching = true
+            return .draftChanged
+        }
         if let draft, draft != lastDraft {
             lastDraft = draft
             fetching = true
@@ -96,6 +107,26 @@ package struct ContextPolling {
         guard !draftOnly, now >= nextFetch else { return nil }
         fetching = true
         return .scheduled
+    }
+
+    mutating func requestFreshDraft(_ text: String?) {
+        lastDraft = text ?? ""
+        forceRequested = true
+        updating = brief != nil
+    }
+
+    mutating func receiveSuggestions(_ result: SuggestionContextResult, draft: String?) {
+        let ready = result.state == "ready"
+        receive(result.brief?.brief, ready: ready)
+        updating = !ready && brief != nil
+        if ready {
+            applyMode = result.brief?.applyMode ?? .append
+            if let draft, result.brief?.draftId == SuggestionApplyMode.draftID(draft) {
+                generatedFrom = draft
+            } else {
+                generatedFrom = nil
+            }
+        }
     }
 
     package mutating func finishFetch() { fetching = false }
@@ -118,6 +149,10 @@ package struct ContextPolling {
         brief = nil
         revision += 1
         loading = hasTarget
+        updating = false
+        forceRequested = false
+        applyMode = .append
+        generatedFrom = nil
         nextFetch = .distantPast
         lastDraft = ""
         watched = nil

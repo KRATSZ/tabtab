@@ -43,6 +43,11 @@ package struct AppText {
     }
 }
 
+enum SuggestionCopy {
+    static let append = "Append after draft"
+    static let updating = "Updating…"
+}
+
 struct StatusMenuCopy {
     let text: AppText
     let engineStatus: SuggestionStatus

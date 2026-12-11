@@ -85,12 +85,33 @@ test("real engine falls back if SQLite is corrupt or exclusively locked after st
       lock.exec("BEGIN EXCLUSIVE");
       const params = { repoPath: "/fixture" };
       const started = performance.now();
-      expect((await rpc("library.search", { ...params, trigger: "/", query: "" })).result).toEqual({ entries: [] });
+      const entries = (await rpc("library.search", { ...params, trigger: "/", query: "" })).result.entries;
+      expect(entries).toHaveLength(8);
+      expect(entries.every((entry: { id: string }) => /^preset-\d+\.md$/.test(entry.id))).toBe(true);
       expect((await rpc("complete.suggest", { ...params, prefix: "Continue" })).result).toEqual({ suffix: " then verify ✅" });
       expect((await rpc("feedback.record", { ...params, source: "template", id: "example", event: "adopted" })).result)
         .toEqual({ recorded: true });
       expect(performance.now() - started).toBeLessThan(600);
     } finally { lock.close(); }
+  });
+}, 10_000);
+
+test("managed and standalone engines share phrases and the input search sees saves and deletes", async () => {
+  await withEngine(async ({ launch, rpc, support }) => {
+    launch();
+    launch(false, { PROMPT_TAB_APP_SOCKET: "1" });
+    const app = join(support, "app.sock");
+    await Promise.all([ready(rpc), ready((method, params) => rpc(method, params, app))]);
+
+    const params = { name: "Shared name", text: "Follow the newly saved phrase." };
+    const [first, second] = await Promise.all([rpc("phrases.save", params), rpc("phrases.save", params, app)]);
+    const ids = [first.result.entry.id, second.result.entry.id].sort();
+    expect(ids).toEqual(["shared-name-2.md", "shared-name.md"]);
+    const search = async () => (await rpc("library.search", { repoPath: "/fixture", trigger: "/", query: "Shared name" })).result.entries;
+    await eventually(async () => (await search()).length === 2 ? true : undefined);
+    for (const id of ids) expect((await rpc("phrases.delete", { id }, app)).result.ok).toBe(true);
+    await eventually(async () => (await search()).length === 0 ? true : undefined);
+    expect((await rpc("phrases.list")).result.entries).toHaveLength(9);
   });
 }, 10_000);
 

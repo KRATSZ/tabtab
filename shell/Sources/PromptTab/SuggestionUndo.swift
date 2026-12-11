@@ -18,6 +18,10 @@ package struct DraftSnapshot {
         self.init(text: text, selection: selection)
     }
 
+    func matchesText(_ other: String) -> Bool { text.utf16.elementsEqual(other.utf16) }
+
+    var endCaret: NSRange { NSRange(location: text.utf16.count, length: 0) }
+
     private static func readText(_ element: AXUIElement) -> String? {
         let limit = 16_384
         if let length: Int = AXRead.attribute(element, kAXNumberOfCharactersAttribute) {
@@ -30,10 +34,9 @@ package struct DraftSnapshot {
 }
 
 package struct SuggestionUndo {
-    private let expected: String
+    let expected: String
     package let range: NSRange
     let inserted: String
-
     package init?(before: DraftSnapshot, inserted: String) {
         let caret = before.selection
         guard caret.length == 0, !inserted.isEmpty,

@@ -98,6 +98,8 @@ struct HUDContent: View {
     var hoveringUndo = false
     var usesViewHover = false
     var undo: (() -> Void)? = nil
+    var appending = false
+    var updating = false
 
     private var shortcut: String { mode == .coexist ? "⌥Tab" : "Tab" }
     private var prompts: ArraySlice<String> { brief?.nextPrompts.prefix(3) ?? [] }
@@ -112,6 +114,20 @@ struct HUDContent: View {
             } else if let continuation {
                 line(continuation).font(.system(size: 14))
             } else {
+                if !prompts.isEmpty, appending || updating {
+                    HStack(spacing: 7) {
+                        if appending {
+                            Text(text(SuggestionCopy.append))
+                                .padding(.horizontal, 5)
+                                .background(.primary.opacity(0.08), in: Capsule())
+                        }
+                        if updating { Text(text(SuggestionCopy.updating)) }
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .frame(height: HUDLayout.suggestionStatusHeight)
+                }
                 if let brief {
                     HUDSuggestionRows(
                         content: HUDSuggestionContent(brief), selectedIndex: selectedIndex, rowHeight: rowHeight,
@@ -414,7 +430,7 @@ private struct HUDSuggestionRows: View, Equatable {
     private func suggestionText(_ value: String) -> Text {
         let parts = HUDSuggestionText.split(value)
         var attributed = AttributedString(parts.headline)
-        attributed.font = .system(size: 14, weight: .semibold)
+        attributed.font = .system(size: HUDLayout.suggestionFontSize, weight: .semibold)
         attributed.foregroundColor = .primary
         if let detail = parts.detail {
             var tail = AttributedString("  " + detail)
@@ -436,7 +452,7 @@ private struct HUDSuggestionRows: View, Equatable {
                 .background(.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 4))
                 .accessibilityHidden(true)
             suggestionText(prompts[index])
-                .lineLimit(rowHeight == HUDLayout.compactRowHeight ? 1 : 2)
+                .lineLimit(2)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if numberShortcuts, pasteEnabled {
@@ -506,6 +522,12 @@ final class GhostBarHUD {
     private var showsUndo = false
     var isUndoVisible: Bool { isVisible && showsUndo }
 
+    private var appending = false
+    private var updating = false
+    private var showsSuggestionStatus: Bool {
+        showsRecap && suggestionCount > 0 && (appending || updating)
+    }
+
     private var showsRecap: Bool { library == nil && continuation == nil }
 
     init() {
@@ -521,7 +543,7 @@ final class GhostBarHUD {
                 at: point, size: self.surface.bounds.size, suggestions: suggestions, rowHeight: self.rowHeight,
                 showsRecap: self.showsRecap,
                 shortcutWidth: suggestions > 0 ? HUDLayout.shortcutWidth(for: self.mode) : nil,
-                showsUndo: self.showsUndo, progressHeight: self.progressHeight)
+                showsUndo: self.showsUndo, progressHeight: self.progressHeight, showsSuggestionStatus: self.showsSuggestionStatus)
         }
         panel.activateHit = { [weak self] hit in
             switch hit {
@@ -578,7 +600,8 @@ final class GhostBarHUD {
     func show(
         _ value: Brief?, continuation: String?, library: LibraryList?, on frame: CGRect, anchor: CGRect? = nil,
         pasteEnabled: Bool, mode: ShortcutMode, project: String = "", loading: Bool = false,
-        numberShortcuts: Bool = true, showWhenEmpty: Bool = false, showsUndo: Bool = false, largeMainlineText: Bool = false
+        numberShortcuts: Bool = true, showWhenEmpty: Bool = false, showsUndo: Bool = false, largeMainlineText: Bool = false,
+        appending: Bool = false, updating: Bool = false
     ) {
         // An engine that stays silent still gets a calm header instead of an empty, broken-looking bar.
         guard showsUndo || showWhenEmpty || loading || library != nil || continuation != nil || value != nil else {
@@ -589,12 +612,15 @@ final class GhostBarHUD {
         let keepRecapOpen = recapExpanded && project == self.project && value?.sessionKey == brief?.sessionKey
             && continuation == nil && library == nil
         let metrics = HUDMainlineView.metrics(text: text, largeText: largeMainlineText)
+        let showsSuggestionStatus = library == nil && continuation == nil && value?.nextPrompts.isEmpty == false
+            && (appending || updating)
         let fitWithRecap = keepRecapOpen ? placement(
             for: value, continuation: continuation, library: library, pasteEnabled: pasteEnabled,
-            on: geometry, metrics: metrics, recapExpanded: true, showsUndo: showsUndo) : nil
+            on: geometry, metrics: metrics, recapExpanded: true, showsUndo: showsUndo,
+            showsSuggestionStatus: showsSuggestionStatus) : nil
         guard let placement = fitWithRecap ?? self.placement(
             for: value, continuation: continuation, library: library, pasteEnabled: pasteEnabled,
-            on: geometry, metrics: metrics, showsUndo: showsUndo
+            on: geometry, metrics: metrics, showsUndo: showsUndo, showsSuggestionStatus: showsSuggestionStatus
         ) else {
             hide()
             return
@@ -613,7 +639,8 @@ final class GhostBarHUD {
             || metrics != mainlineMetrics
         let interactionChanged = suggestionsChanged || continuation != self.continuation || library != self.library
             || pasteEnabled != self.pasteEnabled || mode != self.mode || numberShortcuts != self.numberShortcuts
-            || showsUndo != self.showsUndo || rowHeight != placement.rowHeight || recapExpanded != expanded
+            || showsUndo != self.showsUndo || appending != self.appending || updating != self.updating
+            || rowHeight != placement.rowHeight || recapExpanded != expanded
             || progressHeight != placement.progressHeight || mainlineMode != placement.mainlineMode
         brief = value
         if hosting == nil || !visible || interactionChanged || newFreshness != freshness || progressChanged
@@ -628,6 +655,8 @@ final class GhostBarHUD {
             self.loading = loading
             self.numberShortcuts = numberShortcuts
             self.showsUndo = showsUndo
+            self.appending = appending
+            self.updating = updating
             mainlineMetrics = metrics
             mainlineMode = placement.mainlineMode
             progressHeight = placement.progressHeight
@@ -675,25 +704,35 @@ final class GhostBarHUD {
     private func placement(
         for brief: Brief?, continuation: String?, library: LibraryList?, pasteEnabled: Bool,
         on geometry: (frame: CGRect, anchor: CGRect?), metrics: HUDLayout.MainlineMetrics,
-        recapExpanded: Bool = false, showsUndo: Bool = false
+        recapExpanded: Bool = false, showsUndo: Bool = false, showsSuggestionStatus: Bool = false
     ) -> HUDPlacement? {
         let screens = NSScreen.screens
         guard let primary = screens.first else { return nil }
+        let rows = HUDPlacement.rows(brief: brief, continuation: continuation, library: library)
+        let wrapsSuggestions = library == nil && continuation == nil && rows > 0
+        let font = NSFont.systemFont(ofSize: HUDLayout.suggestionFontSize, weight: .semibold)
+        let widest = wrapsSuggestions ? brief?.nextPrompts.prefix(rows).map {
+            ($0 as NSString).size(withAttributes: [.font: font]).width
+        }.max() ?? 0 : 0
+        // Allow for the number badge, optional shortcut, padding, and a line break between words.
+        let minimumSuggestionWidth = ceil(widest / 2) + 100
         return HUDPlacement.fit(
             for: geometry.frame, primary: primary.frame,
             displays: screens.map { HUDPlacement.Display(frame: $0.frame, visibleFrame: $0.visibleFrame) },
-            rows: HUDPlacement.rows(brief: brief, continuation: continuation, library: library),
+            rows: rows,
             showsFooter: !pasteEnabled || continuation != nil || library != nil || brief?.nextPrompts.isEmpty != false,
-            wrapsSuggestions: library == nil && continuation == nil, anchor: geometry.anchor, recapExpanded: recapExpanded,
+            wrapsSuggestions: wrapsSuggestions, anchor: geometry.anchor, recapExpanded: recapExpanded,
             showsUndo: showsUndo, mainline: library == nil && continuation == nil ? metrics : nil,
-            chainCount: brief?.chain?.count ?? 0)
+            chainCount: brief?.chain?.count ?? 0, minimumSuggestionWidth: minimumSuggestionWidth,
+            showsSuggestionStatus: showsSuggestionStatus)
     }
 
     private func toggleRecap() {
         guard isVisible, showsRecap, let targetGeometry,
             let placement = self.placement(
                 for: brief, continuation: continuation, library: library, pasteEnabled: pasteEnabled,
-                on: targetGeometry, metrics: mainlineMetrics, recapExpanded: !recapExpanded, showsUndo: showsUndo)
+                on: targetGeometry, metrics: mainlineMetrics, recapExpanded: !recapExpanded, showsUndo: showsUndo,
+                showsSuggestionStatus: showsSuggestionStatus)
         else { return }
 
         recapExpanded.toggle()
@@ -727,7 +766,8 @@ final class GhostBarHUD {
             mainline: progressHeight > 0 ? HUDMainlineView(chain: brief?.chain, note: brief?.recapNote,
                 mode: mainlineMode, expanded: recapExpanded, height: progressHeight, metrics: mainlineMetrics, text: text) : nil,
             hoveredSuggestion: hoveredSuggestion, hoveringUndo: hoveredControl == .undo,
-            undo: showsUndo ? { [weak self] in self?.undo?() } : nil)
+            undo: showsUndo ? { [weak self] in self?.undo?() } : nil,
+            appending: appending, updating: updating)
         if let hosting {
             hosting.rootView = content
             return

@@ -44,15 +44,14 @@ security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
 if ! security find-certificate -c "$NAME" "$KEYCHAIN" >/dev/null 2>&1; then
     tmp=$(mktemp -d "$SUPPORT/.new.XXXXXX")
     trap 'rm -rf "$tmp"' EXIT
-    # OpenSSL 4 writes PKCS#12 with AES-256 by default and macOS refuses it
-    # ("MAC verification failed"), so ask for the legacy encoding explicitly.
+    # Write a Keychain-compatible PKCS#12 with macOS LibreSSL or Homebrew OpenSSL.
     openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
         -keyout "$tmp/key.pem" -out "$tmp/cert.pem" \
         -subj "/CN=$NAME" \
         -addext "extendedKeyUsage=codeSigning" \
         -addext "basicConstraints=critical,CA:false" \
         -addext "keyUsage=critical,digitalSignature" >/dev/null 2>&1
-    openssl pkcs12 -export -legacy -macalg sha1 \
+    openssl pkcs12 -export -keypbe PBE-SHA1-3DES -certpbe PBE-SHA1-3DES -macalg sha1 \
         -inkey "$tmp/key.pem" -in "$tmp/cert.pem" -out "$tmp/identity.p12" \
         -passout "pass:$PASSWORD" >/dev/null 2>&1
     security import "$tmp/identity.p12" -k "$KEYCHAIN" -P "$PASSWORD" \

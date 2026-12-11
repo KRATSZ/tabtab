@@ -81,6 +81,7 @@ export class Completion {
     const safePrefix = scrub(prefix);
     const response = await this.fetcher(endpoint, modelRequest(endpoint, key, {
       model: scrub(model),
+      temperature: 0.2,
       max_tokens: 60,
       stream: true,
       messages: [

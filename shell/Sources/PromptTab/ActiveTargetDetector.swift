@@ -367,12 +367,16 @@ package final class ActiveTargetDetector {
         func isFocused(_ element: AXUIElement) -> Bool {
             canRead() && (AXRead.attribute(element, kAXFocusedAttribute) as Bool?) == true
         }
+        var valueReadFailed = false
         let text = DesktopDraft.read(
             composer: request.focus, elementLimit: DesktopDraft.elementLimit, hasTime: canRead, isFocused: isFocused,
             attribute: { element, attribute in
                 guard canRead(), budget.prepare(element) else { return nil }
                 switch attribute {
-                case .value: return AXRead.attribute(element, kAXValueAttribute)
+                case .value:
+                    let result = AXRead.read(element, kAXValueAttribute)
+                    if ![.success, .attributeUnsupported, .noValue].contains(result.status) { valueReadFailed = true }
+                    return result.value as? String
                 case .placeholder: return AXRead.attribute(element, kAXPlaceholderValueAttribute)
                 case .role: return AXRead.attribute(element, kAXRoleAttribute)
                 }
@@ -382,7 +386,8 @@ package final class ActiveTargetDetector {
                 guard canRead() else { return false }
                 return DesktopDraft.hasPlaceholderClass(AXRead.attribute(element, "AXDOMClassList") ?? [])
             })
-        guard let text, isFocused(request.focus), canRead() else { return nil }
+        // An AX error followed by an empty fallback is insufficient evidence of an empty composer.
+        guard let text, !text.isEmpty || !valueReadFailed, isFocused(request.focus), canRead() else { return nil }
         return text
     }
 

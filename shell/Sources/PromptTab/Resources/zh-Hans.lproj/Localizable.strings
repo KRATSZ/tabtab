@@ -240,3 +240,32 @@
 "Couldn’t undo because the AI input changed." = "AI 输入框或会话已切换，无法撤销。";
 "Demo draft" = "示例草稿";
 "Check your draft to confirm the undo." = "请检查草稿，确认文字是否已撤销。";
+
+"Append after draft" = "接在后面";
+"Updating…" = "更新中…";
+
+"Common Phrases" = "常用语";
+"Type / and a keyword in the input box to find a phrase." = "在输入框里打 / 加关键词即可调出";
+"Add Phrase" = "新增常用语";
+"Edit Phrase" = "编辑常用语";
+"Delete Phrase" = "删除";
+"Delete this phrase?" = "删除这条常用语？";
+"Cancel Phrase Edit" = "取消";
+"Save Phrase" = "保存";
+"Phrase Name" = "名称";
+"Phrase Text" = "正文";
+"Name up to 80 characters. Text up to 1,000 characters." = "名称最多 80 字，正文最多 1,000 字。";
+"Preset phrase" = "预置";
+"Added by you" = "自己加的";
+"Discovered phrase" = "自动发现";
+"You say this often. Save it?" = "你经常这样说，要收藏吗？";
+"Keep Phrase" = "收藏";
+"Dismiss Phrase" = "不要";
+"Loading phrases…" = "正在加载常用语…";
+"No common phrases yet." = "还没有常用语。";
+"Retry Phrases" = "重试";
+"Couldn’t load common phrases." = "无法加载常用语。";
+"Couldn’t load phrase suggestions." = "无法加载推荐收藏。";
+"Couldn’t save the phrase." = "无法保存这条常用语。";
+"Couldn’t delete the phrase." = "无法删除这条常用语。";
+"Couldn’t update the phrase suggestion." = "无法更新这条推荐。";

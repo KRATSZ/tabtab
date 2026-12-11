@@ -6,7 +6,10 @@ import { zstdDecompressSync } from "node:zlib";
 import { SecretScrubber } from "./scrubber";
 
 type ThreadMatch = "key" | "exact" | "loose" | "recent";
-export interface ContextChunk { id: string; text: string; tasks?: string[]; progressLine?: string; activeThreadId?: string; threadMatch?: ThreadMatch }
+export interface ContextChunk {
+  id: string; text: string; tasks?: string[]; progressLine?: string; activeThreadId?: string; threadMatch?: ThreadMatch;
+  userTurns?: string[]; recentDialogue?: string; lastAssistant?: string;
+}
 
 /** Optional per-request session hint, shared with the front end over JSON-RPC. */
 export interface SessionContext {
@@ -178,16 +181,76 @@ export function denoise(text: string) {
     .trim();
 }
 
-export function messageLine(scrubber: SecretScrubber, role: unknown, content: unknown) {
-  if (role !== "user" && role !== "assistant") return;
-  const text = typeof content === "string" ? content : Array.isArray(content)
+function messageText(content: unknown) {
+  return typeof content === "string" ? content : Array.isArray(content)
     ? content.flatMap(part => {
         const block = object(part);
         return ["text", "input_text", "output_text"].includes(String(block.type)) && typeof block.text === "string"
           ? [block.text] : [];
       }).join("\n")
     : "";
-  const clean = denoise(scrubber.scrub(text));
+}
+
+export const transcriptTurns = (text: string) => text.split(/^(?=(?:user|assistant): )/mu);
+
+function tailText(text: string, limit: number) {
+  return text.trim().slice(-limit).replace(/^[\uDC00-\uDFFF]/u, "").trimStart();
+}
+
+export function assistantTail(content: unknown, scrubber: SecretScrubber) {
+  const clean = scrubber.scrub(messageText(content)).replace(ansiEscape, "").replace(toolPayload, " ")
+    .replace(shellEcho, " ").replace(/\r\n?/gu, "\n");
+  return tailText(clean, 600);
+}
+
+const explicitOption = /^(?:[A-D][.、)）:：]|(?:方案|选项)\s*[一二三四五六七八九十\dA-D])/iu;
+const numberedOption = /^(?:[1-9][.、)）:：]\s*|[（(][1-9][)）]\s*)\S/u;
+const alternative = /(?:推荐[^。！？]{1,100}[；;][^。！？]{0,20}备选|\boption [A-D1-9]\b)/iu;
+const confirmation = /(?:待(?:你|您)?确认|需要(?:你|您)(?:来)?(?:确认|决定|选择|拍板|补充)|请(?:你|您)?(?:确认|选择|决定)|(?:等|由)(?:你|您)(?:来)?(?:确认|决定|选择|拍板)|needs? (?:your )?(?:confirmation|approval)|please (?:confirm|choose|decide)|waiting for (?:your )?(?:confirmation|approval))/iu;
+const failure = /(?:失败|报错|异常退出|编译错误|无法(?:启动|连接|构建|运行)|\b(?:error|exception|failed|failure|timed? out|timeout|ENOENT|EACCES|ECONNREFUSED)\b)/iu;
+const noFailure = /(?:\b0\s*(?:errors?|failed|failures?)\b|\b(?:no|without)\s+(?:errors?|failures?)\b|(?:没有|无|零|0\s*(?:项|个)?\s*)(?:错误|报错|失败))/giu;
+
+export function lastTurnChunk(reply: string, scrubber: SecretScrubber): ContextChunk | undefined {
+  const tail = assistantTail(reply, scrubber);
+  if (!tail) return;
+  const lines = tail.split("\n").map(line => line.trim().replace(/^(?:(?:#{1,6}|[-*+>])\s+)+/u, "")
+    .replace(markdownEmphasis, "").trim()).filter(Boolean);
+  const numbered = lines.filter(line => numberedOption.test(line));
+  const points = new Set<string>();
+  for (const line of lines.slice(-3)) {
+    const prose = line.replace(/\]\([^\n]*?\)/gu, "]");
+    const question = [...prose.matchAll(/[^。！？?!]*[？?]/gu)].at(-1)?.[0].trim();
+    if (question && /[\p{L}\p{N}]/u.test(question)) points.add(question);
+  }
+  for (const line of lines) {
+    if (explicitOption.test(line) || alternative.test(line) || numbered.length > 1 && numberedOption.test(line)
+      || confirmation.test(line) || failure.test(line.replace(noFailure, ""))) points.add(line);
+  }
+  const pending = [...points].slice(0, 6).map(point => "- " + [...point].slice(0, 140).join(""));
+  return { id: "last_turn", text: ["AI 最后说的\n" + tail, ...(pending.length ? ["等你回应的点\n" + pending.join("\n")] : [])].join("\n\n") };
+}
+
+/** Keep the last five user-led exchanges, including assistant messages between them. */
+export function recentDialogue(lines: string[]) {
+  let start = lines.length;
+  let users = 0;
+  let length = 0;
+  while (start > 0) {
+    const line = lines[start - 1];
+    if (length + line.length + 1 > 6_000 || isCodexGoal(line) && users === 5) break;
+    if (isCodexGoal(line)) users++;
+    length += line.length + 1;
+    start--;
+  }
+  if (start > 0 && users === 5) {
+    while (start < lines.length && !isCodexGoal(lines[start])) start++;
+  }
+  return lines.slice(start).join("\n");
+}
+
+export function messageLine(scrubber: SecretScrubber, role: unknown, content: unknown) {
+  if (role !== "user" && role !== "assistant") return;
+  const clean = denoise(scrubber.scrub(messageText(content)));
   if (!clean) return;
   if (clean.length <= 700) return role + ": " + clean;
   // Preserve the opening request and the constraints or next step often stated at the end.
@@ -214,6 +277,55 @@ const pathspec = [
 ];
 const gitStatus = ["status", "--porcelain", "--no-renames", "--untracked-files=all"];
 const gitDiff = ["--stat", "--no-renames", "--no-ext-diff", "--no-textconv", "--", ...pathspec];
+const recentDiffOptions = ["--no-renames", "--no-ext-diff", "--no-textconv", "--relative"];
+const generatedPath = /(?:^|\/)(?:node_modules|dist|build|\.build|out|coverage|vendor|target|\.next|generated|__generated__)(?:\/|$)/iu;
+const lockPath = /(?:^|\/)(?:[^/]+\.lock(?:b)?|[^/]+-lock\.(?:json|yaml|yml)|npm-shrinkwrap\.json|Package\.resolved|go\.sum)$/iu;
+const maxDiffFileBytes = 128 * 1024;
+export const recentChangesLimit = 1500;
+
+type ChangedFile = { path: string; blobs: Set<string>; staged: boolean; unstaged: boolean };
+
+function changedFiles(diffs: string[]) {
+  const files = new Map<string, ChangedFile>();
+  diffs.forEach((diff, index) => {
+    const fields = diff.split("\0");
+    for (let offset = 0; offset + 1 < fields.length; offset += 2) {
+      const path = fields[offset + 1];
+      const entry = fields[offset].match(/^:(\d+) (\d+) ([a-f\d]+) ([a-f\d]+) [AMDT]$/u);
+      if (!entry || !path || isEnv(path) || generatedPath.test(path) || lockPath.test(path)
+        || !entry.slice(1, 3).every(mode => /^(?:100[67]\d\d|000000)$/u.test(mode))) continue;
+      const file = files.get(path) ?? { path, blobs: new Set(), staged: false, unstaged: false };
+      if (index === 0) file.staged = true;
+      else file.unstaged = true;
+      for (const blob of entry.slice(3)) if (/[^0]/u.test(blob)) file.blobs.add(blob);
+      files.set(path, file);
+    }
+  });
+  return [...files.values()];
+}
+
+function effectiveDiffLines(patch: string, scrubber: SecretScrubber) {
+  if (/[\u0000\uFFFD]/u.test(patch)) return [];
+  const firstHunk = patch.search(/^@@ /mu);
+  if (firstHunk === -1) return [];
+  const lines = scrubber.scrub(patch.slice(firstHunk)).split("\n");
+  return lines.filter(line => {
+    if (!/^[+-]/u.test(line)) return false;
+    const content = line.slice(1).trim();
+    return content && !/^[{}()[\],;]+$/u.test(content.replace(/\s/gu, ""))
+      && !/^(?:import(?:\s|\{|\*)|from\s+\S+\s+import\b|@import\b|#\s*include\b)/u.test(content);
+  }).map(line => line[0] + " " + line.slice(1).trim());
+}
+
+function selectDiffLines(lines: string[]) {
+  if (lines.length <= 12) return lines;
+  // Reserve space for both sides of a rewrite before filling any remaining slots.
+  const changed = lines.filter(line => line.startsWith("+")).length;
+  const removals = Math.min(lines.length - changed, Math.max(6, 12 - changed));
+  let remainingAdds = 12 - removals;
+  let remainingRemovals = removals;
+  return lines.filter(line => line.startsWith("+") ? remainingAdds-- > 0 : remainingRemovals-- > 0);
+}
 const gitEnvironment = { ...process.env };
 for (const key of ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_NAMESPACE", "API_KEY"]) {
   delete gitEnvironment[key];
@@ -317,6 +429,42 @@ export class GitAdapter implements ContextAdapter {
       "recent commits:\n" + commits.join("\n"),
     ].join("\n") };
   }
+
+  async recentChanges(repo: string): Promise<ContextChunk> {
+    const id = "recent_changes";
+    const root = await repoRoot(repo);
+    if (!root || !await git(root, ["rev-parse", "--git-dir"])) return { id, text: "" };
+    const overrides = await withoutGitFilters(root);
+    const readDiff = (staged: boolean, args: string[]) => staged || overrides
+      ? git(root, ["diff", ...(staged ? ["--cached"] : []), ...recentDiffOptions, ...args], staged ? undefined : overrides)
+      : "";
+    const inventory = ["--raw", "--no-abbrev", "-z", "--", ...pathspec];
+    const files = changedFiles(await Promise.all([readDiff(true, inventory), readDiff(false, inventory)]));
+    const ranked = await Promise.all(files.map(async file => {
+      const path = resolve(root, file.path);
+      if (!path.startsWith(root + sep)) return;
+      const info = await lstat(path).catch(() => undefined);
+      if (info && (!info.isFile() || info.size > maxDiffFileBytes || await realpath(path).catch(() => undefined) !== path)) return;
+      return { ...file, modified: info?.mtimeMs ?? 0 };
+    }));
+    const sections: string[] = [];
+    for (const file of ranked.filter(file => file !== undefined)
+      .sort((a, b) => b.modified - a.modified || a.path.localeCompare(b.path))) {
+      const sizes = await Promise.all([...file.blobs].map(blob => git(root, ["cat-file", "-s", blob])));
+      if (sizes.some(size => !size.trim() || Number(size) > maxDiffFileBytes)) continue;
+      const args = ["--patch", "--no-color", "--unified=0", "--", `:(literal)${file.path}`];
+      const patches = await Promise.all([file.staged ? readDiff(true, args) : "", file.unstaged ? readDiff(false, args) : ""]);
+      const lines = selectDiffLines([...new Set(patches.flatMap(patch => effectiveDiffLines(patch, this.scrubber)))]);
+      if (!lines.length) continue;
+      const label = this.scrubber.scrub(file.path).replace(/[\p{Cc}\u2028\u2029]/gu, " ");
+      sections.push([label, ...lines].join("\n"));
+      if (sections.length === 4) break;
+    }
+    // Share the budget across files so a long line in one patch cannot hide other files.
+    const perFile = sections.length ? Math.floor((recentChangesLimit - 2 * (sections.length - 1)) / sections.length) : 0;
+    return { id, text: sections.map(section => section.length <= perFile ? section
+      : section.slice(0, perFile - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd() + "…").join("\n\n") };
+  }
   async testCommand(repo: string) {
     const root = await repoRoot(repo);
     if (!root) return;
@@ -374,21 +522,54 @@ export class ClaudeCodeAdapter implements ContextAdapter {
   constructor(private home: string, private count = 8, private scrubber = new SecretScrubber()) {}
   watchPaths(repo: string) { return [join(this.home, ".claude/projects", repo.replaceAll("/", "-"))]; }
   async collect(repo: string, session?: SessionContext) {
-    if (!mayReadSession(this.id, this.count, activeAppId(session))) return { id: this.id, text: "" };
+    const empty = { id: this.id, text: "" };
+    const app = activeAppId(session);
+    if (!mayReadSession(this.id, this.count, app)) return empty;
     const matches = repoMatcher(repo);
-    for (const file of await recentFiles(this.watchPaths(repo)[0], 0)) {
+    const files = await recentFiles(this.watchPaths(repo)[0], 0);
+    const key = sessionKeySuffix(session)?.trim();
+    const hasKey = key && codexThreadId.test(key);
+    const keyed = hasKey ? files.find(file => basename(file.path, ".jsonl") === key) : undefined;
+    if (hasKey && !keyed) return empty;
+    const hints = app === this.id ? titleHints([session?.sessionTitle], minTitleLength) : [];
+    let fallback: ContextChunk | undefined;
+    for (const [index, file] of (keyed ? [keyed] : files).entries()) {
+      if (index >= 32 && fallback) break;
       const text: string[] = [];
-      for (const row of records(await readPart(file.path, logLimit, true))) {
-        if (row.type !== "user" && row.type !== "assistant") continue;
+      let assistant: unknown;
+      const tail = records(await readPart(file.path, logLimit, true));
+      for (const row of tail) {
+        if (row.isMeta === true || row.type !== "user" && row.type !== "assistant") continue;
         const cwd = sessionDirectory(row.cwd);
         if (!await matches(cwd)) continue;
         const payload = object(row.message);
         const line = messageLine(this.scrubber, payload.role ?? row.type, payload.content);
-        if (line) text.push(line);
+        if (!line) continue;
+        text.push(line);
+        if (line.startsWith("assistant: ")) assistant = payload.content;
       }
-      if (text.length) return { id: this.id, text: text.slice(-this.count).join("\n") };
+      if (!text.length) continue;
+      const chunk = { id: this.id, text: text.slice(-this.count).join("\n") };
+      if (keyed || hints.length && await this.matchesTitle(file.path, tail, hints)) {
+        return { ...chunk, activeThreadId: basename(file.path, ".jsonl"), threadMatch: keyed ? "key" as const : "loose" as const,
+          userTurns: text.filter(line => line.startsWith("user: ")).slice(-24).map(line => line.slice(6)),
+          ...(!session?.draftText?.trim() && { recentDialogue: recentDialogue(text), lastAssistant: assistantTail(assistant, this.scrubber) }) };
+      }
+      if (!hints.length) return chunk;
+      fallback ??= chunk;
     }
-    return { id: this.id, text: "" };
+    return fallback ?? empty;
+  }
+
+  private async matchesTitle(path: string, tail: Row[], hints: string[]) {
+    const title = tail.findLast(row => row.type === "custom-title")?.customTitle;
+    if (titleMatches(title, hints)) return true;
+    for (const row of records(await readPart(path, 65_536))) {
+      if (row.type !== "user" || row.isMeta === true) continue;
+      const line = messageLine(this.scrubber, "user", object(row.message).content);
+      if (line) return titleMatches(line.slice(6), hints);
+    }
+    return false;
   }
 }
 
@@ -602,8 +783,17 @@ export class CodexAdapter implements ContextAdapter {
     const indexed = Boolean(thread);
     for (const path of paths) {
       if (!path || !basename(path).startsWith("rollout-")) continue;
-      const text = await withLogReader(path, indexed, read => this.transcript(read, matches, indexed));
-      if (text) return { id: this.id, text, ...(thread && { activeThreadId: thread.id, threadMatch: thread.threadMatch }) };
+      const key = sessionKeySuffix(session)?.trim();
+      const legacyMatch = key && codexThreadId.test(key) ? { activeThreadId: key, threadMatch: "key" as const }
+        : app === this.id && session?.sessionTitle ? { activeThreadId: basename(path), threadMatch: "loose" as const } : undefined;
+      const match = thread ? { activeThreadId: thread.id, threadMatch: thread.threadMatch } : legacyMatch;
+      const includeReply = Boolean(match && match.threadMatch !== "recent" && !session?.draftText?.trim());
+      const transcript = await withLogReader(path, indexed, read => this.transcript(read, matches, indexed, includeReply));
+      if (!transcript?.text) continue;
+      return { id: this.id, text: transcript.text, ...match,
+        ...(match && match.threadMatch !== "recent" && {
+          userTurns: transcript.userTurns, ...transcript.replyContext,
+        }) };
     }
     return empty;
   }
@@ -619,23 +809,32 @@ export class CodexAdapter implements ContextAdapter {
       : files.map(file => file.path);
   }
 
-  private async transcript(read: LogReader, matches: ReturnType<typeof repoMatcher>, indexed: boolean) {
+  private async transcript(read: LogReader, matches: ReturnType<typeof repoMatcher>, indexed: boolean, includeReply: boolean) {
     // Tools can crowd the user and the last cwd marker out of the usual tail. Widen the
     // window in that case, using the index as the initial scope only once we stop widening.
     for (let limit = logLimit; ; limit *= 2) {
       const tail = await read(limit, true);
       const canWiden = tail.truncated && limit < rolloutScanLimit;
       const recent: string[] = [];
-      for await (const line of this.messages(tail.text, matches, indexed, indexed && !canWiden)) recent.push(line);
-      if (canWiden && !recent.some(isCodexGoal)) continue;
+      let assistant: unknown;
+      for await (const { line, content } of this.messages(tail.text, matches, indexed, indexed && !canWiden)) {
+        recent.push(line);
+        if (line.startsWith("assistant: ")) assistant = content;
+      }
+      const userCount = recent.filter(isCodexGoal).length;
+      if (canWiden && userCount < (includeReply ? 5 : 1)) continue;
       let opening = recent.find(isCodexGoal);
       if (tail.truncated) {
         opening = undefined;
-        for await (const line of this.messages((await read(logLimit, false)).text, matches, indexed)) {
+        for await (const { line } of this.messages((await read(logLimit, false)).text, matches, indexed)) {
           if (isCodexGoal(line)) { opening = line; break; }
         }
       }
-      return withOpeningGoal(recent.slice(-this.count), opening);
+      return {
+        text: withOpeningGoal(recent.slice(-this.count), opening),
+        userTurns: recent.filter(isCodexGoal).slice(-24).map(line => line.slice(6)),
+        replyContext: includeReply ? { recentDialogue: recentDialogue(recent), lastAssistant: assistantTail(assistant, this.scrubber) } : undefined,
+      };
     }
   }
 
@@ -670,7 +869,7 @@ export class CodexAdapter implements ContextAdapter {
       }
       previousSource = row.type;
       previousLine = line;
-      yield line;
+      yield { line, content };
     }
   }
 }

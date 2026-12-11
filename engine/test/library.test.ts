@@ -37,6 +37,15 @@ test("library loads fixture sources, parses frontmatter and skips bad entries wi
       "Prompt Tab skipped an invalid command entry", "Prompt Tab skipped an invalid skill entry",
       "Prompt Tab skipped an invalid template entry",
     ]);
+    expect(await library.topEntries(fixtureRepo)).toEqual([]);
+    habits.record({ source: "skill", id: "deep-review", event: "adopted", repoPath: "/remote" });
+    habits.record({ source: "template", id: "triage.json", event: "adopted", repoPath: fixtureRepo });
+    habits.record({ source: "command", id: "plain", event: "ignored", repoPath: fixtureRepo });
+    expect(await library.topEntries(fixtureRepo)).toEqual([
+      { name: "Triage", description: "Look at the failing jobs" },
+      { name: "deep-review", description: "Review code for regressions." },
+    ]);
+    expect(await library.topEntries(fixtureRepo, 1)).toEqual([{ name: "Triage", description: "Look at the failing jobs" }]);
   } finally {
     library.close();
     habits.close();

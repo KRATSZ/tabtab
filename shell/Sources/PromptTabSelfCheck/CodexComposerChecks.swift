@@ -35,16 +35,6 @@ struct CodexComposerChecks {
         checkEqual(flags[10], false)
     }
 
-    func testSummonWaitsForFocusAndCancelsOnFrontmostChange() {
-        let retry = CodexSummonRetry(pid: 42, startedAt: 10)
-        checkEqual(retry.decision(frontmostPID: 42, hasFocus: false, now: 10), .retry)
-        checkEqual(retry.decision(frontmostPID: 42, hasFocus: false, now: 11.99), .retry)
-        checkEqual(retry.decision(frontmostPID: 42, hasFocus: true, now: 11.8), .reveal)
-        checkEqual(retry.decision(frontmostPID: 42, hasFocus: false, now: 12), .timeout)
-        checkEqual(retry.decision(frontmostPID: 43, hasFocus: true, now: 11), .cancel)
-        checkEqual(retry.decision(frontmostPID: nil, hasFocus: false, now: 12), .cancel)
-    }
-
     func testDraftPrefersValueAndFallsBackToOrderedStaticText() {
         let hint = "怎么开始？"
         let values = [3: "第一行", 4: hint, 5: "第二行", 6: "另一个占位符", 8: "段落占位符"]

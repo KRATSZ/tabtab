@@ -42,9 +42,14 @@ enum PromptTabSelfCheck {
         run(
             "CodexComposerTests.testEnhancedAccessibilityTracksLaunchResetExitAndRestore",
             CodexComposerChecks().testEnhancedAccessibilityTracksLaunchResetExitAndRestore)
-        run(
-            "CodexComposerTests.testSummonWaitsForFocusAndCancelsOnFrontmostChange",
-            CodexComposerChecks().testSummonWaitsForFocusAndCancelsOnFrontmostChange)
+        run("SummonPresentationTests.testFirstPressWaitsForFocusThatArrivesAfter300Milliseconds",
+            SummonPresentationChecks().testFirstPressWaitsForFocusThatArrivesAfter300Milliseconds)
+        run("SummonPresentationTests.testPendingSummonTimesOutAndCancelsOnFrontmostChange",
+            SummonPresentationChecks().testPendingSummonTimesOutAndCancelsOnFrontmostChange)
+        run("SummonPresentationTests.testFirstPressOnNewInputRevealsWithoutHidingForTheSwitch",
+            SummonPresentationChecks().testFirstPressOnNewInputRevealsWithoutHidingForTheSwitch)
+        run("SummonPresentationTests.testExplicitSummonClearsDismissalAndKeepsVisibleHUDOpen",
+            SummonPresentationChecks().testExplicitSummonClearsDismissalAndKeepsVisibleHUDOpen)
         run(
             "CodexComposerTests.testDraftPrefersValueAndFallsBackToOrderedStaticText",
             CodexComposerChecks().testDraftPrefersValueAndFallsBackToOrderedStaticText)
@@ -58,8 +63,8 @@ enum PromptTabSelfCheck {
             "CodexComposerTests.testUnlocatedCodexDraftKeepsItsOwnContextKey",
             CodexComposerChecks().testUnlocatedCodexDraftKeepsItsOwnContextKey)
         run(
-            "DesktopDraftTests.testDshAndDevinReadFocusedAXValueWithNewlines",
-            DesktopDraftChecks().testDshAndDevinReadFocusedAXValueWithNewlines)
+            "DesktopDraftTests.testSupportedDesktopComposersReadFocusedAXValueWithNewlines",
+            DesktopDraftChecks().testSupportedDesktopComposersReadFocusedAXValueWithNewlines)
         run(
             "DesktopDraftTests.testFallbackPreservesOrderAndNewlinesAndFiltersPlaceholders",
             DesktopDraftChecks().testFallbackPreservesOrderAndNewlinesAndFiltersPlaceholders)
@@ -78,6 +83,16 @@ enum PromptTabSelfCheck {
         run(
             "DesktopDraftTests.testOptionalEnhancedAccessibilityNeedsAnEmptyTreeAndRestoresOnlyOwnedPIDs",
             DesktopDraftChecks().testOptionalEnhancedAccessibilityNeedsAnEmptyTreeAndRestoresOnlyOwnedPIDs)
+        run("SuggestionFeedbackTests.testRefreshAndHideCountEachUnansweredDisplayOnce",
+            SuggestionFeedbackChecks().testRefreshAndHideCountEachUnansweredDisplayOnce)
+        run("SuggestionFeedbackTests.testDismissalRecordsOnlyLatestDraftOnEmpty",
+            SuggestionFeedbackChecks().testDismissalRecordsOnlyLatestDraftOnEmpty)
+        run("SuggestionFeedbackTests.testIgnoredCorrectionRequiresSameTargetSixCharactersAnd120Seconds",
+            SuggestionFeedbackChecks().testIgnoredCorrectionRequiresSameTargetSixCharactersAnd120Seconds)
+        run("SuggestionFeedbackTests.testAdoptionComparesAgainstWholePastedDraftAndSurvivesRefresh",
+            SuggestionFeedbackChecks().testAdoptionComparesAgainstWholePastedDraftAndSurvivesRefresh)
+        run("SuggestionFeedbackTests.testUnverifiedPasteNeedsAnObservedBaseline",
+            SuggestionFeedbackChecks().testUnverifiedPasteNeedsAnObservedBaseline)
         run("RPCTests.testDecodesBriefFreshnessAndSessionKey", RPCChecks().testDecodesBriefFreshnessAndSessionKey)
         run(
             "ActiveTargetSessionTests.testHarnessSessionsInOneRepoGetDistinctKeysAndAreASwitch",
@@ -229,6 +244,12 @@ enum PromptTabSelfCheck {
             SuggestionUndoChecks().testNarrowHUDHitsWholeRowsAndUndoWithoutStealingControls)
         run("SuggestionUndoTests.testUndoCopyExistsInAllLanguages",
             SuggestionUndoChecks().testUndoCopyExistsInAllLanguages)
+        run("SuggestionApplyModeTests.testUndoRemovesOnlyTheContinuation",
+            SuggestionApplyModeChecks().testUndoRemovesOnlyTheContinuation)
+        run("SuggestionApplyModeTests.testContextWireCarriesContinuationMetadataAndAcceptsLegacyReplies",
+            SuggestionApplyModeChecks().testContextWireCarriesContinuationMetadataAndAcceptsLegacyReplies)
+        run("SuggestionApplyModeTests.testSuggestionStatusAndAppendUndoAreLocalized",
+            SuggestionApplyModeChecks().testSuggestionStatusAndAppendUndoAreLocalized)
         run("HUDPlacementTests.testHUDAnchorsAboveFocusedInput",
             HUDAnchorChecks().testHUDAnchorsAboveFocusedInput)
         run("HUDPlacementTests.testHUDFlipsBelowInputWhenThereIsNoRoomAbove",
@@ -283,6 +304,14 @@ enum PromptTabSelfCheck {
         run("MainlineTests.testDraftAddsDeletesMovesAndPreparesASaveWithoutRPC", MainlineChecks().testDraftAddsDeletesMovesAndPreparesASaveWithoutRPC)
         run("MainlineTests.testMainlineRPCRequestAndResponseFields", MainlineChecks().testMainlineRPCRequestAndResponseFields)
         run("MainlineTests.testMainlineCopyIsCompleteInAllThreeLanguages", MainlineChecks().testMainlineCopyIsCompleteInAllThreeLanguages)
+        run("PhraseSettingsTests.testListKeepsPreviewsSourcesAndMovesSavedEntries",
+            PhraseSettingsChecks().testListKeepsPreviewsSourcesAndMovesSavedEntries)
+        run("PhraseSettingsTests.testCandidatesHideUntilTheNextVisitAndIgnoreStaleProjects",
+            PhraseSettingsChecks().testCandidatesHideUntilTheNextVisitAndIgnoreStaleProjects)
+        run("PhraseSettingsTests.testDraftValidationUsesUnicodeScalarsAndKeepsParagraphs",
+            PhraseSettingsChecks().testDraftValidationUsesUnicodeScalarsAndKeepsParagraphs)
+        run("PhraseSettingsTests.testWireParametersAndLocalizedLabels",
+            PhraseSettingsChecks().testWireParametersAndLocalizedLabels)
         print("\(passedCases) passed, \(failedCases) failed")
         if failedCases != 0 { exit(EXIT_FAILURE) }
     }

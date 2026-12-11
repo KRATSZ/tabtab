@@ -264,11 +264,13 @@ test("Harness follows the requested session title even when another session is n
   // Without a hint the newest session still wins.
   expect((await adapter.collect(repo)).text).toBe("user: 新会话在改缓存");
   // The title hint must beat the newer mtime.
-  expect((await adapter.collect(repo, { sessionTitle: "补文档和测试" })).text).toBe("user: 旧会话在补文档");
+  expect(await adapter.collect(repo, { sessionTitle: "补文档和测试" })).toMatchObject({
+    text: "user: 旧会话在补文档", activeThreadId: "session-older", threadMatch: "exact", userTurns: ["旧会话在补文档"],
+  });
   // A sessionKey that carries the title works the same way.
   expect((await adapter.collect(repo, { sessionKey: "补文档和测试|focus" })).text).toBe("user: 旧会话在补文档");
   // An unknown title degrades to the newest session instead of failing.
-  expect((await adapter.collect(repo, { sessionTitle: "查无此会话标题" })).text).toBe("user: 新会话在改缓存");
+  expect(await adapter.collect(repo, { sessionTitle: "查无此会话标题" })).toEqual({ id: "deepseek-harness", text: "user: 新会话在改缓存" });
   // Titles never cross repositories.
   expect((await adapter.collect(other, { sessionTitle: "补文档和测试" })).text).toBe("");
 });

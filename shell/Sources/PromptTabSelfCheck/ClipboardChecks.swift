@@ -90,18 +90,19 @@ struct ClipboardChecks {
     }
 
     func testSeparatesSuggestionsOnlyAfterReadableNonWhitespace() {
-        for before in [nil, "", "PTUX_END ", "PTUX_END\n", "PTUX_END\t"] {
-            checkEqual(DraftSeparator.beforeSuggestion(after: before, terminal: false), .none)
-            checkEqual(DraftSeparator.beforeSuggestion(after: before, terminal: true), .none)
+        for before in [nil, "", "草稿 ", "草稿。", "草稿\n", "草稿\t"] {
+            checkEqual(DraftSeparator.beforeSuggestion(after: before, suggestion: "再验证", terminal: false), .none)
         }
-        checkEqual(DraftSeparator.beforeSuggestion(after: "PTUX_END", terminal: false), .newline)
-        checkEqual(DraftSeparator.beforeSuggestion(after: "末👍🏽", terminal: false), .newline)
-        checkEqual(DraftSeparator.beforeSuggestion(after: "PTUX_END", terminal: true), .space)
+        checkEqual(DraftSeparator.beforeSuggestion(after: "草稿", suggestion: "再验证", terminal: false), .comma)
+        checkEqual(DraftSeparator.beforeSuggestion(after: "草稿", suggestion: "，再验证", terminal: false), .none)
+        checkEqual(DraftSeparator.beforeSuggestion(after: "末👍🏽", suggestion: "再验证", terminal: false), .comma)
+        checkEqual(DraftSeparator.beforeSuggestion(after: nil, suggestion: "再验证", terminal: true), .space)
+        checkEqual(DraftSeparator.beforeSuggestion(after: "草稿 ", suggestion: "再验证", terminal: true), .none)
     }
 
     func testPastesOnlyTheSuggestionAndSeparatorAfterValidatingTheCursor() {
         for (separator, terminal, expected): (DraftSeparator, Bool, String) in [
-            (.newline, false, "\nContinue"), (.space, true, " Continue"), (.none, false, "Continue"),
+            (.comma, false, "，Continue"), (.space, true, " Continue"), (.none, false, "Continue"),
         ] {
             let board = MockClipboard(original)
             var posted: [ClipboardItem] = []
@@ -114,17 +115,13 @@ struct ClipboardChecks {
             let priorText = separator == .none ? "PTUX_END\n" : "PTUX_END"
             checkTrue(injector.insert("Continue", into: 42, separator: separator) {
                 validations += 1
-                return separator.matchesPosition((priorText, false), terminal: terminal)
+                return DraftSeparator.beforeSuggestion(after: priorText, suggestion: "Continue", terminal: terminal) == separator
             })
             checkEqual(validations, 2)
             checkEqual(posted, [.init(flavors: [.init(type: .string, bytes: Data(expected.utf8))])])
             restore?()
             checkEqual(board.items, original)
         }
-        checkTrue(DraftSeparator.none.matchesPosition(nil, terminal: false))
-        checkFalse(DraftSeparator.newline.matchesPosition(nil, terminal: false))
-        checkFalse(DraftSeparator.newline.matchesPosition(("PTUX_END", true), terminal: false))
-        checkFalse(DraftSeparator.newline.matchesPosition(("PTUX_END ", false), terminal: false))
         for prefix in ["", " ", "\n"] {
             checkTrue(DraftSeparator.matchesTypedPrefix("/review", beforeCursor: prefix + "/review"))
         }

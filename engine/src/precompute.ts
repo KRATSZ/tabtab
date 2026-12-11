@@ -1,12 +1,18 @@
-import { CodexAdapter, GitAdapter, activeAppId, isTranscript, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
+import { createHash } from "node:crypto";
+import { CodexAdapter, GitAdapter, activeAppId, isTranscript, lastTurnChunk, transcriptTurns, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
 import { SecretScrubber } from "./scrubber";
 import { chatCompletionsURL, modelRequest, type CloudConfig } from "./config";
-import { briefInstructions, genericTestPrompt, localBrief, parseModelBrief, pinDraftChain, type BriefBody } from "./brief";
+import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, localBrief, parseModelBrief, pinDraftChain, recentIntentChunk, type BriefBody } from "./brief";
 import { fileChainSteps } from "./chain";
-import { hasDraftContent, honorsDraft, mergeDraftPriority } from "./draft-priority";
+import { honorsDraft, mergeDraftPriority, respectDraftConstraints } from "./draft-priority";
 import type { MainlineStore } from "./mainline";
+import type { HabitStore } from "./habits";
+import type { PromptLibrary } from "./library";
+import type { Phrase, PhraseStore } from "./phrases";
 
 export interface Brief extends BriefBody {
+  apply_mode: "continue" | "append";
+  draft_id?: string;
   /** Date.now() milliseconds when the displayed status, suggestions or chain last changed. */
   updated_at: number;
   /** Echoed back when the request carried a sessionKey. */
@@ -41,6 +47,70 @@ function renderChunk({ id, text, tasks }: ContextChunk) {
   return `[${id}]\n${text}` + (tasks?.length ? `\n未完成待办：\n${tasks.map(task => `- ${task}`).join("\n")}` : "");
 }
 
+export const modelContextLimit = 12_000;
+
+const projectRecords = new Set(["roadmap", "chain_roadmap", "progress"]);
+const hasDraft = (chunks: ContextChunk[]) => chunks.some(chunk => chunk.id === "draft" && chunk.text.trim());
+const draftID = (text: string) => createHash("sha256").update(text).digest("hex");
+
+export function withReplyContext(chunks: ContextChunk[], scrubber: SecretScrubber): ContextChunk[] {
+  if (hasDraft(chunks)) return chunks;
+  const thread = chunks.find(chunk => isTranscript(chunk.id) && isMatchedThread(chunk) && chunk.text.trim());
+  if (!thread) return chunks;
+  const text = scrubber.scrub(thread.recentDialogue || thread.text);
+  const reply = thread.lastAssistant || transcriptTurns(text).findLast(turn => turn.startsWith("assistant: "))?.slice(11);
+  const lastTurn = reply && lastTurnChunk(reply, scrubber);
+  return [
+    ...(lastTurn ? [lastTurn] : []),
+    ...chunks.map(chunk => chunk === thread ? { ...thread, text } : chunk),
+  ];
+}
+
+function contextPriority(chunk: ContextChunk, noDraft: boolean) {
+  if (noDraft) {
+    if (chunk.id === "last_turn") return 10;
+    if (chunk.id === "recent_intent") return 9;
+    if (isTranscript(chunk.id) && isMatchedThread(chunk)) return 8;
+    if (projectRecords.has(chunk.id)) return -1;
+  }
+  if (isUnlocatedThread(chunk)) return 0;
+  switch (chunk.id) {
+    case "draft": return 8;
+    case "viewport": return 7;
+    case "recent_intent": return 6;
+    case "recent_changes": return 5;
+    case "git": return 3;
+    case "roadmap":
+    case "chain_roadmap":
+    case "habits": return 1;
+    default: return isMatchedThread(chunk) ? 4 : 2;
+  }
+}
+
+export function renderModelContext(chunks: ContextChunk[]) {
+  const noDraft = !hasDraft(chunks);
+  const parts = chunks.filter(chunk => chunk.text.trim() || chunk.tasks?.length)
+    .map(chunk => ({ chunk, rendered: renderChunk(chunk) }));
+  if (noDraft) {
+    const rank = (id: string) => id === "last_turn" ? 0 : id === "recent_intent" ? 1 : projectRecords.has(id) ? 3 : 2;
+    parts.sort((a, b) => rank(a.chunk.id) - rank(b.chunk.id));
+  }
+  let remaining = modelContextLimit;
+  for (const part of [...parts].sort((a, b) => contextPriority(b.chunk, noDraft) - contextPriority(a.chunk, noDraft))) {
+    const separator = remaining === modelContextLimit ? 0 : 2;
+    const budget = remaining - separator;
+    if (budget <= part.chunk.id.length + 4) {
+      part.rendered = "";
+      continue;
+    }
+    if (part.rendered.length > budget) {
+      part.rendered = part.rendered.slice(0, budget - 1).replace(/[\uD800-\uDBFF]$/u, "").trimEnd() + "…";
+    }
+    remaining -= part.rendered.length + separator;
+  }
+  return parts.map(part => part.rendered).filter(Boolean).join("\n\n");
+}
+
 /** Session-scoped cache key: without a sessionKey the plain repo path is the default entry. */
 export function cacheKey(repo: string, sessionKey?: string) {
   return sessionKey ? repo + "\u0000" + sessionKey : repo;
@@ -60,6 +130,7 @@ type Entry = {
   timer?: ReturnType<typeof setTimeout>;
   waitingForViewport?: boolean;
   draftPending?: boolean;
+  keepWhileContinuing?: boolean;
   runningDraft?: boolean;
   runningAbort?: AbortController;
   dirty: boolean;
@@ -90,6 +161,7 @@ export class Precompute {
     private fetcher: typeof fetch = fetch,
     private idleMs = idleTimeoutMs,
     private mainlines?: MainlineStore,
+    private personalization: { habits?: HabitStore; library?: PromptLibrary; phrases?: PhraseStore } = {},
   ) {
     this.scrubber = new SecretScrubber(cloud.API_KEY);
     if (pollMs > 0) this.poller = setInterval(() => void this.poll(), pollMs);
@@ -135,7 +207,7 @@ export class Precompute {
 
   /** Diagnostic hook: the fingerprint that decides whether a watched repo (or chat draft) changed. */
   async fingerprintOf(repo: string, ctx: ComputeContext = {}) {
-    return JSON.stringify([await this.fingerprint(repo, ctx), this.visibleDraft(ctx.draftText),
+    return JSON.stringify([await this.fingerprint(repo, ctx), this.visibleText(ctx.draftText),
       this.viewportSignature(ctx), ctx.appBundle ?? ""]);
   }
 
@@ -178,25 +250,30 @@ export class Precompute {
   private apply(entry: Entry, ctx: ComputeContext, mode: "force" | "refresh" | "none") {
     entry.lastActiveAt = Date.now();
     const sameSession = sameWindow(entry.session, ctx);
-    const draft = this.visibleDraft(ctx.draftText);
-    const draftChanged = draft !== this.visibleDraft(entry.session.draftText);
+    const rawDraft = ctx.draftText ?? "";
+    const previousDraft = entry.session.draftText ?? "";
+    const draftVersion = this.visibleText(rawDraft) ? draftID(rawDraft) : "";
+    const previousVersion = this.visibleText(previousDraft) ? draftID(previousDraft) : "";
+    const draftChanged = draftVersion !== previousVersion;
     entry.session = {
       sessionKey: ctx.sessionKey, sessionTitle: ctx.sessionTitle,
       appBundle: ctx.appBundle, viewportText: ctx.viewportText,
       ...(ctx.draftText !== undefined ? { draftText: ctx.draftText } : {}),
     };
     const signature = JSON.stringify([ctx.sessionKey ?? "", ctx.sessionTitle ?? "", ctx.appBundle ?? "",
-      draft, this.viewportSignature(ctx)]);
+      draftVersion, this.viewportSignature(ctx)]);
     const changed = signature !== entry.signature;
     const switched = entry.signature !== "" && !sameSession;
     entry.signature = signature;
     if (switched) {
       entry.stamp = undefined;
       entry.draftPending = false;
+      entry.keepWhileContinuing = false;
       if (draftChanged) entry.runningAbort?.abort();
     }
     if (draftChanged && !switched) {
       entry.draftPending = true;
+      entry.keepWhileContinuing = mode !== "none" && Boolean(entry.published);
       if (mode !== "none") entry.refreshing = true;
       this.notify(entry, "draft");
     } else if (mode !== "none" || switched) {
@@ -299,17 +376,12 @@ export class Precompute {
     return this.scrubber.scrub(text.replace(/\r\n?/gu, "\n")).trim().slice(0, viewportLimit);
   }
 
-  private visibleDraft(value?: string) {
-    const text = this.visibleText(value);
-    return hasDraftContent(text) ? text : "";
-  }
-
   private async compute(entry: Entry) {
     if (this.closed) return;
     entry.dirty = false;
     entry.startedAt = Date.now();
     entry.runningSignature = entry.signature;
-    const { generation, session, repo, draftPending } = entry;
+    const { generation, session, repo, draftPending, keepWhileContinuing } = entry;
     const controller = new AbortController();
     entry.runningAbort = controller;
     entry.runningDraft = draftPending;
@@ -320,41 +392,53 @@ export class Precompute {
         if (!isCurrent()) return;
         entry.stamp ??= stamp;
       }
-      const collected = await Promise.allSettled(this.adapters.map(adapter =>
-        Promise.resolve().then(() => adapter.collect(repo, session))));
+      const sources = this.adapters.map(adapter => Promise.resolve().then(() => adapter.collect(repo, session)));
+      const git = this.cloud.API_KEY && this.adapters.find(adapter => adapter instanceof GitAdapter);
+      if (git) sources.push(Promise.resolve().then(() => git.recentChanges(repo)));
+      const collected = await Promise.allSettled(sources);
       if (!isCurrent()) return;
       const { chunks, primary, chainRoadmap } = this.order(collected, session);
       const chainChunks = chainRoadmap ? [...chunks, chainRoadmap] : chunks;
       const draft = chunks.find(chunk => chunk.id === "draft")?.text;
+      const mode: Brief["apply_mode"] = draft ? "continue" : "append";
+      const draftId = draft ? draftID(session.draftText ?? "") : undefined;
       let local: BriefBody | undefined;
       if (draftPending) {
         local = await this.fillBrief(repo, chunks, primary, chainChunks);
         if (!isCurrent()) return;
-        entry.draftPending = false;
-        this.publish(entry, local, session.sessionKey, Boolean(draft));
+        if (!keepWhileContinuing) {
+          entry.draftPending = false;
+          this.publish(entry, local, session.sessionKey, Boolean(draft), mode, draftId);
+        }
       }
 
-      const cloud = await this.cloudBrief(chunks, controller.signal, chainRoadmap).catch(() => undefined);
+      const cloud = await this.cloudBrief(
+        repo, withReplyContext(chunks, this.scrubber), controller.signal, chainRoadmap,
+      ).catch(() => undefined);
       if (!isCurrent()) return;
       let body = local;
       if (cloud || !local) {
-        const candidate = cloud?.body;
-        let draftFirst = false;
-        if (draft && (!cloud?.body.next_prompts.length || !honorsDraft({
-          next_prompts: cloud.body.next_prompts,
-          chain: cloud.hasExplicitCurrent ? cloud.body.chain : undefined,
+        const candidate = cloud && draft
+          ? { ...cloud.body, next_prompts: respectDraftConstraints(cloud.body.next_prompts, draft) }
+          : cloud?.body;
+        if (draft && (!candidate?.next_prompts.length || !honorsDraft({
+          next_prompts: candidate.next_prompts,
+          chain: cloud?.hasExplicitCurrent ? candidate.chain : undefined,
         }, draft))) {
           local ??= await this.fillBrief(repo, chunks, primary, chainChunks);
           body = mergeDraftPriority(local, candidate, draft);
-          draftFirst = true;
         } else {
           body = await this.fillBrief(repo, chunks, primary, chainChunks,
             candidate && draft ? pinDraftChain(candidate, draft) : candidate);
         }
         if (!isCurrent()) return;
-        this.publish(entry, body, session.sessionKey, draftFirst);
+        this.publish(entry, body, session.sessionKey, Boolean(draft), mode, draftId);
+      } else if (keepWhileContinuing) {
+        this.publish(entry, local, session.sessionKey, Boolean(draft), mode, draftId);
       }
-      this.rememberMainline(repo, body, chainChunks);
+      entry.draftPending = false;
+      entry.keepWhileContinuing = false;
+      if (body) this.rememberMainline(repo, body, chainChunks);
     } finally {
       if (entry.runningAbort === controller) {
         entry.runningAbort = undefined;
@@ -364,24 +448,28 @@ export class Precompute {
     }
   }
 
-  private publish(entry: Entry, body: BriefBody, sessionKey?: string, draftFirst = false) {
+  private publish(entry: Entry, body: BriefBody, sessionKey?: string, draftFirst = false,
+    mode: Brief["apply_mode"] = "append", draftId?: string) {
     const previous = entry.published;
     const samePrompts = previous && (!draftFirst || body.next_prompts[0] === previous.next_prompts[0])
       && promptKey(body.next_prompts) === promptKey(previous.next_prompts);
     const sameChain = JSON.stringify(body.chain) === JSON.stringify(previous?.chain);
-    const sameVisibleContent = samePrompts && sameChain && previous.status_line === body.status_line;
+    const sameVisibleContent = samePrompts && sameChain && previous.status_line === body.status_line
+      && previous.apply_mode === mode && previous.draft_id === draftId;
     entry.refreshing = false;
     if (sameVisibleContent && previous.compact_brief === body.compact_brief
       && previous.recap_note === body.recap_note && previous.session_key === sessionKey) return;
     entry.published = {
       ...body,
+      apply_mode: mode,
+      ...(draftId ? { draft_id: draftId } : {}),
       next_prompts: samePrompts ? previous.next_prompts : body.next_prompts,
       updated_at: sameVisibleContent ? previous.updated_at : Date.now(),
       ...(sessionKey ? { session_key: sessionKey } : {}),
     };
   }
 
-  /** The draft and viewport precede the active conversation, project context and fallback records. */
+  /** Collect the original context order before applying the cloud request's no-draft priorities. */
   private order(collected: PromiseSettledResult<ContextChunk>[], session: SessionContext) {
     const chunks = collected.flatMap(result => {
       if (result.status !== "fulfilled") return [];
@@ -394,13 +482,15 @@ export class Precompute {
         progressLine: chunk.progressLine && this.scrubber.scrub(chunk.progressLine),
       }];
     });
-    const thread = chunks.find(chunk => isMatchedThread(chunk) && chunk.text.trim());
+    const thread = chunks.find(chunk => isTranscript(chunk.id) && isMatchedThread(chunk) && chunk.text.trim());
     const primary = thread?.id ?? activeAppId(session);
     const priority = (chunk: ContextChunk) => isUnlocatedThread(chunk) ? -1 : Number(chunk.id === primary);
     const ordered = chunks.filter(chunk => !thread || chunk.id !== "roadmap")
       .sort((a, b) => priority(b) - priority(a));
     const viewport = this.visibleText(session.viewportText);
-    const draft = this.visibleDraft(session.draftText);
+    const draft = this.visibleText(session.draftText);
+    const intent = thread && recentIntentChunk({ ...thread, userTurns: thread.userTurns?.map(turn => this.scrubber.scrub(turn)) });
+    if (intent) ordered.unshift(intent);
     if (viewport) ordered.unshift({ id: "viewport", text: viewport });
     if (draft) ordered.unshift({ id: "draft", text: draft });
     const chainRoadmap = thread ? chunks.find(chunk => chunk.id === "roadmap" && chunk.text.trim()) : undefined;
@@ -433,10 +523,36 @@ export class Precompute {
       || scoped.some(chunk => (chunk.id === "draft" || chunk.id === "viewport") && chunk.text.trim())) return brief;
     const git = this.adapters.find(adapter => adapter instanceof GitAdapter);
     return git ? git.testCommand(repo).then(command => command
-      ? { ...brief, next_prompts: [`跑一下项目已有的测试（${command}）`] } : brief) : brief;
+      ? { ...brief, next_prompts: [`跑一下项目已有的测试，命令是 ${command}`] } : brief) : brief;
   }
 
-  private async cloudBrief(chunks: ContextChunk[], signal: AbortSignal, chainRoadmap?: ContextChunk) {
+  private async habitsChunk(repo: string): Promise<ContextChunk | undefined> {
+    const { habits, library, phrases } = this.personalization;
+    let samples: ReturnType<HabitStore["briefSamples"]> = [];
+    let personal: Phrase[] = [];
+    try { samples = habits?.briefSamples(repo, 6) ?? []; }
+    catch { /* a storage error must not prevent brief generation */ }
+    try { personal = phrases?.topPersonal(repo) ?? []; }
+    catch { /* a storage error must not prevent brief generation */ }
+    const personalIds = new Set(personal.map(phrase => phrase.id));
+    const templates = await library?.topEntries(repo, undefined, personalIds).catch(() => []) ?? [];
+    const sections: string[] = [];
+    if (samples.length) sections.push([
+      "用户最近自己改写/亲自发出的请求（最能代表其真实意图和说话习惯；也列出用户采纳的建议）",
+      ...samples.map(({ kind, text }) => `- ${kind === "corrected" ? "自己改写/发出" : "采纳建议"}：${
+        text.replace(/[\p{Cc}\u2028\u2029]+/gu, " ")}`),
+    ].join("\n"));
+    if (templates.length || personal.length) sections.push([
+      "用户常用的提示词模板",
+      ...personal.map(({ name, text }) => `- ${this.scrubber.scrub(`${name}：${Array.from(text).slice(0, 1000).join("")}`)
+        .replace(/[\p{Cc}\u2028\u2029]+/gu, " ")}`),
+      ...templates.map(({ name, description }) => `- ${this.scrubber.scrub(description ? `${name}：${description}` : name)}`),
+    ].join("\n"));
+    if (sections.length) return { id: "habits", text: sections.join("\n\n") };
+  }
+
+  private async cloudBrief(repo: string, chunks: ContextChunk[], signal: AbortSignal, chainRoadmap?: ContextChunk,
+    { continuation = true } = {}) {
     const { API_KEY, BASE_URL, MODEL = "gpt-4o-mini" } = this.cloud;
     if (!API_KEY) return;
     const endpoint = chatCompletionsURL(BASE_URL);
@@ -446,19 +562,25 @@ export class Precompute {
       id: "chain_roadmap",
       text: roadmapSteps.map(({ label, state }) => state ? `- ${state} ${label}` : `- ${label}`).join("\n"),
     }] : [];
+    const habits = await this.habitsChunk(repo);
+    if (signal.aborted) return;
+    const modelChunks = [...chunks, ...chainContext];
+    if (chainRoadmap && !hasDraft(chunks)) modelChunks.push(chainRoadmap);
+    if (habits) modelChunks.push(habits);
     const response = await this.fetcher(endpoint, modelRequest(endpoint, API_KEY, {
       model: this.scrubber.scrub(MODEL),
+      temperature: 0.25,
       response_format: { type: "json_object" },
       messages: [
-        { role: "system", content: briefInstructions },
-        { role: "user", content: [...chunks, ...chainContext].filter(chunk => chunk.id !== "roadmap" || chunk.text.trim())
-          .map(renderChunk).join("\n\n") },
+        { role: "system", content: continuation ? briefInstructions : briefInstructionsWithoutContinuation },
+        { role: "user", content: renderModelContext(modelChunks) },
       ],
     }, AbortSignal.any([signal, AbortSignal.timeout(12_000)])));
     if (!response.ok) return;
     const data = await response.json() as { choices?: { message?: { content?: string } }[] };
     let candidate: unknown;
     try { candidate = JSON.parse(data.choices?.[0]?.message?.content ?? "null"); } catch { return; }
-    return parseModelBrief(candidate, value => this.scrubber.scrub(value));
+    const draft = continuation ? chunks.find(chunk => chunk.id === "draft")?.text : undefined;
+    return parseModelBrief(candidate, value => this.scrubber.scrub(value), draft && this.scrubber.scrub(draft));
   }
 }

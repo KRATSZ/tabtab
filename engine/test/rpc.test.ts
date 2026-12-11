@@ -6,8 +6,37 @@ import { join, relative } from "node:path";
 import { CodexAdapter, GitAdapter, ProgressAdapter, RoadmapAdapter } from "../src/adapters";
 import type { ContextAdapter, SessionContext } from "../src/adapters";
 import { Completion } from "../src/completion";
+import { HabitStore } from "../src/habits";
 import { Precompute } from "../src/precompute";
 import { router, serve } from "../src/rpc";
+
+test("feedback.suggestion validates params, normalizes the repo and clears samples through RPC", () => {
+  const habits = new HabitStore(":memory:");
+  const compute = new Precompute([], {}, 10, 0);
+  const dispatch = router(compute, undefined, { habits });
+  const params = { repoPath: "/sample/sub/../", event: "adopted", text: "Check the latest test results." };
+  const call = (method: string, params?: object) =>
+    JSON.parse(String(dispatch(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }))));
+  try {
+    for (const invalid of [
+      { repoPath: "relative" }, { repoPath: "/bad\0path" }, { repoPath: undefined },
+      { event: "edited" }, { event: null }, { event: undefined },
+      { text: undefined }, { text: 1 }, { text: "x".repeat(65_537) },
+      { eventId: "" }, { eventId: "has\nnewline" }, { eventId: "x".repeat(257) }, { eventId: null },
+    ]) expect(call("feedback.suggestion", { ...params, ...invalid }).error.code).toBe(-32602);
+
+    for (const event of ["adopted", "dismissed", "ignored", "corrected"]) {
+      expect(call("feedback.suggestion", { ...params, event, text: `Fixture ${event}`, eventId: `event-${event}` }).result)
+        .toEqual({ recorded: true });
+    }
+    expect(call("feedback.suggestion", { ...params, event: "ignored", text: "x".repeat(65_536) }).result)
+      .toEqual({ recorded: true });
+    expect(habits.briefSamples("/sample", 6).map(sample => sample.text)).toEqual(["Fixture corrected", "Fixture adopted"]);
+    expect(call("habits.clear").result).toEqual({ ok: true });
+    expect(habits.briefSamples("/sample", 6)).toEqual([]);
+    expect(habits.recentExamples("/sample")).toEqual([]);
+  } finally { compute.close(); habits.close(); }
+});
 
 test("Unix socket exchanges fragmented and batched newline frames, with mode 0600", async () => {
   const scratch = await mkdtemp(join(import.meta.dir, ".rpc-"));
@@ -153,7 +182,7 @@ test("Codex context RPC builds and refreshes briefs for ordinary directories", a
     expect(brief.session_key).toBe("codex-session");
     expect(brief.recap_note).toContain("已整理三份记录");
     expect(brief.recap_note).toContain("核对访谈提纲");
-    expect(brief.next_prompts).toEqual(["继续处理未完成的待办（补录剩余访谈）"]);
+    expect(brief.next_prompts).toEqual(["继续处理未完成的待办，补录剩余访谈"]);
     const otherBrief = await waitForBrief(other, "已列出候选活动");
     expect(otherBrief.recap_note).toContain("准备活动清单");
     await writeFile(otherLog, rollout(other, "准备活动清单", "已确认两项主要活动"));
@@ -184,6 +213,7 @@ test("context.refresh, context.unwatch and session hints travel over JSON-RPC", 
       if (!brief) await Bun.sleep(5);
     }
     expect(brief.session_key).toBe("k1");
+    expect(brief.apply_mode).toBe("append");
     expect(brief.next_prompts[0]).toContain("会话 k1");
 
     // refresh ignores the 5 s debounce and starts a brand new computation.

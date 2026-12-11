@@ -478,46 +478,34 @@ final class EngineClient: @unchecked Sendable {
         prefix: String, repo: String, sessionKey: String? = nil,
         completion: @escaping @MainActor (String) -> Void
     ) -> () -> Void {
-        let socket = UnixConnection(path: socketPath, receiveTimeout: 2)
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { socket.disconnect() }
-            let suffix = (try? Self.fetchSuffix(prefix: prefix, repo: repo, sessionKey: sessionKey, socket: socket)) ?? ""
-            DispatchQueue.main.async { completion(suffix) }
-        }
-        return { socket.cancel() }
-    }
-
-    private static func fetchSuffix(prefix: String, repo: String, sessionKey: String?, socket: UnixConnection) throws
-        -> String
-    {
         let request = RPCRequest(
             id: 1, method: "complete.suggest",
             params: .init(repoPath: repo, prefix: prefix, sessionKey: sessionKey))
-        let reply = try socket.exchange(RPCCodec.encode(request))
-        return try RPCCodec.decode(CompletionResult.self, data: reply, id: request.id).suffix
+        let socket = UnixConnection(path: socketPath, receiveTimeout: 2)
+        return requestOnce(request, socket: socket, as: CompletionResult.self) { completion($0?.suffix ?? "") }
     }
 
     func search(_ query: LibraryQuery, repo: String, completion: @escaping @MainActor ([LibraryPrompt]) -> Void) -> ()
         -> Void
     {
-        // Eight templates can each contain up to 64 KiB before JSON escaping.
-        let socket = UnixConnection(path: socketPath, responseLimit: 4 * 1024 * 1024)
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { socket.disconnect() }
-            let entries = (try? Self.fetchLibrary(query, repo: repo, socket: socket)) ?? []
-            DispatchQueue.main.async { completion(entries) }
-        }
-        return { socket.cancel() }
-    }
-
-    private static func fetchLibrary(_ query: LibraryQuery, repo: String, socket: UnixConnection) throws
-        -> [LibraryPrompt]
-    {
         let request = RPCRequest(
             id: 1, method: "library.search",
             params: .init(repoPath: repo, query: query.query, trigger: query.trigger))
-        let reply = try socket.exchange(RPCCodec.encode(request))
-        return try RPCCodec.decode(LibraryResult.self, data: reply, id: request.id).entries
+        // Eight templates can each contain up to 64 KiB before JSON escaping.
+        let socket = UnixConnection(path: socketPath, responseLimit: 4 * 1024 * 1024)
+        return requestOnce(request, socket: socket, as: LibraryResult.self) { completion($0?.entries ?? []) }
+    }
+
+    private func requestOnce<T: Decodable>(
+        _ request: RPCRequest, socket: UnixConnection, as _: T.Type,
+        completion: @escaping @MainActor (T?) -> Void
+    ) -> () -> Void {
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { socket.disconnect() }
+            let result = try? RPCCodec.decode(T.self, data: socket.exchange(RPCCodec.encode(request)), id: request.id)
+            DispatchQueue.main.async { completion(result) }
+        }
+        return { socket.cancel() }
     }
 
     func record(_ prompt: LibraryPrompt, event: FeedbackEvent, repo: String, text: String?) {
@@ -526,6 +514,13 @@ final class EngineClient: @unchecked Sendable {
             event: event, text: event == .adopted ? text : nil, eventId: UUID().uuidString)
         queue.async {
             _ = try? self.send("feedback.record", params: params, as: FeedbackResult.self)
+        }
+    }
+
+    func recordSuggestion(event: FeedbackEvent, text: String, repo: String) {
+        let params = RPCRequest.Params(repoPath: repo, event: event, text: text, eventId: UUID().uuidString)
+        queue.async {
+            _ = try? self.send("feedback.suggestion", params: params, as: FeedbackResult.self)
         }
     }
 
@@ -608,8 +603,7 @@ final class EngineClient: @unchecked Sendable {
     }
 
     private func engineProcess() throws -> Process {
-        let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers")
-        let packagedEngine = helpers.appendingPathComponent("PromptTabEngine")
+        let packagedEngine = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/PromptTabEngine")
         let entryOverride = config.engineEntry ?? environment["PROMPT_TAB_ENGINE"]
         let bunOverride = config.bunPath ?? environment["PROMPT_TAB_BUN"]
         let process = Process()
@@ -622,6 +616,7 @@ final class EngineClient: @unchecked Sendable {
         }
 
         let cwd = FileManager.default.currentDirectoryPath
+        // A bunPath override can still run the bundled TypeScript entry.
         let resources = Bundle.main.resourceURL
         let entry =
             entryOverride
@@ -632,7 +627,7 @@ final class EngineClient: @unchecked Sendable {
         let search = (environment["PATH"] ?? "").split(separator: ":").map { String($0) + "/bun" }
         let bun =
             bunOverride
-            ?? ([helpers.appendingPathComponent("bun").path] + search + [
+            ?? (search + [
                 NSHomeDirectory() + "/.bun/bin/bun", "/opt/homebrew/bin/bun", "/usr/local/bin/bun",
             ]).first(where: FileManager.default.isExecutableFile(atPath:))
         func expand(_ path: String) -> URL { URL(fileURLWithPath: NSString(string: path).expandingTildeInPath) }
@@ -647,5 +642,93 @@ final class EngineClient: @unchecked Sendable {
         process.arguments = ["--no-env-file", script.path, "--parent-stdin"]
         process.currentDirectoryURL = script.deletingLastPathComponent().deletingLastPathComponent()
         return process
+    }
+}
+
+/// Decode optional suggestion metadata while keeping the legacy Brief decoder and RPC shape.
+package struct SuggestionContextResult: Decodable {
+    package struct Published: Decodable {
+        package let brief: Brief
+        package let applyMode: SuggestionApplyMode
+        package let draftId: String?
+
+        private enum CodingKeys: String, CodingKey { case applyMode, draftId }
+
+        package init(from decoder: Decoder) throws {
+            brief = try Brief(from: decoder)
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            applyMode = (try? fields.decode(SuggestionApplyMode.self, forKey: .applyMode)) ?? .append
+            draftId = try? fields.decode(String.self, forKey: .draftId)
+        }
+    }
+
+    package let state: String
+    package let brief: Published?
+}
+
+package enum PhraseRequest {
+    case list
+    case save(id: String?, name: String, text: String)
+    case delete(id: String)
+    case suggestions(repo: String)
+    case accept(repo: String, candidateId: String, name: String?)
+    case dismiss(repo: String, candidateId: String)
+
+    private struct Parameters: Encodable {
+        var id: String? = nil
+        var name: String? = nil
+        var text: String? = nil
+        var repoPath: String? = nil
+        var candidateId: String? = nil
+    }
+
+    private struct Envelope: Encodable {
+        let jsonrpc = "2.0"
+        let id: Int
+        let method: String
+        let params: Parameters?
+    }
+
+    package func encode(id: Int) throws -> Data {
+        let envelope: Envelope
+        switch self {
+        case .list:
+            envelope = .init(id: id, method: "phrases.list", params: nil)
+        case .save(let phraseID, let name, let text):
+            envelope = .init(id: id, method: "phrases.save", params: .init(id: phraseID, name: name, text: text))
+        case .delete(let phraseID):
+            envelope = .init(id: id, method: "phrases.delete", params: .init(id: phraseID))
+        case .suggestions(let repo):
+            envelope = .init(id: id, method: "phrases.suggestions", params: .init(repoPath: repo))
+        case .accept(let repo, let candidateID, let name):
+            envelope = .init(id: id, method: "phrases.accept", params: .init(name: name, repoPath: repo, candidateId: candidateID))
+        case .dismiss(let repo, let candidateID):
+            envelope = .init(id: id, method: "phrases.dismiss", params: .init(repoPath: repo, candidateId: candidateID))
+        }
+        var data = try JSONEncoder().encode(envelope)
+        data.append(10)
+        return data
+    }
+}
+
+package struct PhraseRPCResult: Decodable {
+    package let entries: [PhraseEntry]?
+    package let candidates: [PhraseCandidate]?
+    package let entry: PhraseEntry?
+    package let ok: Bool?
+}
+
+extension EngineClient {
+    func requestPhrases(_ request: PhraseRequest, completion: @escaping @MainActor (Result<PhraseRPCResult, Error>) -> Void) {
+        queue.async {
+            let result = Result {
+                // Use the existing supervision path, then allow a larger reply for the full library.
+                _ = try self.send("health", params: nil, as: HealthResult.self)
+                let socket = UnixConnection(path: self.socketPath, receiveTimeout: 2, responseLimit: 4 * 1024 * 1024)
+                defer { socket.disconnect() }
+                return try RPCCodec.decode(PhraseRPCResult.self, data: socket.exchange(request.encode(id: 1)), id: 1)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
     }
 }
