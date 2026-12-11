@@ -58,6 +58,11 @@ package struct Brief: Codable, Equatable {
         return Brief(statusLine: statusLine, nextPrompts: nextPrompts, compactBrief: compactBrief,
                      updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain)
     }
+
+    func withPrompts(_ prompts: [String]) -> Brief {
+        Brief(statusLine: statusLine, nextPrompts: prompts, compactBrief: compactBrief,
+              updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain)
+    }
 }
 
 package struct ContextResult: Codable {

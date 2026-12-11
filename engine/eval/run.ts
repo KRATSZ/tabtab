@@ -35,6 +35,7 @@ export type EvalResult = {
   timestamp: string; baseline: string; generationModel: string; judgeModel: string; repeats: number;
   cases: EvalCase[]; runs: ScoredRun[];
   round?: number; change?: string; draftMode?: "continue";
+  phase?: "P0" | "final"; elapsedMs?: number;
   example?: { caseId: string; repeat: number; userMessage: string };
 };
 type CloudRunner = {
@@ -108,7 +109,7 @@ async function generate(Runner: RunnerClass, arm: Arm, example: EvalCase, cloud:
     const parsed = arm === "baseline"
       ? await compute.cloudBrief(chunks, new AbortController().signal)
       : await compute.cloudBrief(root, chunks, new AbortController().signal, undefined,
-        { continuation: arm === "full" });
+        { continuation: arm === "full", intentTriad: arm === "full" });
     const choice = reply?.choices?.[0];
     const prompts = (parsed?.body.next_prompts ?? []).map(redact);
     return {
@@ -164,6 +165,7 @@ async function pooled<T>(jobs: T[], run: (job: T) => Promise<void>) {
 }
 
 async function main() {
+  const started = performance.now();
   const key = process.env.API_KEY?.trim();
   if (!key) throw new Error("缺少 API_KEY 环境变量");
   const cases = await Bun.file(join(import.meta.dir, "cases.json")).json() as EvalCase[];
@@ -178,12 +180,14 @@ async function main() {
     || cases.some(item => !item.actualNext.trim() || item.actualNext.length > 2000 ||
       item.chunks.some(chunk => chunk.text.length > 2000 || (chunk.recentDialogue?.length ?? 0) > 6000
         || (chunk.lastAssistant?.length ?? 0) > 600))) throw new Error("评估集须包含 32 条唯一场景，其中 11 条无草稿、6 条真实下一句的 30%–50% 前缀，并满足字段长度上限");
-  const baseline = git(["rev-parse", "HEAD"]).toString().trim();
+  // Keep the same old engine as the historical 32-case run after the feature is committed.
+  const baseline = git(["rev-parse", "8501b71"]).toString().trim();
   const timestamp = new Date().toISOString().replace(/:/gu, "-");
   const round = Number(process.env.EVAL_ROUND ?? 1);
   if (![1, 2, 3].includes(round)) throw new Error("EVAL_ROUND 必须为 1、2 或 3");
   const change = process.env.EVAL_CHANGE ?? "按当前引擎及提示词评估";
-  const result: EvalResult = { timestamp, baseline, generationModel, judgeModel, repeats, cases, runs: [], round, change: redact(change), draftMode: "continue" };
+  const phase = process.env.EVAL_PHASE === "P0" ? "P0" : "final";
+  const result: EvalResult = { timestamp, baseline, generationModel, judgeModel, repeats, cases, runs: [], round, change: redact(change), draftMode: "continue", phase };
   const base = "/tmp/prompttab-baseline";
   const results = join(import.meta.dir, "results");
   await mkdir(base, { recursive: true });
@@ -215,10 +219,12 @@ async function main() {
       if (result.runs.length % 9 === 0) console.log(`已盲评 ${result.runs.length}/${jobs.length} 组`);
     });
     result.runs.sort((a, b) => a.caseId.localeCompare(b.caseId) || a.repeat - b.repeat);
+    result.elapsedMs = performance.now() - started;
     await writeFile(join(results, `${timestamp}.json`), JSON.stringify(result, null, 2) + "\n", { flag: "wx" });
     const { writeReport } = await import("./report");
     await writeReport(result);
     console.log(`完成 ${cases.length} 个场景、${complete} 次生成、${result.runs.length} 组盲评`);
+    console.log(`总耗时 ${(result.elapsedMs / 1000).toFixed(2)} 秒`);
     console.log(`原始数据 results/${timestamp}.json`);
     console.log("报告 REPORT.md");
   } catch (error) {

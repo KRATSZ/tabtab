@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { CodexAdapter, GitAdapter, activeAppId, isTranscript, lastTurnChunk, transcriptTurns, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
+import { CodexAdapter, GitAdapter, activeAppId, extractIntentTriad, isTranscript, lastTurnChunk, transcriptTurns, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
 import { SecretScrubber } from "./scrubber";
 import { chatCompletionsURL, modelRequest, type CloudConfig } from "./config";
 import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, localBrief, parseModelBrief, pinDraftChain, recentIntentChunk, type BriefBody } from "./brief";
@@ -67,10 +67,11 @@ export function withReplyContext(chunks: ContextChunk[], scrubber: SecretScrubbe
 }
 
 function contextPriority(chunk: ContextChunk, noDraft: boolean) {
+  if (chunk.id === "intent_triadic") return 6.5;
   if (noDraft) {
-    if (chunk.id === "last_turn") return 10;
-    if (chunk.id === "recent_intent") return 9;
-    if (isTranscript(chunk.id) && isMatchedThread(chunk)) return 8;
+    if (chunk.id === "last_turn") return 6;
+    if (chunk.id === "recent_intent") return 5.5;
+    if (isTranscript(chunk.id) && isMatchedThread(chunk)) return 5;
     if (projectRecords.has(chunk.id)) return -1;
   }
   if (isUnlocatedThread(chunk)) return 0;
@@ -92,7 +93,8 @@ export function renderModelContext(chunks: ContextChunk[]) {
   const parts = chunks.filter(chunk => chunk.text.trim() || chunk.tasks?.length)
     .map(chunk => ({ chunk, rendered: renderChunk(chunk) }));
   if (noDraft) {
-    const rank = (id: string) => id === "last_turn" ? 0 : id === "recent_intent" ? 1 : projectRecords.has(id) ? 3 : 2;
+    const rank = (id: string) => ({ viewport: 0, intent_triadic: 1, last_turn: 2, recent_intent: 3 }[id]
+      ?? (projectRecords.has(id) ? 5 : 4));
     parts.sort((a, b) => rank(a.chunk.id) - rank(b.chunk.id));
   }
   let remaining = modelContextLimit;
@@ -552,7 +554,7 @@ export class Precompute {
   }
 
   private async cloudBrief(repo: string, chunks: ContextChunk[], signal: AbortSignal, chainRoadmap?: ContextChunk,
-    { continuation = true } = {}) {
+    { continuation = true, intentTriad = true } = {}) {
     const { API_KEY, BASE_URL, MODEL = "gpt-4o-mini" } = this.cloud;
     if (!API_KEY) return;
     const endpoint = chatCompletionsURL(BASE_URL);
@@ -565,6 +567,14 @@ export class Precompute {
     const habits = await this.habitsChunk(repo);
     if (signal.aborted) return;
     const modelChunks = [...chunks, ...chainContext];
+    const thread = intentTriad && (chunks.find(chunk => isTranscript(chunk.id) && isMatchedThread(chunk))
+      ?? chunks.find(chunk => chunk.id === "transcript"));
+    if (thread) {
+      const transcript = thread.userTurns?.map(turn => "user: " + turn).join("\n") ?? thread.text;
+      const triad = extractIntentTriad(this.scrubber.scrub(transcript));
+      const text = Object.entries(triad).map(([key, value]) => `[${key}] ${value}`).join("\n");
+      if (text) modelChunks.push({ id: "intent_triadic", text });
+    }
     if (chainRoadmap && !hasDraft(chunks)) modelChunks.push(chainRoadmap);
     if (habits) modelChunks.push(habits);
     const response = await this.fetcher(endpoint, modelRequest(endpoint, API_KEY, {

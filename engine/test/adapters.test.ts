@@ -3,12 +3,22 @@ import { afterEach, expect, test } from "bun:test";
 import { link, mkdir, mkdtemp, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { ClaudeCodeAdapter, CodexAdapter, GitAdapter, lastTurnChunk, ProgressAdapter, recentChangesLimit, RoadmapAdapter } from "../src/adapters";
+import { ClaudeCodeAdapter, CodexAdapter, extractIntentTriad, GitAdapter, lastTurnChunk, ProgressAdapter, recentChangesLimit, RoadmapAdapter } from "../src/adapters";
 import { SecretScrubber } from "../src/scrubber";
 
 const fixtures = join(import.meta.dir, "fixtures");
 const home = join(fixtures, "home");
 const repo = "/prompt-tab-fixture/repo";
+test.each([
+  ["user: 导出 CSV 时会报错 EACCES。", { problem: "导出 CSV 时会报错 EACCES" }],
+  ["user: 我试过改了 export.ts，也跑了 bun test。", { action: "我试过改了 export.ts，也跑了 bun test" }],
+  ["user: 我想确认原因。先验证含中文的导出。", { goal: "先验证含中文的导出" }],
+  ["user: 中文导出乱码，已经改了 export.ts，我想验证修复效果。\nassistant: 我也试过重装。",
+    { problem: "中文导出乱码", action: "已经改了 export.ts", goal: "我想验证修复效果" }],
+  ["user: 没有报错。\nassistant: 构建失败。", {}],
+])("extracts triad from %s", (transcript, expected) => {
+  expect(extractIntentTriad(transcript)).toEqual(expected);
+});
 let scratch: string | undefined;
 afterEach(async () => { if (scratch) await rm(scratch, { recursive: true, force: true }); scratch = undefined; });
 

@@ -472,6 +472,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func fetchIfNeeded(draftOnly: Bool = false) {
         guard !terminating, !reloading, !context.fetching else { return }
         let eligible = target.map(canReadDraft(for:)) ?? false
+        guard !eligible || !draft.isTyping || context.forceRequested else { return }
         guard let fetch = context.beginFetch(draft: eligible ? draft.value : nil, draftOnly: draftOnly) else { return }
         let generation = engineGeneration
         if let target {
@@ -519,6 +520,8 @@ final class AppController: NSObject, NSApplicationDelegate {
                 && self.canReadDraft(for: target)
             let requestedAt = self.freshDraftRequestedAt
             let predatesRequest = requestedAt.map { sampledAt < $0 } ?? false
+            let previous = self.draft.latest
+            let wasTyping = self.draft.isTyping
             let observed = self.draft.finishRead(generation, text: valid && !predatesRequest ? text : nil, at: sampledAt)
             if predatesRequest || (!valid && requestedAt != nil) {
                 self.sampleDraft()
@@ -535,10 +538,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             self.recordSuggestion(feedback, repo: target.repo)
             self.draftWork.cancel()
             if let delay = self.draft.delay(at: ProcessInfo.processInfo.systemUptime) {
-                // Confirm the AX text at the debounce deadline even between UI ticks.
-                self.draftWork.schedule(after: delay) { [weak self] in self?.sampleDraft() }
+                self.draftWork.schedule(after: min(0.1, delay)) { [weak self] in self?.sampleDraft() }
             }
             self.fetchIfNeeded(draftOnly: true)
+            if previous != text || wasTyping != self.draft.isTyping { self.render() }
         }
     }
 
@@ -681,15 +684,15 @@ final class AppController: NSObject, NSApplicationDelegate {
             return
         }
         hud.show(
-            context.brief, continuation: input.continuation(for: target), library: library, on: target.frame,
+            context.presenting(draft: draft.latest), continuation: input.continuation(for: target), library: library, on: target.frame,
             anchor: target.inputFrame, pasteEnabled: target.acceptsPaste,
             mode: input.mode, project: target.projectLabel(text),
             loading: context.loading && !engineFailed, numberShortcuts: input.numberShortcuts,
             showWhenEmpty: hudRevealed && target.acceptsPaste, showsUndo: undoOffer != nil && target.acceptsPaste,
             largeMainlineText: settings?.largeMainlineText ?? false,
             appending: context.applyMode == .continue,
-            updating: context.updating && !engineFailed)
-        let prompts = (0..<hud.suggestionCount).compactMap { hud.prompt(at: $0) }
+            updating: (draft.isTyping || context.updating) && !engineFailed)
+        let prompts = hud.suggestionCount > 0 ? context.brief?.nextPrompts ?? [] : []
         let feedback = suggestionFeedback.show(prompts, at: ProcessInfo.processInfo.systemUptime)
         recordSuggestion(feedback, repo: target.repo)
     }
@@ -741,7 +744,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         guard let focus = fresh.focus, let before = DraftSnapshot(focus: focus) else { return false }
         if context.applyMode == .replace || (context.applyMode == .continue
-            && context.generatedFrom?.utf16.elementsEqual(DesktopDraft.boundedText(before.text).utf16) != true) {
+            && !context.canApplyContinuation(to: DesktopDraft.boundedText(before.text), sampledDraft: draft.latest)) {
             refreshDraftAfterDisplay()
             return true
         }

@@ -92,21 +92,24 @@ struct DesktopDraftChecks {
     }
 
     func testDebouncedChangesBypassPollAndRefreshOnce() throws {
+        checkFalse(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abcdefghik"))
+        checkTrue(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abc"))
+        checkTrue(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abc1234567"))
         var draft = DraftPolling()
         var context = ContextPolling()
         let beforePoll = Date.distantPast.addingTimeInterval(-1)
         let first = try unwrap(draft.beginRead())
         checkTrue(draft.finishRead(first, text: "第一行\n第二行", at: 10))
         let beforeDeadline = try unwrap(draft.beginRead())
-        checkTrue(draft.finishRead(beforeDeadline, text: "第一行\n第二行", at: 10.59))
+        checkTrue(draft.finishRead(beforeDeadline, text: "第一行\n第二行", at: 12.99))
         checkNil(context.beginFetch(draft: draft.value, draftOnly: false, now: beforePoll))
         let atDeadline = try unwrap(draft.beginRead())
-        checkTrue(draft.finishRead(atDeadline, text: "第一行\n第二行", at: 10.6))
+        checkTrue(draft.finishRead(atDeadline, text: "第一行\n第二行", at: 13))
         checkEqual(context.beginFetch(draft: draft.value, draftOnly: true, now: beforePoll), .draftChanged)
         checkNil(context.beginFetch(draft: draft.value, draftOnly: true))
         context.finishFetch()
         let unchanged = try unwrap(draft.beginRead())
-        checkTrue(draft.finishRead(unchanged, text: "第一行\n第二行", at: 11))
+        checkTrue(draft.finishRead(unchanged, text: "第一行\n第二行", at: 14))
         checkNil(context.beginFetch(draft: draft.value, draftOnly: true))
     }
 
@@ -120,7 +123,7 @@ struct DesktopDraftChecks {
             let initial = try unwrap(draft.beginRead())
             checkTrue(draft.finishRead(initial, text: "Old draft", at: 1))
             let confirm = try unwrap(draft.beginRead())
-            checkTrue(draft.finishRead(confirm, text: "Old draft", at: 1.7))
+            checkTrue(draft.finishRead(confirm, text: "Old draft", at: 4))
             checkEqual(context.beginFetch(draft: draft.value, draftOnly: true), .draftChanged)
             context.finishFetch()
             let late = try unwrap(draft.beginRead())
@@ -128,7 +131,7 @@ struct DesktopDraftChecks {
             context.switchTarget(hasTarget: true)
             draft.reset()
             checkNil(draft.value)
-            checkFalse(draft.finishRead(late, text: "Old draft", at: 2))
+            checkFalse(draft.finishRead(late, text: "Old draft", at: 5))
             checkNil(context.beginFetch(draft: draft.value, draftOnly: true))
             checkEqual(context.beginFetch(draft: "Old draft", draftOnly: true), .draftChanged)
         }

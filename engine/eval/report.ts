@@ -216,6 +216,30 @@ async function writeContinuationReport(result: EvalResult) {
 }
 
 export async function writeReport(result: EvalResult) {
+  if (result.phase) {
+    const path = join(import.meta.dir, "REPORT.md");
+    const reference = "2026-12-11T16-26-07.571Z.json";
+    const previous = await Bun.file(join(import.meta.dir, "results", reference)).json() as EvalResult;
+    const before = averages(previous.cases, previous.runs, "full").match;
+    const after = averages(result.cases, result.runs, "full").match;
+    const heading = result.phase === "P0" ? "## P0 评估" : "## 最终验收评估";
+    const section = [
+      heading,
+      `生成模型 \`${result.generationModel}\`，裁判 \`${result.judgeModel}\`。每组每场景 ${result.repeats} 次，共 ${result.runs.length * arms.length} 次生成、${result.runs.length} 组盲评。总耗时 ${fmt((result.elapsedMs ?? 0) / 1000)} 秒。`,
+      "猜中率是意图得 2 分的比例，沿用历史报告的场景等权口径。空候选会降低有效条数和最佳一条分，猜中率按有候选的生成统计。消融组沿用已有上下文和续写消融，并关闭三段式提取。",
+      table(result.cases, result, previous),
+      ...(before !== undefined && after !== undefined ? [
+        `完整组较历史 ${pct(before)} ${after >= before ? "上升" : "下降"} ${Math.abs((after - before) * 100).toFixed(1)} 个百分点。${after >= 0.25 ? "达到" : "未达到"} 25% 目标。`,
+      ] : []),
+      `[本轮原始结果](results/${result.timestamp}.json) · [历史 19.1% 原始结果](results/${reference})`,
+    ].join("\n\n") + "\n";
+    const report = await Bun.file(path).text();
+    const start = report.indexOf("\n" + heading + "\n");
+    const end = start < 0 ? -1 : report.indexOf("\n## ", start + 1);
+    await writeFile(path, start < 0 ? report + "\n" + section
+      : report.slice(0, start + 1) + section + (end < 0 ? "" : report.slice(end)));
+    return;
+  }
   if (result.draftMode === "continue") return writeContinuationReport(result);
   const directory = join(import.meta.dir, "results");
   const previous = await Bun.file(join(directory, previousFilename)).json() as EvalResult;

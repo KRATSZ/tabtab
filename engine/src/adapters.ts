@@ -210,6 +210,25 @@ const confirmation = /(?:待(?:你|您)?确认|需要(?:你|您)(?:来)?(?:确�
 const failure = /(?:失败|报错|异常退出|编译错误|无法(?:启动|连接|构建|运行)|\b(?:error|exception|failed|failure|timed? out|timeout|ENOENT|EACCES|ECONNREFUSED)\b)/iu;
 const noFailure = /(?:\b0\s*(?:errors?|failed|failures?)\b|\b(?:no|without)\s+(?:errors?|failures?)\b|(?:没有|无|零|0\s*(?:项|个)?\s*)(?:错误|报错|失败))/giu;
 
+export function extractIntentTriad(transcript: string): { problem?: string; action?: string; goal?: string } {
+  const turns = transcriptTurns(transcript);
+  const users = turns.filter(turn => turn.startsWith("user: ")).map(turn => turn.slice(6));
+  // An adapter may supply plain text. In role-tagged text, take evidence only from the user.
+  const source = users.length ? users.slice(-3).join("\n") : turns.some(turn => turn.startsWith("assistant: ")) ? "" : transcript;
+  const triad: ReturnType<typeof extractIntentTriad> = {};
+  for (const part of source.split(/[\n。！？；;]+|[，,](?=\s*(?:我|已经|已經|试过|試過|想|希望|目标|目標|验证|驗證|I\b))/u).reverse()) {
+    const text = [...part.trim()].slice(0, 200).join("");
+    const action = /(?:试过|試過|尝试了|嘗試了|改了|修改了|跑了|运行了|執行了|执行了|\b(?:tried|changed|ran|edited|tested)\b)/iu.test(text);
+    const goal = /(?:想(?:要|确认|確認|修|查|看|知道|弄清|验证|驗證)|希望|目标|目標|(?:要|请|請|先|再|来|來)验证|(?:要|請|先|再|來)驗證|^验证|^驗證|\b(?:want to|would like to|goal is|please (?:fix|verify|confirm)|verify|confirm the cause)\b)/iu.test(text);
+    if (!triad.action && action) triad.action = text;
+    if (!triad.goal && goal) triad.goal = text;
+    if (!triad.problem && !goal && (failure.test(text.replace(noFailure, ""))
+      || /(?:乱码|亂碼|卡住|崩溃|崩潰|空白|黑屏|没反应|沒反應|不生效|打不开|打不開|\b(?:crashes?|stuck|broken|blank screen)\b)/iu.test(text))) triad.problem = text;
+    if (triad.problem && triad.action && triad.goal) break;
+  }
+  return triad;
+}
+
 export function lastTurnChunk(reply: string, scrubber: SecretScrubber): ContextChunk | undefined {
   const tail = assistantTail(reply, scrubber);
   if (!tail) return;

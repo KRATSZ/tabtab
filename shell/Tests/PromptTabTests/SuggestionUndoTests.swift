@@ -39,11 +39,11 @@ final class SuggestionUndoTests: XCTestCase {
         let fresh = try XCTUnwrap(polling.beginRead())
         XCTAssertTrue(polling.finishRead(fresh, text: "new session", at: 3))
         XCTAssertNil(polling.value)
-        XCTAssertEqual(polling.delay(at: 4), 0)
+        XCTAssertEqual(polling.delay(at: 6), 0)
         let confirm = try XCTUnwrap(polling.beginRead())
-        XCTAssertTrue(polling.finishRead(confirm, text: "new session", at: 4))
+        XCTAssertTrue(polling.finishRead(confirm, text: "new session", at: 6))
         XCTAssertEqual(polling.value, "new session")
-        XCTAssertNil(polling.delay(at: 4))
+        XCTAssertNil(polling.delay(at: 6))
     }
 
     func testNarrowHUDHitsWholeRowsAndUndoWithoutStealingControls() {

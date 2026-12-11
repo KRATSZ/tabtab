@@ -645,12 +645,12 @@ test("a blank draft sends the latest matched answer and longer history before pr
   try {
     const blank = { ...base, draftText: " \n " };
     await until(() => compute.get("/repo", blank).state === "ready");
-    expect(prompt).toStartWith("[last_turn]\nAI 最后说的\n测试失败：导出缺列。\n要用 [REDACTED] 重查吗？");
+    expect(prompt).toStartWith("[viewport]\n屏幕可见区\n\n[last_turn]\nAI 最后说的\n测试失败：导出缺列。\n要用 [REDACTED] 重查吗？");
     expect(prompt).toContain("等你回应的点");
     expect(prompt).not.toContain("fixture-hidden-key");
     expect(prompt).toContain("[codex]\nuser: 五轮之前的相关约束");
     expect(prompt.match(/^\[(\w+)\]$/gmu)).toEqual([
-      "[last_turn]", "[recent_intent]", "[viewport]", "[codex]", "[git]", "[progress]", "[chain_roadmap]", "[roadmap]",
+      "[viewport]", "[last_turn]", "[recent_intent]", "[codex]", "[git]", "[progress]", "[chain_roadmap]", "[roadmap]",
     ]);
     const draft = { ...base, draftText: "修复导出列" };
     await until(() => compute.get("/repo", draft).state === "ready");
@@ -674,7 +674,8 @@ test("project records lose the no-draft budget before other blocks and matched h
     { id: "recent_intent", text: "最近的要求" },
     { id: "last_turn", text: "最近的回答" },
   ]);
-  expect(prompt).toStartWith("[last_turn]\n最近的回答\n\n[recent_intent]\n最近的要求");
+  expect(prompt).toStartWith("[viewport]");
+  expect(prompt).toContain("[last_turn]\n最近的回答\n\n[recent_intent]\n最近的要求");
   expect(prompt).toContain("assistant: 最近一句完整保留");
   expect(prompt).toContain("[recent_changes]");
   expect(prompt).not.toMatch(/\[(?:draft|progress|roadmap|chain_roadmap)\]/u);

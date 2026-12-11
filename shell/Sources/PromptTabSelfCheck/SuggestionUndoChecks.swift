@@ -37,11 +37,11 @@ struct SuggestionUndoChecks {
         let fresh = try unwrap(polling.beginRead())
         checkTrue(polling.finishRead(fresh, text: "new session", at: 3))
         checkNil(polling.value)
-        checkEqual(polling.delay(at: 4), 0)
+        checkEqual(polling.delay(at: 6), 0)
         let confirm = try unwrap(polling.beginRead())
-        checkTrue(polling.finishRead(confirm, text: "new session", at: 4))
+        checkTrue(polling.finishRead(confirm, text: "new session", at: 6))
         checkEqual(polling.value, "new session")
-        checkNil(polling.delay(at: 4))
+        checkNil(polling.delay(at: 6))
     }
 
     func testNarrowHUDHitsWholeRowsAndUndoWithoutStealingControls() {

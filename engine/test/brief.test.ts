@@ -514,3 +514,11 @@ test("a completely filtered result recovers a usable raw request at a punctuatio
   const brief = parseBrief({ status_line: "检查表格导出", compact_brief: "核对编码", next_prompts: values }, value => value);
   expect(brief?.next_prompts).toEqual([request]);
 });
+
+test("salvages a clipped request from answer-tone output only if the strict pass is empty", () => {
+  const raw = "我已经核对导出编码" + "字".repeat(100);
+  const payload = { status_line: "检查表格导出", compact_brief: "核对编码", next_prompts: [raw, " ", null] };
+  expect(normalizePrompts(payload.next_prompts)).toEqual([]);
+  expect(parseBrief(payload, value => value)?.next_prompts).toEqual([raw.slice(3, 83)]);
+  expect(parseBrief({ ...payload, next_prompts: [" ", null, "谢谢"] }, value => value)?.next_prompts).toEqual([]);
+});

@@ -29,6 +29,8 @@ package struct DraftPolling {
     private var generation = 0
     private var reading = false
     package var value: String? { debounce.value }
+    var latest: String? { debounce.candidate }
+    var isTyping: Bool { debounce.deadline != nil }
 
     package init() {}
 
@@ -99,14 +101,27 @@ package struct ContextPolling {
             fetching = true
             return .draftChanged
         }
-        if let draft, draft != lastDraft {
+        if let draft, DesktopDraft.hasSignificantChange(from: lastDraft, to: draft) {
             lastDraft = draft
+            updating = brief != nil
             fetching = true
             return .draftChanged
         }
         guard !draftOnly, now >= nextFetch else { return nil }
         fetching = true
         return .scheduled
+    }
+
+    func presenting(draft: String?) -> Brief? {
+        guard let brief, let draft, draft != (generatedFrom ?? lastDraft) else { return brief }
+        return brief.withPrompts(DesktopDraft.adjust(brief.nextPrompts, for: draft))
+    }
+
+    func canApplyContinuation(to text: String, sampledDraft: String?) -> Bool {
+        guard let generatedFrom else { return false }
+        if generatedFrom.utf16.elementsEqual(text.utf16) { return true }
+        return sampledDraft?.utf16.elementsEqual(text.utf16) == true
+            && !DesktopDraft.hasSignificantChange(from: generatedFrom, to: text)
     }
 
     mutating func requestFreshDraft(_ text: String?) {
