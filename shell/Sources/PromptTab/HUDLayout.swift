@@ -3,10 +3,12 @@ import Foundation
 package struct HUDSuggestionContent: Equatable {
     let statusLine: String
     let nextPrompts: [String]
+    let draftPreview: HUDSuggestionText.Continuation?
 
-    package init(_ brief: Brief) {
+    package init(_ brief: Brief, draftPreview: HUDSuggestionText.Continuation? = nil) {
         statusLine = brief.statusLine
         nextPrompts = brief.nextPrompts
+        self.draftPreview = draftPreview
     }
 }
 
@@ -33,6 +35,24 @@ package struct HUDSuggestionSelection {
 /// brackets is what the user reads first, the bracketed part is the precise instruction they confirm.
 /// Unbalanced or nested brackets are returned verbatim so no text can ever be lost.
 package enum HUDSuggestionText {
+    package struct Continuation: Equatable {
+        package let draftTail: String
+        private let draftEnding: String
+
+        package init?(draft: String) {
+            let visibleDraft = draft.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !visibleDraft.isEmpty else { return nil }
+            let tail = visibleDraft.suffix(10)
+            draftEnding = String(draft.suffix(1))
+            let ellipsis = tail.startIndex == visibleDraft.startIndex ? "" : "…"
+            draftTail = ellipsis + tail + (draft.last?.isWhitespace == true ? " " : "")
+        }
+
+        package func displayedSuffix(_ suggestion: String) -> String {
+            DraftSeparator.beforeSuggestion(after: draftEnding, suggestion: suggestion, terminal: false).rawValue + suggestion
+        }
+    }
+
     package struct Parts: Equatable {
         package let headline: String
         package let detail: String?

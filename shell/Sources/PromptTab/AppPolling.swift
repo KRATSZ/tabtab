@@ -124,7 +124,8 @@ package struct ContextPolling {
     }
 
     package func verificationForPresentation(typing: Bool) -> Brief.Verification? {
-        typing || updating ? nil : brief?.verification
+        guard !typing, !updating, let brief, brief.nextPrompts.isEmpty else { return nil }
+        return brief.verification
     }
 
     func canApplyContinuation(to text: String, sampledDraft: String?) -> Bool {

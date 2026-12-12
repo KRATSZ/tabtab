@@ -19,33 +19,11 @@ export interface VerificationQuestion {
 }
 
 export const verificationInstructions = [
+  "只有当前意图确实无法推断、连一条有依据的建议也写不出时，才返回空的 next_prompts 并在同一个 JSON 对象附上 verification。只要能写出一条建议，就照常返回建议并省略 verification。",
   "根据当前草稿及问题、已尝试的动作、目标，用用户当前使用的语言提出一个简短的确认问题。",
   "选项写成可直接选择的具体行动或目标，2 到 3 项，含义各不相同，不能引入对话中没有的技术事实。",
-  '只输出 JSON，例如 {"type":"verification","question":"你想先查导出乱码的原因，还是先修复编码？","options":["先查乱码的原因","先修复导出编码"]}。',
+  'verification 字段示例：{"type":"verification","question":"你想先查导出乱码的原因，还是先修复编码？","options":["先查乱码的原因","先修复导出编码"]}。',
 ].join("\n");
-
-const intentSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
-const lowInformation = new Set(["我", "你", "想", "的", "了", "先", "再", "一下", "帮", "请", "已", "会",
-  "the", "a", "an", "to", "is", "i", "we", "you", "and", "of", "please", "first", "then", "draft", "problem", "action", "goal"]);
-
-function intentTerms(text: string) {
-  return new Set([...intentSegmenter.segment(text.normalize("NFKC").toLowerCase().replaceAll("[redacted]", ""))]
-    .filter(({ isWordLike, segment }) => isWordLike && !lowInformation.has(segment))
-    .map(({ segment }) => segment));
-}
-
-export function verificationMode(prompts: string[], anchors: string[]): "normal" | "unsure" {
-  const sources = anchors.map(intentTerms).filter(terms => terms.size > 0);
-  if (!prompts.length || !sources.length) return "normal";
-  for (const prompt of prompts) {
-    const terms = intentTerms(prompt);
-    for (const source of sources) {
-      const shared = [...source].filter(term => terms.has(term)).length;
-      if (shared / (source.size + terms.size - shared) >= 0.3) return "normal";
-    }
-  }
-  return "unsure";
-}
 
 export function parseVerification(value: unknown, scrub: (text: string) => string): VerificationQuestion | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return;
@@ -65,6 +43,7 @@ export const promptLimits = {
 
 const draftContinuationInstructions = [
   "[draft] 有内容时，每条 next_prompts 只写接在草稿末尾的补充。用户原话会逐字保留，禁止重复或改写草稿。把草稿和每条补充合起来读，应当是自然、完整的请求。补充可以用标点开头；草稿末尾需要断句时，直接用句号、逗号等标点开头。",
+  "每条补充本身目标为 25–60 字，草稿不计入字数。把动作、对象和适用的范围或验收条件说具体，别只接几个字，也别凑字数。",
   "第一条最直接地补完整草稿正在说的事；第二条补范围、约束或验收标准；第三条写做完之后紧接的一步，或同一个目标的另一种办法。三条是各自独立的选择，后面的建议不能只是给前一条再加几句；有根据才写，至少给一条。",
   "保留草稿明确要求和限制；补充只用上下文有依据的信息。示例：草稿「帮我看下导出」→「，表格导出时中文是乱码，先找到编码出错的位置，修好后用含中文和空值的表格验证一遍」。",
 ].join("\n");
@@ -94,6 +73,7 @@ export const briefInstructionsWithoutContinuation = [
 
 export const briefInstructions = briefInstructionsWithoutContinuation
   .replace("条用户填进输入框就能直接发给 AI 的完整请求", "条建议；有草稿时写补充，无草稿时写可直接发送的完整请求")
+  .replace("每条用一句自然口语，目标", "没有草稿时，每条用一句自然口语，目标")
   + "\n" + draftContinuationInstructions;
 
 const controlRun = /(?:[\p{Cc}\s]|(?![\u200C\u200D])\p{Cf})+/gu;
@@ -454,19 +434,22 @@ function cleanRecap(value: string) {
   return compactBriefText(text.split(sentenceBreak, 3).join(""), promptLimits.recapHanzi, promptLimits.recapBytes);
 }
 
-export function parseModelBrief(candidate: unknown, scrub: (value: string) => string, draft?: string) {
+export function parseModelBrief(candidate: unknown, scrub: (value: string) => string, draft?: string,
+  { keepSuggestionsWithoutCompact = false } = {}) {
   if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) return;
   const record = candidate as Record<string, unknown>;
-  if (typeof record.status_line !== "string" || typeof record.compact_brief !== "string"
-    || !Array.isArray(record.next_prompts)) return;
+  if (typeof record.status_line !== "string" || !Array.isArray(record.next_prompts)) return;
   const status_line = cleanStatus(scrub(record.status_line));
-  const compact_brief = compactBriefText(scrub(record.compact_brief));
   // A status line shorter than a few characters says nothing to the user.
-  if (status_line.replace(/\s/gu, "").length < 4 || !compact_brief) return;
+  if (status_line.replace(/\s/gu, "").length < 4) return;
   // The cloud candidate may have no usable prompts. Precompute fills in the published list.
   const values = record.next_prompts.map(value => typeof value === "string" ? scrub(value) : value);
   const strict = draft?.trim() ? cleanContinuations(values, draft) : normalizePrompts(values);
   const next_prompts = strict.length || draft?.trim() ? strict : recoverPrompts(values);
+  const compact_brief = typeof record.compact_brief === "string" ? compactBriefText(scrub(record.compact_brief))
+    : keepSuggestionsWithoutCompact && next_prompts.length && record.compact_brief === undefined
+      ? compactBriefText(status_line) : "";
+  if (!compact_brief) return;
   const recap_note = typeof record.recap_note === "string" && cleanRecap(scrub(record.recap_note));
   const chain = parseChain(record.chain, scrub);
   const body: BriefBody = {

@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { CodexAdapter, GitAdapter, activeAppId, extractIntentTriad, isTranscript, lastTurnChunk, transcriptTurns, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
 import { SecretScrubber } from "./scrubber";
 import { chatCompletionsURL, modelRequest, type CloudConfig } from "./config";
-import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, joinDraftContinuation, localBrief, parseModelBrief, parseVerification,
-  pinDraftChain, recentIntentChunk, verificationInstructions, verificationMode, type BriefBody } from "./brief";
+import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, localBrief, parseModelBrief, parseVerification,
+  pinDraftChain, recentIntentChunk, verificationInstructions, type BriefBody } from "./brief";
 import { fileChainSteps } from "./chain";
 import { honorsDraft, mergeDraftPriority, respectDraftConstraints } from "./draft-priority";
 import type { MainlineStore } from "./mainline";
@@ -598,29 +598,31 @@ export class Precompute {
       }, AbortSignal.any([signal, AbortSignal.timeout(12_000)])));
       if (!response.ok) return;
       const data = await response.json() as { choices?: { message?: { content?: string } }[] };
-      try { return JSON.parse(data.choices?.[0]?.message?.content ?? "null") as unknown; } catch { return; }
+      const content = data.choices?.[0]?.message?.content;
+      if (typeof content !== "string") return;
+      try { return JSON.parse(content) as unknown; } catch {
+        // Skip quoted strings. A full-width comma between object fields can be safely normalized.
+        const repaired = content.replace(/"(?:\\[\s\S]|[^"\\])*"|[，、](?=\s*"[a-z_]+"\s*:)/gu,
+          token => token === "，" || token === "、" ? "," : token);
+        if (repaired === content) return;
+        try { return JSON.parse(repaired) as unknown; } catch { return; }
+      }
     };
     const answer = chunks.some(chunk => chunk.id === "verification_answer");
+    const allowVerification = verify && !answer;
     const instructions = (continuation ? briefInstructions : briefInstructionsWithoutContinuation)
+      .replace("绝不返回空数组 []，也不硬凑 3 条废话", allowVerification ? "也不硬凑 3 条废话" : "绝不返回空数组 []，也不硬凑 3 条废话")
+      + (allowVerification ? "\n" + verificationInstructions : "")
       + (answer ? "\n[verification_answer] 是用户刚点选的方向，建议要按这个方向接续当前草稿或对话。" : "");
     const candidate = await request(instructions, modelChunks);
     const draft = continuation ? chunks.find(chunk => chunk.id === "draft")?.text : undefined;
     const scrub = (value: string) => this.scrubber.scrub(value);
-    const parsed = parseModelBrief(candidate, scrub, draft && scrub(draft));
+    const parsed = parseModelBrief(candidate, scrub, draft && scrub(draft), { keepSuggestionsWithoutCompact: true });
     if (!parsed) return;
     parsed.body.verification_mode = "normal";
-    const anchors = modelChunks.filter(chunk => chunk.id === "intent_triadic" || chunk.id === "draft");
-    // An anchored continuation is read with the draft, just as it is when the user applies it.
-    // A suffix without evidence of draft grounding cannot gain overlap from the draft alone.
-    const grounded = draft && honorsDraft({
-      next_prompts: parsed.body.next_prompts, chain: parsed.hasExplicitCurrent ? parsed.body.chain : undefined,
-    }, draft);
-    const suggestions = grounded && draft
-      ? parsed.body.next_prompts.map(suffix => joinDraftContinuation(draft, suffix)) : parsed.body.next_prompts;
-    if (verify && !answer && !signal.aborted
-      && verificationMode(suggestions, anchors.map(chunk => chunk.text)) === "unsure") {
-      const verification = parseVerification(await request(verificationInstructions, anchors).catch(() => undefined), scrub);
-      if (verification) parsed.body = { ...parsed.body, verification_mode: "unsure", verification, next_prompts: [] };
+    if (allowVerification && !parsed.body.next_prompts.length) {
+      const verification = parseVerification((candidate as Record<string, unknown>).verification, scrub);
+      if (verification) parsed.body = { ...parsed.body, verification_mode: "unsure", verification };
     }
     return parsed;
   }

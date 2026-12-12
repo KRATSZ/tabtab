@@ -123,7 +123,7 @@ package enum DesktopDraft {
         return prior[b.count] > threshold
     }
 
-    static func adjust(_ prompts: [String], for value: String) -> [String] {
+    package static func adjust(_ prompts: [String], for value: String) -> [String] {
         let punctuation = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
         let draft = value.trimmingCharacters(in: .whitespacesAndNewlines)
         let tail = draft.suffix(80).trimmingCharacters(in: punctuation)
@@ -131,19 +131,19 @@ package enum DesktopDraft {
         return prompts.compactMap { prompt in
             let raw = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
             let body = raw.hasPrefix(draft) ? String(raw.dropFirst(draft.count)) : raw
-            let plain = body.trimmingCharacters(in: punctuation)
+            let plain = body.drop { $0.isPunctuation || $0.isWhitespace }
             let overlap = (2...max(2, min(tail.count, plain.count))).reversed().first {
                 $0 <= tail.count && $0 <= plain.count && tail.suffix($0) == plain.prefix($0)
             } ?? 0
-            let remainder = overlap == 0 ? body : String(plain.dropFirst(overlap))
-            let clipped = String(remainder.prefix(80)).trimmingCharacters(in: .whitespacesAndNewlines)
-            let key = clipped.trimmingCharacters(in: punctuation)
+            let remainder = (overlap == 0 ? body : String(plain.dropFirst(overlap)))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = remainder.trimmingCharacters(in: punctuation)
             guard !key.isEmpty, seen.insert(key).inserted else { return nil }
             if let last = value.unicodeScalars.last, punctuation.contains(last) {
-                return clipped.trimmingCharacters(in: punctuation)
+                return String(remainder.drop { $0.isPunctuation || $0.isWhitespace })
             }
-            let separator = DraftSeparator.beforeSuggestion(after: value, suggestion: clipped, terminal: false)
-            return separator == .comma ? separator.rawValue + String(clipped.prefix(79)) : clipped
+            let separator = DraftSeparator.beforeSuggestion(after: value, suggestion: remainder, terminal: false)
+            return separator.rawValue + remainder
         }
     }
 }

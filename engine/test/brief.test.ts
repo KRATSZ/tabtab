@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ContextChunk } from "../src/adapters";
-import { briefInstructions, characterBigramSimilarity, distinctContinuations, joinDraftContinuation, localBrief, normalizePrompts, parseBrief, promptLimits, recentIntentChunk, parseVerification, verificationMode } from "../src/brief";
+import { briefInstructions, characterBigramSimilarity, distinctContinuations, joinDraftContinuation, localBrief, normalizePrompts, parseBrief, promptLimits, recentIntentChunk, parseVerification } from "../src/brief";
 import { SecretScrubber } from "../src/scrubber";
 
 const hanzi = (value: string) => (value.match(/\p{Script=Han}/gu) ?? []).length;
@@ -471,6 +471,7 @@ test("session status names the topic instead of echoing the request or cutting a
 
 test("the draft instructions require three distinct continuation roles and give the export example", () => {
   expect(briefInstructions).toContain("只写接在草稿末尾的补充");
+  expect(briefInstructions).toContain("每条补充本身目标为 25–60 字，草稿不计入字数");
   expect(briefInstructions).toContain("第一条最直接地补完整");
   expect(briefInstructions).toContain("第二条补范围、约束或验收标准");
   expect(briefInstructions).toContain("第三条写做完之后紧接的一步");
@@ -523,11 +524,7 @@ test("salvages a clipped request from answer-tone output only if the strict pass
   expect(parseBrief({ ...payload, next_prompts: [" ", null, "谢谢"] }, value => value)?.next_prompts).toEqual([]);
 });
 
-test("verification checks keyword Jaccard against either anchor and sanitizes button choices", () => {
-  expect(verificationMode(["fix CSV export encoding"], ["CSV export encoding"])).toBe("normal");
-  expect(verificationMode(["重新启动应用"], ["检查导出中文乱码", "想验证编码"])).toBe("unsure");
-  expect(verificationMode(["重新启动应用", "验证编码"], ["检查导出中文乱码", "想验证编码"])).toBe("normal");
-  expect(verificationMode(["Run tests"], [])).toBe("normal");
+test("verification sanitizes button choices", () => {
   expect(parseVerification({ type: "verification", question: "先做哪一步？\n", options: ["定位原因", "定位原因", " ", "核对编码"] }, x => x))
     .toEqual({ type: "verification", question: "先做哪一步？", options: ["定位原因", "核对编码"] });
   expect(parseVerification({ type: "verification", question: "先做哪一步？", options: ["定位原因"] }, x => x)).toBeUndefined();

@@ -18,6 +18,18 @@ final class HUDSuggestionContentTests: XCTestCase {
 }
 
 final class HUDSuggestionTextTests: XCTestCase {
+    func testContinuationShowsDraftTailAndKeepsInsertionSeparate() throws {
+        let draft = "请先说明背景\n重点核对表格导出流程"
+        let suffix = "补一条覆盖中文与空值的测试"
+        let preview = try XCTUnwrap(HUDSuggestionText.Continuation(draft: draft))
+        XCTAssertEqual(preview.draftTail, "…重点核对表格导出流程")
+        XCTAssertEqual(preview.displayedSuffix(suffix), "，" + suffix)
+        XCTAssertEqual(preview.displayedSuffix("，" + suffix), "，" + suffix)
+        XCTAssertEqual(HUDSuggestionText.Continuation(draft: "先验证。")?.displayedSuffix(suffix), suffix)
+        XCTAssertEqual(HUDSuggestionText.Continuation(draft: "先验证\n")?.draftTail, "先验证 ")
+        XCTAssertNil(HUDSuggestionText.Continuation(draft: "\n "))
+    }
+
     func testFullWidthBracketsBecomeTheDetail() {
         XCTAssertEqual(
             HUDSuggestionText.split("检查导出流程并列出边界情况（只列边界，不改代码）"),

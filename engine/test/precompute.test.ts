@@ -1322,14 +1322,58 @@ test("a recovered cloud prompt reaches the published brief instead of the offlin
   } finally { compute.close(); }
 });
 
-test("an unsure brief publishes buttons and a selection refreshes the same draft without asking again", async () => {
+test("suggestions with little keyword overlap still win over an inline verification", async () => {
+  const requests: string[] = [];
+  const suggestion = "先列出复现步骤并补上覆盖空值的回归测试";
+  const thread = { id: "codex", threadMatch: "exact", activeThreadId: "export",
+    text: "user: 表格导出中文乱码，已经核对字体，希望统一编码。" } satisfies ContextChunk;
+  const adapter = { id: thread.id, watchPaths: () => [], collect: async () => thread };
+  const fetcher = (async (_url: unknown, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)).messages[1].content);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      status_line: "正在检查导出编码", compact_brief: "正在核对导出条件", next_prompts: [suggestion],
+      verification: { type: "verification", question: "你想先做哪一步？", options: ["核对导出编码", "检查显示字体"] },
+    }) } }] });
+  }) as typeof fetch;
+  const compute = new Precompute([adapter], { API_KEY: "test-key" }, 5, 0, fetcher);
+  const repo = "/low-overlap";
+  const ctx = { ...codexWindow, sessionKey: "export", supportsVerification: true };
+  try {
+    compute.refresh(repo, ctx);
+    await until(() => compute.get(repo, ctx).state === "ready");
+    expect(ready(compute, repo, ctx)).toMatchObject({ next_prompts: [suggestion], verification_mode: "normal" });
+    expect(ready(compute, repo, ctx).verification).toBeUndefined();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toContain("[intent_triadic]");
+  } finally { compute.close(); }
+});
+
+test("a brief can keep valid suggestions with a missing summary and mixed-width field separators", async () => {
+  const content = '{"status_line":"正在核对格式，保留当前字段"、"next_prompts":["修复表格导出乱码，再验证中文字段"]}';
+  const fetcher = (async () => Response.json({ choices: [{ message: { content } }] })) as typeof fetch;
+  const compute = new Precompute([], { API_KEY: "test-key" }, 5, 0, fetcher);
+  try {
+    const repo = "/partial-metadata";
+    await until(() => compute.get(repo).state === "ready");
+    expect(ready(compute, repo)).toMatchObject({
+      status_line: "正在核对格式，保留当前字段",
+      next_prompts: ["修复表格导出乱码，再验证中文字段"],
+      compact_brief: "正在核对格式，保留当前字段",
+    });
+  } finally { compute.close(); }
+});
+
+test("an inline verification appears only after all suggestions are cleaned away and is ignored after a choice", async () => {
   const requests: { content: string }[][] = [];
   const fetcher = (async (_url: unknown, init?: RequestInit) => {
     const { messages } = JSON.parse(String(init?.body));
     requests.push(messages);
-    const response = messages[0].content.includes('{"type":"verification"')
-      ? { type: "verification", question: "你想先做哪一步？", options: ["核对导出编码", "检查显示字体"] }
-      : { status_line: "正在排查导出", compact_brief: "检查导出问题", next_prompts: ["检查缓存和登录令牌"] };
+    const answered = messages[1].content.includes("[verification_answer]");
+    const response = {
+      status_line: "正在排查导出", compact_brief: "检查导出问题",
+      next_prompts: answered ? ["核对导出编码并补上包含中文的回归测试"] : ["继续", "谢谢"],
+      verification: { type: "verification", question: "你想先做哪一步？", options: ["核对导出编码", "检查显示字体"] },
+    };
     return Response.json({ choices: [{ message: { content: JSON.stringify(response) } }] });
   }) as typeof fetch;
   const compute = new Precompute([], { API_KEY: "test-key" }, 5, 0, fetcher);
@@ -1342,13 +1386,15 @@ test("an unsure brief publishes buttons and a selection refreshes the same draft
       return result.state === "ready" && result.brief.verification_mode === "unsure";
     });
     expect(ready(compute, repo, draft)).toMatchObject({ next_prompts: [], verification: { options: ["核对导出编码", "检查显示字体"] } });
+    expect(requests).toHaveLength(1);
     compute.refresh(repo, choice);
     await until(() => {
       const result = compute.get(repo, choice);
       return result.state === "ready" && result.brief.verification_mode === "normal";
     });
-    expect(requests).toHaveLength(3);
-    expect(requests[2][1].content).toContain("[verification_answer]\n核对导出编码");
+    expect(requests).toHaveLength(2);
+    expect(requests[1][1].content).toContain("[verification_answer]\n核对导出编码");
+    expect(requests[1][0].content).not.toContain("verification 字段示例");
   } finally { compute.close(); }
 });
 

@@ -90,6 +90,9 @@ enum PromptTabSelfCheck {
             "DesktopDraftTests.testLongDraftKeepsMultipleLinesWithinUTF16Limit",
             DesktopDraftChecks().testLongDraftKeepsMultipleLinesWithinUTF16Limit)
         run(
+            "DesktopDraftTests.testAdjustKeepsLongSuggestionsAfterRemovingOverlap",
+            DesktopDraftChecks().testAdjustKeepsLongSuggestionsAfterRemovingOverlap)
+        run(
             "DesktopDraftTests.testRejectsNonChatUnfocusedBackgroundAndSecureInput",
             DesktopDraftChecks().testRejectsNonChatUnfocusedBackgroundAndSecureInput)
         run(
@@ -206,6 +209,9 @@ enum PromptTabSelfCheck {
         run(
             "HUDSuggestionTextTests.testEveryRenderedSuggestionStillPastesTheCompleteSentence",
             HUDSuggestionTextChecks().testEveryRenderedSuggestionStillPastesTheCompleteSentence)
+        run(
+            "HUDSuggestionTextTests.testContinuationShowsDraftTailAndKeepsInsertionSeparate",
+            HUDSuggestionTextChecks().testContinuationShowsDraftTailAndKeepsInsertionSeparate)
         run("HUDFreshnessTests.testFreshnessBuckets", HUDFreshnessChecks().testFreshnessBuckets)
         run("HUDSuggestionContentTests.testOnlyStatusAndPromptsAffectSuggestionEquality",
             HUDSuggestionContentChecks().testOnlyStatusAndPromptsAffectSuggestionEquality)

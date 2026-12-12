@@ -3,6 +3,13 @@ import Foundation
 import PromptTab
 
 struct DesktopDraftChecks {
+    func testAdjustKeepsLongSuggestionsAfterRemovingOverlap() {
+        let draft = "检查导出流程"
+        let long = String(repeating: "核对文件字段和编码能否正确导出，", count: 6) + "并保留最后一句。"
+        checkEqual(DesktopDraft.adjust(["导出流程，" + long, draft + "，" + long], for: draft), ["，" + long])
+        checkEqual(DesktopDraft.adjust(["，" + long], for: draft + "。"), [long])
+    }
+
     private let pid: pid_t = getpid() + 1
 
     private struct Node {

@@ -745,6 +745,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             showWhenEmpty: hudRevealed && target.acceptsPaste, showsUndo: undoOffer != nil && target.acceptsPaste,
             largeMainlineText: settings?.largeMainlineText ?? false,
             appending: context.applyMode == .continue,
+            draftPreview: context.applyMode == .continue
+                ? draft.latest.flatMap { HUDSuggestionText.Continuation(draft: $0) } : nil,
             updating: (draft.isTyping || context.updating) && !engineFailed, choices: choices)
         if hud.isVisible && library == nil && target.acceptsPaste && (!canWarmUp || draft.latest != nil)
             && warmup.presented(cards: offersWarmup) {

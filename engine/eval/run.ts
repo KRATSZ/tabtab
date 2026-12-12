@@ -35,7 +35,7 @@ export type EvalResult = {
   timestamp: string; baseline: string; generationModel: string; judgeModel: string; repeats: number;
   cases: EvalCase[]; runs: ScoredRun[];
   round?: number; change?: string; draftMode?: "continue";
-  phase?: "P0" | "final"; elapsedMs?: number;
+  phase?: "P0" | "final" | "continuation-fix"; elapsedMs?: number;
   example?: { caseId: string; repeat: number; userMessage: string };
 };
 type CloudRunner = {
@@ -187,7 +187,8 @@ async function main() {
   const round = Number(process.env.EVAL_ROUND ?? 1);
   if (![1, 2, 3].includes(round)) throw new Error("EVAL_ROUND 必须为 1、2 或 3");
   const change = process.env.EVAL_CHANGE ?? "按当前引擎及提示词评估";
-  const phase = process.env.EVAL_PHASE === "P0" ? "P0" : "final";
+  const requestedPhase = process.env.EVAL_PHASE;
+  const phase = requestedPhase === "P0" || requestedPhase === "final" ? requestedPhase : "continuation-fix";
   const result: EvalResult = { timestamp, baseline, generationModel, judgeModel, repeats, cases, runs: [], round, change: redact(change), draftMode: "continue", phase };
   const base = "/tmp/prompttab-baseline";
   const results = join(import.meta.dir, "results");

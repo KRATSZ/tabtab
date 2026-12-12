@@ -215,7 +215,58 @@ async function writeContinuationReport(result: EvalResult) {
     : report.slice(0, start + 1) + section + (end < 0 ? "" : report.slice(end)));
 }
 
+async function writeContinuationFixReport(result: EvalResult) {
+  const path = join(import.meta.dir, "REPORT.md");
+  const directory = join(import.meta.dir, "results");
+  const files = (await readdir(directory)).filter(file => file.endsWith(".json") && !file.endsWith(".partial.json"));
+  const rounds = (await Promise.all(files.map(async file => Bun.file(join(directory, file)).json() as Promise<EvalResult>)))
+    .filter(item => item.phase === "continuation-fix").sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  const history = [
+    ["第 7 批", "2026-12-11T16-26-07.571Z", "19.1%"],
+    ["P0", "2026-12-11T17-34-07.497Z", "21.7%"],
+    ["P1/P2 第一次", "2026-12-11T17-49-42.024Z", "11.1%"],
+    ["P1/P2 最终", "2026-12-11T17-52-31.284Z", "11.8%"],
+  ] as const;
+  function row(label: string, item: EvalResult, historical = "—") {
+    const metrics = item.runs.map(run => measures(run, "full"));
+    const draftCases = new Set(item.cases.filter(sample => sample.chunks.some(chunk => chunk.id === "draft" && chunk.text.trim()))
+      .map(sample => sample.id));
+    const lengths = (runs: ScoredRun[]) => runs.flatMap(run => run.generations.full.prompts.map(text => [...text].length));
+    const suffixes = lengths(item.runs.filter(run => draftCases.has(run.caseId)));
+    const empty = metrics.filter(metric => metric.count === 0).length;
+    const match = mean(metrics.map(metric => metric.match));
+    return [
+      `[${label}](results/${item.timestamp}.json)`, pct(match), historical, `${empty}/${metrics.length}`,
+      fmt(mean(lengths(item.runs))), suffixes.length ? fmt(mean(suffixes)) : "—",
+      fmt(mean(metrics.map(metric => metric.best))),
+      String(item.runs.filter(run => run.generations.full.askedVerification).length),
+    ];
+  }
+  const historicalRows = await Promise.all(history.map(async ([label, stamp, match]) =>
+    row(label, await Bun.file(join(directory, stamp + ".json")).json() as EvalResult, match)));
+  const rows = [...historicalRows, ...rounds.map(item => row(`本次第 ${item.round} 轮`, item))];
+  const heading = "## 建议优先与续写长度评估";
+  const section = [
+    heading,
+    `生成模型 \`${result.generationModel}\`，裁判 \`${result.judgeModel}\`，沿用 32 条场景及 judge.ts 量表。每组每场景三次，表中均为 full 组。`,
+    "贴题率先算每次生成中意图得 2 分的比例，再对 96 次生成等权平均。空结果在贴题率和最佳一条均分中记 0。历史公布列保留原报告口径。平均显示字数逐条计数，只算模拟 HUD 中的建议正文。有草稿计补充，无草稿计整句，空结果和浅色草稿尾巴不计长度。同草稿回放，因此未触发草稿变动时才执行的 DesktopDraft.adjust。",
+    "达标线为贴题率至少 21.7%，空结果最多 6 次，平均补充至少 25 字。",
+    [
+      "| 版本 | 贴题率（空结果计 0） | 历史公布 | 空结果 | 平均显示字数 | 平均补充字数 | 最佳一条 / 2 | 确认问题 |",
+      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+      ...rows.map(cells => "| " + cells.join(" | ") + " |"),
+    ].join("\n"),
+    ...rounds.map(item => `第 ${item.round} 轮。 ${item.change}。耗时 ${fmt((item.elapsedMs ?? 0) / 1000)} 秒。完整组每次生成的 HTTP 尝试数为 ${fmt(mean(item.runs.map(run => run.generations.full.requestMs?.length ?? 0)))}。`),
+  ].join("\n\n") + "\n";
+  const report = await Bun.file(path).text();
+  const start = report.indexOf("\n" + heading + "\n");
+  const end = start < 0 ? -1 : report.indexOf("\n## ", start + 1);
+  await writeFile(path, start < 0 ? report + "\n" + section
+    : report.slice(0, start + 1) + section + (end < 0 ? "" : report.slice(end)));
+}
+
 export async function writeReport(result: EvalResult) {
+  if (result.phase === "continuation-fix") return writeContinuationFixReport(result);
   if (result.phase) {
     const path = join(import.meta.dir, "REPORT.md");
     const reference = "2026-12-11T16-26-07.571Z.json";
