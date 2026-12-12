@@ -46,30 +46,50 @@ package struct TargetPolicy {
 }
 
 package enum SummonFailure: Equatable {
-    case icon, focusChat, permissions
+    case icon, focusChat, permissions, paused
 
     package var messageKey: String? {
         switch self {
         case .icon: return nil
         case .focusChat: return "Click the chat input, then press Option + Space."
         case .permissions: return "Turn on permissions in System Settings first."
+        case .paused: return "Prompt Tab is paused. Resume it from the menu bar."
         }
     }
 }
 
-struct DesktopFocus {
-    var role: String? = nil
-    var subrole: String? = nil
-    var identifier: String? = nil
-    var description: String? = nil
-    var placeholder: String? = nil
-    var title: String? = nil
-    var domClasses: [String] = []
+package struct DesktopFocus {
+    var role: String?
+    var subrole: String?
+    var identifier: String?
+    var description: String?
+    var placeholder: String?
+    var title: String?
+    var domClasses: [String]
+    var domIdentifier: String?
+    var editableGroup: Bool
+
+    package init(
+        role: String? = nil, subrole: String? = nil, identifier: String? = nil, description: String? = nil,
+        placeholder: String? = nil, title: String? = nil, domClasses: [String] = [], domIdentifier: String? = nil,
+        editableGroup: Bool = false
+    ) {
+        self.role = role
+        self.subrole = subrole
+        self.identifier = identifier
+        self.description = description
+        self.placeholder = placeholder
+        self.title = title
+        self.domClasses = domClasses
+        self.domIdentifier = domIdentifier
+        self.editableGroup = editableGroup
+    }
 
     var labels: [String] { [identifier, description, placeholder, title].compactMap { $0?.lowercased() } }
+    var domLabels: [String] { (domClasses + [identifier, domIdentifier].compactMap { $0 }).map { $0.lowercased() } }
 }
 
-enum DesktopInputPolicy {
+package enum DesktopInputPolicy {
     static let chatFocusBundles: Set<String> = [TargetPolicy.codex, TargetPolicy.deepSeekHarness, TargetPolicy.devin]
 
     #if DEBUG
@@ -80,14 +100,17 @@ enum DesktopInputPolicy {
         chatFocusBundles.contains(bundle)
     }
 
-    static func accepts(_ bundle: String, chain: some Sequence<DesktopFocus>) -> Bool {
+    static let textRoles: Set<String> = ["AXTextField", "AXTextArea"]
+    static let composerAncestorLimit = 8
+
+    package static func accepts(_ bundle: String, chain: some Sequence<DesktopFocus>) -> Bool {
         var iterator = chain.makeIterator()
         if bundle == TargetPolicy.codex { return acceptsCodex(chain: &iterator) }
-        guard let focus = iterator.next(), let role = focus.role,
-            ["AXTextField", "AXTextArea"].contains(role) else { return false }
+        guard let focus = iterator.next(), let role = focus.role else { return false }
         let elements = sequence(first: focus) { _ in iterator.next() }
         let exclusions = ["search", "find in", "command palette", "code editor", "message list"]
         if !requiresChatFocus(bundle) {
+            guard textRoles.contains(role) else { return false }
             for element in elements {
                 let context = element.labels.joined(separator: " ")
                 if exclusions.contains(where: context.contains) { return false }
@@ -99,14 +122,7 @@ enum DesktopInputPolicy {
             return false
         }
 
-        let editorMarkers = ["editor content", "editor textarea", "monaco-editor", "view-lines", "quick input", "terminal", "xterm"]
-        guard !elements.contains(where: { element in
-            element.role == "AXSearchField" || element.role == "AXSecureTextField"
-                || element.subrole == "AXSearchField" || element.subrole == "AXSecureTextField"
-                || element.labels.contains { label in
-                    (exclusions + editorMarkers).contains(where: label.contains)
-                }
-        }) else { return false }
+        guard textRoles.contains(role) || role == "AXGroup" else { return false }
         let inputMarkers = [
             "chat input", "chat-input", "chatinput", "message input", "message-input", "chat composer", "chat-composer",
             "send a message", "type a message", "ask anything", "ask a question", "输入消息", "輸入訊息",
@@ -117,9 +133,30 @@ enum DesktopInputPolicy {
                 "composer-input", "message or run a task", "describe what you want to build",
                 "发消息或创建任务", "描述你想要构建的内容", "ask deepseek", "message deepseek",
             ]
-        return focus.labels.contains { label in
-            (inputMarkers + appMarkers).contains(where: label.contains)
+        let markers = inputMarkers + appMarkers
+        let inputDOMMarkers = ["chat-input", "prompt-input", "composer-input", "composerinput"]
+        if role == "AXGroup" {
+            // An attachment control can be an AXGroup inside the composer too.
+            guard focus.editableGroup || hasMarker(inputDOMMarkers, in: focus.domLabels)
+                || hasMarker(markers, in: focus.labels) else { return false }
         }
+        let composer = Array(elements.prefix(composerAncestorLimit + 1).prefix {
+            $0.role != "AXWebArea" && $0.role != "AXWindow" && $0.role != "AXApplication"
+        })
+        let excludedRoles = ["AXSearchField", "AXSecureTextField"]
+        let editorMarkers = ["editor content", "editor textarea", "monaco-editor", "view-lines", "quick input",
+                             "quick-input", "terminal", "xterm", "password"]
+        guard !composer.contains(where: {
+            excludedRoles.contains($0.role ?? "") || excludedRoles.contains($0.subrole ?? "")
+                || hasMarker(exclusions + editorMarkers, in: $0.labels + $0.domLabels)
+        }) else { return false }
+        return composer.contains {
+            hasMarker(markers, in: $0.labels) || hasMarker(inputDOMMarkers + ["composer"], in: $0.domLabels)
+        }
+    }
+
+    private static func hasMarker(_ markers: [String], in labels: [String]) -> Bool {
+        labels.contains { label in markers.contains(where: label.contains) }
     }
 
     private static func acceptsCodex(chain: inout some IteratorProtocol<DesktopFocus>) -> Bool {

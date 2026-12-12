@@ -42,6 +42,20 @@ enum PromptTabSelfCheck {
         run(
             "CodexComposerTests.testEnhancedAccessibilityTracksLaunchResetExitAndRestore",
             CodexComposerChecks().testEnhancedAccessibilityTracksLaunchResetExitAndRestore)
+        run("TargetPolicyTests.testHarnessComposerFromLiveFocusSamples",
+            TargetPolicyChecks().testHarnessComposerFromLiveFocusSamples)
+        run("SummonPresentationTests.testVerificationChoicesDisappearDuringRefreshAndAfterAnswer",
+            SummonPresentationChecks().testVerificationChoicesDisappearDuringRefreshAndAfterAnswer)
+        run("SummonPresentationTests.testTransientPanelFocusKeepsTheOriginalSummon",
+            SummonPresentationChecks().testTransientPanelFocusKeepsTheOriginalSummon)
+        run("SummonPresentationTests.testRepeatedNoticeKeepsItsLifetimeAndFollowsTheWindowBottom",
+            SummonPresentationChecks().testRepeatedNoticeKeepsItsLifetimeAndFollowsTheWindowBottom)
+        run("HUDShortcutTests.testOutsideMouseDownDismissesWithoutSwallowingTheClick",
+            HUDShortcutChecks().testOutsideMouseDownDismissesWithoutSwallowingTheClick)
+        run("SuggestionUndoTests.testHarnessEmptyParagraphDoesNotShiftUndoRange",
+            SuggestionUndoChecks().testHarnessEmptyParagraphDoesNotShiftUndoRange)
+        run("SuggestionUndoTests.testUndoOfferExpiresEightSecondsAfterAdoption",
+            SuggestionUndoChecks().testUndoOfferExpiresEightSecondsAfterAdoption)
         run("SummonPresentationTests.testFirstPressWaitsForFocusThatArrivesAfter300Milliseconds",
             SummonPresentationChecks().testFirstPressWaitsForFocusThatArrivesAfter300Milliseconds)
         run("SummonPresentationTests.testPendingSummonTimesOutAndCancelsOnFrontmostChange",

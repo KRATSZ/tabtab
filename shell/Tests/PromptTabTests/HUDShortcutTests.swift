@@ -4,6 +4,20 @@ import XCTest
 @testable import PromptTab
 
 final class HUDShortcutTests: XCTestCase {
+    func testOutsideMouseDownDismissesWithoutSwallowingTheClick() throws {
+        let bridge = makeBridge()
+        let click = try XCTUnwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                       mouseCursorPosition: .zero, mouseButton: .left))
+        var dismissals = 0
+        bridge.dismissHUD = { dismissals += 1; return true }
+        bridge.hudContainsPointer = { _ in true }
+        XCTAssertNotNil(bridge.handle(.leftMouseDown, event: click))
+        XCTAssertEqual(dismissals, 0)
+        bridge.hudContainsPointer = { _ in false }
+        XCTAssertNotNil(bridge.handle(.leftMouseDown, event: click))
+        XCTAssertEqual(dismissals, 1)
+    }
+
     func testNumberShortcutOnlyMatchesVisibleRowsAndExactModifiers() {
         func row(_ code: Int64, _ flags: CGEventFlags = .maskAlternate, repeatKey: Bool = false,
                  count: Int = 3, enabled: Bool = true, active: Bool = true) -> Int? {
@@ -183,10 +197,12 @@ final class HUDShortcutTests: XCTestCase {
         XCTAssertNotNil(bridge.handle(.keyDown, event: undo))
         bridge.currentTarget = { self.target(secure: true) }
         XCTAssertNotNil(bridge.handle(.keyDown, event: undo))
-        bridge.currentTarget = { destination }
         bridge.isPlainKeyboardLayout = { false }
         XCTAssertNotNil(bridge.handle(.keyDown, event: undo))
-        XCTAssertEqual(calls, 1)
+        bridge.currentTarget = { destination }
+        XCTAssertNil(bridge.handle(.keyDown, event: undo))
+        XCTAssertNotNil(bridge.handle(.keyDown, event: undo))
+        XCTAssertEqual(calls, 2)
     }
 
     private func makeBridge() -> InputBridge {

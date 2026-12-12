@@ -2,6 +2,25 @@ import Foundation
 import PromptTab
 
 struct SuggestionUndoChecks {
+    func testHarnessEmptyParagraphDoesNotShiftUndoRange() {
+        let zero = NSRange(location: 0, length: 0)
+        let end = NSRange(location: 1, length: 0)
+        let dsh = TargetPolicy.deepSeekHarness
+        checkEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: dsh, hasEmptyParagraph: true), "")
+        checkEqual(DraftSnapshot.editableText("\n", selection: end, bundle: dsh, hasEmptyParagraph: true), "\n")
+        checkEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: dsh, hasEmptyParagraph: false), "\n")
+        checkEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: TargetPolicy.codex,
+                                         hasEmptyParagraph: true), "\n")
+        checkEqual(DraftSnapshot.editableText("one\ntwo", selection: zero, bundle: dsh, hasEmptyParagraph: true), "one\ntwo")
+    }
+
+    func testUndoOfferExpiresEightSecondsAfterAdoption() {
+        checkFalse(SuggestionUndo.isRecent(offeredAt: 10, now: 9))
+        checkTrue(SuggestionUndo.isRecent(offeredAt: 10, now: 10))
+        checkTrue(SuggestionUndo.isRecent(offeredAt: 10, now: 17.99))
+        checkFalse(SuggestionUndo.isRecent(offeredAt: 10, now: 18))
+    }
+
     func testUndoMatchesOnlyExactPasteAndRestoresMiddleOfDraft() throws {
         let originalCaret = NSRange(location: 3, length: 0)
         let original = DraftSnapshot(text: "前😀後", selection: originalCaret)

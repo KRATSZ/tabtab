@@ -133,14 +133,14 @@ package final class TextInjector {
 
     func moveCaretToDraftEnd(_ before: DraftSnapshot, in target: ActiveTarget) -> Bool {
         guard let focus = target.focus, canEdit(focus, pid: target.pid),
-            let current = DraftSnapshot(focus: focus), current.matchesText(before.text),
+            let current = DraftSnapshot(target: target), current.matchesText(before.text),
             current.selection == before.selection else { return false }
         return AXRead.select(before.endCaret, in: focus)
     }
 
     func restoreCaretAfterCancelledAppend(_ before: DraftSnapshot, in target: ActiveTarget) {
         guard let focus = target.focus, canEdit(focus, pid: target.pid),
-            let current = DraftSnapshot(focus: focus), current.matchesText(before.text),
+            let current = DraftSnapshot(target: target), current.matchesText(before.text),
             current.selection == before.endCaret else { return }
         _ = AXRead.select(before.selection, in: focus)
     }
@@ -158,8 +158,7 @@ package final class TextInjector {
     }
 
     func selectUndoRange(_ edit: SuggestionUndo, in target: ActiveTarget) -> UndoResult {
-        guard target.terminalSession == nil, let focus = target.focus,
-            let draft = DraftSnapshot(focus: focus) else { return .unavailable }
+        guard let focus = target.focus, let draft = DraftSnapshot(target: target) else { return .unavailable }
         guard edit.matches(draft) else { return .changed }
         guard AXRead.text(focus, in: edit.range)?.utf16.elementsEqual(edit.inserted.utf16) == true,
             canEdit(focus, pid: target.pid), AXRead.select(edit.range, in: focus)
@@ -169,7 +168,7 @@ package final class TextInjector {
 
     func applyUndo(_ edit: SuggestionUndo, in target: ActiveTarget) -> UndoResult {
         guard let focus = target.focus,
-            let selected = DraftSnapshot(focus: focus), edit.matches(selected, selected: true) else { return .unavailable }
+            let selected = DraftSnapshot(target: target), edit.matches(selected, selected: true) else { return .unavailable }
         guard let source = CGEventSource(stateID: .combinedSessionState),
             let backspace = Self.keyPair(51, flags: [], source: source),
             canEdit(focus, pid: target.pid)
@@ -179,7 +178,7 @@ package final class TextInjector {
     }
 
     func cancelUndoSelection(_ edit: SuggestionUndo, in target: ActiveTarget) {
-        guard let focus = target.focus, let draft = DraftSnapshot(focus: focus),
+        guard let focus = target.focus, let draft = DraftSnapshot(target: target),
             edit.matches(draft, selected: true) || edit.matches(draft), canEdit(focus, pid: target.pid)
         else { return }
         _ = AXRead.select(edit.caretAfter, in: focus)

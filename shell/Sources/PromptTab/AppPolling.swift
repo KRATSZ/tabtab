@@ -123,6 +123,10 @@ package struct ContextPolling {
         return brief.withPrompts(DesktopDraft.adjust(brief.nextPrompts, for: draft))
     }
 
+    package func verificationForPresentation(typing: Bool) -> Brief.Verification? {
+        typing || updating ? nil : brief?.verification
+    }
+
     func canApplyContinuation(to text: String, sampledDraft: String?) -> Bool {
         guard let generatedFrom else { return false }
         if generatedFrom.utf16.elementsEqual(text.utf16) { return true }
@@ -130,7 +134,7 @@ package struct ContextPolling {
             && !DesktopDraft.hasSignificantChange(from: generatedFrom, to: text)
     }
 
-    mutating func requestFreshDraft(_ text: String?, answer: String? = nil) {
+    package mutating func requestFreshDraft(_ text: String?, answer: String? = nil) {
         if answer != nil || text != lastDraft { verificationAnswer = answer }
         lastDraft = text ?? ""
         evaluatedDraft = text

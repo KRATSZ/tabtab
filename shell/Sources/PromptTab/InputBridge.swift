@@ -102,7 +102,7 @@ package final class InputBridge {
     var draftInteraction: (() -> Void)?
     var draftSubmit: (() -> Void)?
     private var swallowingUndoRepeat = false
-    var hudContainsPointer: ((CGPoint) -> Bool)?
+    package var hudContainsPointer: ((CGPoint) -> Bool)?
     var suggestionChanged: (() -> Void)?
     package private(set) var suffix: String?
     private var library: LibraryList?
@@ -457,6 +457,7 @@ package final class InputBridge {
         }
         guard type == .keyDown else {
             if hudContainsPointer?(event.location) == true { return event }
+            _ = dismissHUD?()
             clear(startsAtBoundary: false)
             draftInteraction?()
             return event
@@ -490,7 +491,8 @@ package final class InputBridge {
         let verticalArrow = code == 125 || code == 126
         // The session tap sees physical keys before the focused app interprets them through its input method.
         // Only HUD shortcuts may use this path while an input method owns text composition.
-        guard plainLayout || escape || optionNumber || (optionTab && tabShortcut) || (optionArrow && verticalArrow) else {
+        guard plainLayout || escape || undoChord || optionNumber
+                || (optionTab && tabShortcut) || (optionArrow && verticalArrow) else {
             clear(startsAtBoundary: false)
             return false
         }
@@ -499,7 +501,7 @@ package final class InputBridge {
         guard let target, !target.secureInput else { return false }
         if escape, !repeating, libraryVisible?() != true, dismissHUD?() == true { return true }
         guard target.acceptsPaste else { return false }
-        if undoChord, plainLayout {
+        if undoChord {
             if !repeating, hudVisibleForTarget(target), undoSuggestion?() == true {
                 swallowingUndoRepeat = true
             }

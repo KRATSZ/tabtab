@@ -282,3 +282,5 @@
 "Suggested phrases" = "推薦收藏";
 "Similarity %@" = "相似度 %@";
 "Used %@ times" = "計數 %@ 次";
+
+"Prompt Tab is paused. Resume it from the menu bar." = "Prompt Tab 已暫停。請在選單列恢復。";

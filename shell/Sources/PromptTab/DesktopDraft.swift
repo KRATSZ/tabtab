@@ -24,9 +24,10 @@ package enum DesktopDraft {
     package static func read<Element>(
         composer: Element, elementLimit: Int, hasTime: () -> Bool, isFocused: (Element) -> Bool,
         attribute: (Element, Attribute) -> String?, children: (Element, Int) -> [Element]?,
-        isPlaceholder: (Element) -> Bool = { _ in false }
+        isPlaceholder: (Element) -> Bool = { _ in false }, allowEditableGroup: Bool = false
     ) -> String? {
-        guard hasTime(), let role = attribute(composer, .role), ["AXTextArea", "AXTextField"].contains(role),
+        guard hasTime(), let role = attribute(composer, .role),
+            DesktopInputPolicy.textRoles.contains(role) || (allowEditableGroup && role == "AXGroup"),
             isFocused(composer), hasTime() else { return nil }
         let value = attribute(composer, .value) ?? ""
         let placeholder = attribute(composer, .placeholder)

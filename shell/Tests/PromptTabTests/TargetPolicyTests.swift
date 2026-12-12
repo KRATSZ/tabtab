@@ -5,6 +5,37 @@ import XCTest
 final class TargetPolicyTests: XCTestCase {
     private let policy = TargetPolicy(desktopBundles: TargetPolicy.desktopDefaults)
 
+    func testHarnessComposerFromLiveFocusSamples() {
+        // Empty and filled both exposed this chain. The description is reduced to its public marker.
+        let ancestors = ["JZLxKW_grow", "JZLxKW_card", "kiGsTW_composerSeat", "kiGsTW_scrollBody",
+                         "QwyHXq_layer", "kiGsTW_body", "kiGsTW_root", "PIRFFq_frame"].map {
+            DesktopFocus(role: "AXGroup", domClasses: [$0])
+        }
+        let capture = DesktopFocus(role: "AXTextArea", description: "发消息或创建任务", domClasses: ["JZLxKW_input"])
+        let bundle = TargetPolicy.deepSeekHarness
+        XCTAssertTrue(DesktopInputPolicy.accepts(bundle, chain: [capture] + ancestors))
+
+        // Renderer variants with the label missing or the editable node exposed as an AXGroup.
+        let unlabeled = DesktopFocus(role: "AXTextArea", domClasses: ["JZLxKW_input"])
+        let editableGroup = DesktopFocus(role: "AXGroup", domClasses: ["JZLxKW_input"], editableGroup: true)
+        XCTAssertTrue(DesktopInputPolicy.accepts(bundle, chain: [unlabeled] + ancestors))
+        XCTAssertTrue(DesktopInputPolicy.accepts(bundle, chain: [editableGroup] + ancestors))
+        XCTAssertFalse(DesktopInputPolicy.accepts(bundle, chain: [.init(role: "AXGroup")] + ancestors))
+        XCTAssertFalse(DesktopInputPolicy.accepts(bundle, chain: [.init(role: "AXWebArea")] + ancestors))
+
+        let containers = Array(repeating: DesktopFocus(role: "AXGroup"), count: 5)
+        let marker = DesktopFocus(role: "AXGroup", domIdentifier: "prompt-input")
+        XCTAssertTrue(DesktopInputPolicy.accepts(bundle, chain: [editableGroup] + containers + [marker]))
+        for blocked in [
+            DesktopFocus(role: "AXGroup", domClasses: ["Kjh-qa_searchInput"]),
+            DesktopFocus(role: "AXGroup", domIdentifier: "monaco-editor"),
+            DesktopFocus(role: "AXGroup", domClasses: ["xterm"]),
+            DesktopFocus(role: "AXTextField", subrole: "AXSecureTextField"),
+        ] {
+            XCTAssertFalse(DesktopInputPolicy.accepts(bundle, chain: [editableGroup, marker, blocked] + ancestors))
+        }
+    }
+
     func testDesktopWhitelistAndOverride() {
         XCTAssertEqual(policy.kind(bundle: "com.openai.codex", foregroundCommand: nil), .desktop)
         XCTAssertEqual(policy.kind(bundle: "com.todesktop.230313mzl4w4u92", foregroundCommand: nil), .desktop)

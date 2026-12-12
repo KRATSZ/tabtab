@@ -1,7 +1,58 @@
+import Foundation
 import PromptTab
 import XCTest
 
 final class SummonPresentationTests: XCTestCase {
+    func testVerificationChoicesDisappearDuringRefreshAndAfterAnswer() throws {
+        let wire = """
+            {"statusLine":"Ready","nextPrompts":[],"compactBrief":"","verificationMode":"unsure",
+             "verification":{"type":"verification","question":"Which output?","options":["One","Two"]}}
+            """
+        let brief = try JSONDecoder().decode(Brief.self, from: Data(wire.utf8))
+        var context = ContextPolling()
+        context.receive(brief)
+        XCTAssertEqual(context.verificationForPresentation(typing: false)?.options, ["One", "Two"])
+        XCTAssertNil(context.verificationForPresentation(typing: true))
+        context.requestFreshDraft("Reworded draft")
+        XCTAssertNil(context.verificationForPresentation(typing: false))
+        context.requestFreshDraft("Reworded draft", answer: "One")
+        XCTAssertNil(context.brief?.verification)
+    }
+
+    func testTransientPanelFocusKeepsTheOriginalSummon() {
+        let retry = SummonRetry(pid: 42, startedAt: 10)
+        let preserved = SummonForeground.pid(frontmost: 99, own: 99, previous: 42, overlayFocused: true)
+        XCTAssertEqual(preserved, 42)
+        XCTAssertEqual(retry.decision(frontmostPID: preserved, hasFocus: false, now: 10.3, overlayFocused: true), .retry)
+        XCTAssertEqual(retry.decision(frontmostPID: preserved, hasFocus: true, now: 10.6, overlayFocused: true), .reveal)
+        XCTAssertEqual(retry.decision(frontmostPID: preserved, hasFocus: false, now: 11, overlayFocused: true), .cancel)
+        XCTAssertEqual(SummonForeground.pid(frontmost: 99, own: 99, previous: 42, overlayFocused: false), 99)
+        XCTAssertEqual(SummonForeground.pid(frontmost: 77, own: 99, previous: 42, overlayFocused: true), 77)
+    }
+
+    func testRepeatedNoticeKeepsItsLifetimeAndFollowsTheWindowBottom() throws {
+        var lifetime = SummonNoticeLifetime()
+        XCTAssertTrue(lifetime.begin("focus"))
+        XCTAssertFalse(lifetime.begin("focus"))
+        XCTAssertTrue(lifetime.begin("paused"))
+        lifetime.end()
+        XCTAssertTrue(lifetime.begin("paused"))
+        let visible = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let window = CGRect(x: 100, y: 100, width: 900, height: 500)
+        let size = CGSize(width: 320, height: 60)
+        XCTAssertEqual(SummonNoticePlacement.origin(size: size, window: window, visible: visible), CGPoint(x: 390, y: 112))
+        XCTAssertEqual(SummonNoticePlacement.origin(size: size, window: window.offsetBy(dx: 50, dy: 50),
+                                                   visible: visible), CGPoint(x: 440, y: 162))
+        XCTAssertEqual(SummonNoticePlacement.origin(size: size, window: window.offsetBy(dx: -500, dy: -500),
+                                                   visible: visible), CGPoint(x: 12, y: 12))
+        let paused = "Prompt Tab is paused. Resume it from the menu bar."
+        XCTAssertEqual(SummonFailure.paused.messageKey, paused)
+        for language in ["en", "zh-Hans", "zh-Hant"] {
+            let strings = try AppText.strings(language: language)
+            XCTAssertTrue(strings[paused]?.isEmpty == false)
+        }
+    }
+
     func testFirstPressWaitsForFocusThatArrivesAfter300Milliseconds() {
         let retry = SummonRetry(pid: 42, startedAt: 10)
         for poll in 0...2 {

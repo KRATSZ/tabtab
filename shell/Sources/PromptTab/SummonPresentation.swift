@@ -60,10 +60,45 @@ package struct SummonRetry {
         deadline = startedAt + 0.9
     }
 
-    package func decision(frontmostPID: pid_t?, hasFocus: Bool, now: TimeInterval) -> Decision {
+    package func decision(
+        frontmostPID: pid_t?, hasFocus: Bool, now: TimeInterval, overlayFocused: Bool = false
+    ) -> Decision {
         guard frontmostPID == pid else { return .cancel }
         if hasFocus { return .reveal }
-        return now < deadline ? .retry : .timeout
+        if now < deadline { return .retry }
+        return overlayFocused ? .cancel : .timeout
+    }
+}
+
+package enum SummonForeground {
+    package static func pid(
+        frontmost: pid_t?, own: pid_t, previous: pid_t?, overlayFocused: Bool
+    ) -> pid_t? {
+        frontmost == own && overlayFocused ? previous : frontmost
+    }
+}
+
+package struct SummonNoticeLifetime {
+    private var message: String?
+
+    package init() {}
+
+    package mutating func begin(_ message: String) -> Bool {
+        guard message != self.message else { return false }
+        self.message = message
+        return true
+    }
+
+    package mutating func end() { message = nil }
+}
+
+package enum SummonNoticePlacement {
+    package static func origin(size: CGSize, window: CGRect?, visible: CGRect, inset: CGFloat = 12) -> CGPoint {
+        let x = (window?.midX ?? visible.midX) - size.width / 2
+        let y = (window?.minY ?? visible.minY) + inset
+        return CGPoint(
+            x: min(max(x, visible.minX + inset), visible.maxX - size.width - inset),
+            y: min(max(y, visible.minY + inset), visible.maxY - size.height - inset))
     }
 }
 

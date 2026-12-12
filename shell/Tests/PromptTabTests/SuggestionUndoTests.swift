@@ -4,6 +4,25 @@ import XCTest
 @testable import PromptTab
 
 final class SuggestionUndoTests: XCTestCase {
+    func testHarnessEmptyParagraphDoesNotShiftUndoRange() {
+        let zero = NSRange(location: 0, length: 0)
+        let end = NSRange(location: 1, length: 0)
+        let dsh = TargetPolicy.deepSeekHarness
+        XCTAssertEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: dsh, hasEmptyParagraph: true), "")
+        XCTAssertEqual(DraftSnapshot.editableText("\n", selection: end, bundle: dsh, hasEmptyParagraph: true), "\n")
+        XCTAssertEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: dsh, hasEmptyParagraph: false), "\n")
+        XCTAssertEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: TargetPolicy.codex,
+                                         hasEmptyParagraph: true), "\n")
+        XCTAssertEqual(DraftSnapshot.editableText("one\ntwo", selection: zero, bundle: dsh, hasEmptyParagraph: true), "one\ntwo")
+    }
+
+    func testUndoOfferExpiresEightSecondsAfterAdoption() {
+        XCTAssertFalse(SuggestionUndo.isRecent(offeredAt: 10, now: 9))
+        XCTAssertTrue(SuggestionUndo.isRecent(offeredAt: 10, now: 10))
+        XCTAssertTrue(SuggestionUndo.isRecent(offeredAt: 10, now: 17.99))
+        XCTAssertFalse(SuggestionUndo.isRecent(offeredAt: 10, now: 18))
+    }
+
     func testUndoMatchesOnlyExactPasteAndRestoresMiddleOfDraft() throws {
         let originalCaret = NSRange(location: 3, length: 0)
         let original = DraftSnapshot(text: "前😀後", selection: originalCaret)

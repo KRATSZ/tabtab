@@ -231,8 +231,11 @@ package final class ActiveTargetDetector {
     }
 
     func watchedApplication() -> NSRunningApplication? {
-        guard AXIsProcessTrusted(),
-            let app = NSWorkspace.shared.frontmostApplication,
+        watchedApplication(in: NSWorkspace.shared.frontmostApplication)
+    }
+
+    func watchedApplication(in candidate: NSRunningApplication?) -> NSRunningApplication? {
+        guard AXIsProcessTrusted(), let app = candidate,
             let bundle = app.bundleIdentifier,
             policy.desktopBundles.contains(bundle) || policy.enabledTerminalBundles.contains(bundle)
         else { return nil }
@@ -342,13 +345,16 @@ package final class ActiveTargetDetector {
     private struct DraftRead: @unchecked Sendable {
         let pid: pid_t
         let focus: AXUIElement
+        let allowEditableGroup: Bool
     }
 
     func readDraft(for target: ActiveTarget, completion: @escaping @MainActor (String?, TimeInterval) -> Void) {
         guard DesktopDraft.isTarget(target), let focus = target.focus
         else { completion(nil, ProcessInfo.processInfo.systemUptime); return }
         // Destination detection has already identified this element as a chat input.
-        let request = DraftRead(pid: target.pid, focus: focus)
+        let request = DraftRead(pid: target.pid, focus: focus,
+                                allowEditableGroup: target.appBundle == TargetPolicy.deepSeekHarness
+                                    || target.appBundle == TargetPolicy.devin)
         DispatchQueue.global(qos: .userInitiated).async {
             let sampledAt = ProcessInfo.processInfo.systemUptime
             let text = Self.readDraft(request, startedAt: sampledAt)
@@ -385,7 +391,7 @@ package final class ActiveTargetDetector {
             }, isPlaceholder: { element in
                 guard canRead() else { return false }
                 return DesktopDraft.hasPlaceholderClass(AXRead.attribute(element, "AXDOMClassList") ?? [])
-            })
+            }, allowEditableGroup: request.allowEditableGroup)
         // An AX error followed by an empty fallback is insufficient evidence of an empty composer.
         guard let text, !text.isEmpty || !valueReadFailed, isFocused(request.focus), canRead() else { return nil }
         return text
@@ -417,7 +423,6 @@ package final class ActiveTargetDetector {
         let focus: AXUIElement? = AXRead.attribute(root, kAXFocusedUIElementAttribute)
         if codex, let focus { AXUIElementSetMessagingTimeout(focus, 0.08) }
         let role: String? = focus.flatMap { AXRead.attribute($0, kAXRoleAttribute) }
-        let inputFrame = inputFrame(focus, role: role, within: frame)
         let secure = IsSecureEventInputEnabled() || isSecureFocus(focus, role: role)
         let title: String = AXRead.attribute(window, kAXTitleAttribute) ?? ""
         let document: String? = AXRead.attribute(window, kAXDocumentAttribute)
@@ -427,6 +432,7 @@ package final class ActiveTargetDetector {
             : desktopDestination(bundle: bundle, document: document, title: title,
                                  focus: focus, window: window, role: role, secure: secure)
         guard let destination else { return nil }
+        let inputFrame = inputFrame(focus, role: role, within: frame, acceptsPaste: destination.acceptsPaste)
         return ActiveTarget(
             pid: pid, window: window, focus: focus, repo: destination.repo, frame: frame,
             acceptsPaste: destination.acceptsPaste, secureInput: secure, terminalSession: destination.terminalSession,
@@ -434,8 +440,9 @@ package final class ActiveTargetDetector {
             sessionTitle: terminal ? nil : DesktopWorkspaces.sessionTitle(windowTitle: title, bundle: bundle))
     }
 
-    private func inputFrame(_ focus: AXUIElement?, role: String?, within window: CGRect) -> CGRect? {
-        guard let role, [kAXTextFieldRole, kAXTextAreaRole, kAXScrollAreaRole].contains(role),
+    private func inputFrame(_ focus: AXUIElement?, role: String?, within window: CGRect, acceptsPaste: Bool) -> CGRect? {
+        guard let role, [kAXTextFieldRole, kAXTextAreaRole, kAXScrollAreaRole].contains(role)
+                || (role == kAXGroupRole && acceptsPaste),
             let focus, let frame = elementFrame(focus),
             window.intersects(frame), frame.width >= 80, frame.height >= 12 else { return nil }
         return frame
@@ -648,19 +655,21 @@ package final class ActiveTargetDetector {
     }
 
     private func isAIInput(_ bundle: String, focus: AXUIElement?, role: String?, window: AXUIElement) -> Bool {
-        guard let focus, let role, [kAXTextFieldRole, kAXTextAreaRole].contains(role) else { return false }
         let strict = DesktopInputPolicy.requiresChatFocus(bundle)
         let codex = bundle == TargetPolicy.codex
+        guard let focus, let role, DesktopInputPolicy.textRoles.contains(role)
+                || (strict && !codex && role == kAXGroupRole) else { return false }
         var cursor: AXUIElement? = focus
-        var remaining = codex ? 12 : 8
+        var remaining = codex ? 12 : DesktopInputPolicy.composerAncestorLimit + 1
         let chain = AnySequence<DesktopFocus> {
             AnyIterator {
                 guard remaining > 0, let element = cursor, !CFEqual(element, window) else { return nil }
                 remaining -= 1
-                if codex { AXUIElementSetMessagingTimeout(element, 0.08) }
-                cursor = AXRead.attribute(element, kAXParentAttribute)
+                if strict { AXUIElementSetMessagingTimeout(element, 0.08) }
                 let isFocus = CFEqual(element, focus)
                 let elementRole: String? = isFocus ? role : (strict ? AXRead.attribute(element, kAXRoleAttribute) : nil)
+                if strict && !codex && elementRole == "AXWebArea" { return nil }
+                cursor = AXRead.attribute(element, kAXParentAttribute)
                 if codex {
                     return DesktopFocus(
                         role: elementRole, subrole: isFocus ? AXRead.attribute(element, kAXSubroleAttribute) : nil,
@@ -671,7 +680,11 @@ package final class ActiveTargetDetector {
                     identifier: AXRead.attribute(element, kAXIdentifierAttribute),
                     description: AXRead.attribute(element, kAXDescriptionAttribute),
                     placeholder: AXRead.attribute(element, kAXPlaceholderValueAttribute),
-                    title: AXRead.attribute(element, kAXTitleAttribute))
+                    title: AXRead.attribute(element, kAXTitleAttribute),
+                    domClasses: strict ? AXRead.attribute(element, "AXDOMClassList") ?? [] : [],
+                    domIdentifier: strict ? AXRead.attribute(element, "AXDOMIdentifier") : nil,
+                    editableGroup: isFocus && role == kAXGroupRole && (
+                        (AXRead.attribute(element, "AXEditable") as Bool?) == true || AXRead.selectedRange(element) != nil))
             }
         }
         return DesktopInputPolicy.accepts(bundle, chain: chain)

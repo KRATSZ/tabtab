@@ -570,6 +570,9 @@ final class GhostBarHUD {
     private var showsRecap: Bool { library == nil && continuation == nil }
 
     init() {
+        #if DEBUG
+        panel.title = "PromptTab HUD"
+        #endif
         panel.isMovable = false
         panel.isReleasedWhenClosed = false
         panel.acceptsMouseMovedEvents = true
@@ -843,10 +846,16 @@ final class SummonNotice: NSObject {
     private let label = NSTextField(wrappingLabelWithString: "")
     private let button = NSButton(title: "", target: nil, action: nil)
     private let dismissal = DeferredAction()
+    private var lifetime = SummonNoticeLifetime()
+    private var windowFrame: CGRect?
     private var action: (() -> Void)?
+    var isVisible: Bool { panel.isVisible }
 
     override init() {
         super.init()
+        #if DEBUG
+        panel.title = "PromptTab Summon Notice"
+        #endif
         label.font = .systemFont(ofSize: 14, weight: .medium)
         label.alignment = .center
         surface.addSubview(label)
@@ -862,8 +871,31 @@ final class SummonNotice: NSObject {
 
     func show(_ message: String, near window: CGRect?, buttonTitle: String? = nil, retain: Bool = false,
               action: (() -> Void)? = nil) {
+        self.action = action
+        panel.ignoresMouseEvents = action == nil
+        guard lifetime.begin(message) else {
+            move(near: window)
+            return
+        }
+        panel.cancelPress()
+        label.stringValue = message
+        button.title = buttonTitle ?? ""
+        button.isHidden = buttonTitle == nil
+        layout(near: window)
+        panel.orderFrontRegardless()
+        dismissal.cancel()
+        if !retain { dismissal.schedule(after: 2) { [weak self] in self?.hide() } }
+    }
+
+    func move(near window: CGRect?) {
+        guard isVisible, window != windowFrame else { return }
+        layout(near: window)
+    }
+
+    private func layout(near window: CGRect?) {
         let screens = NSScreen.screens
         guard let primary = screens.first else { return }
+        windowFrame = window
         let appWindow = window.map {
             CGRect(x: $0.minX, y: primary.frame.maxY - $0.maxY, width: $0.width, height: $0.height)
         }
@@ -871,34 +903,26 @@ final class SummonNotice: NSObject {
             ?? NSScreen.main ?? primary
         let visible = screen.visibleFrame
         let inset: CGFloat = 12
-        label.stringValue = message
-        button.title = buttonTitle ?? ""
-        button.isHidden = buttonTitle == nil
-        self.action = action
-        panel.ignoresMouseEvents = action == nil
-        panel.cancelPress()
         let maxWidth = min(420, visible.width - 4 * inset)
         let size = label.attributedStringValue.boundingRect(
             with: CGSize(width: maxWidth, height: .greatestFiniteMagnitude),
             options: [.usesLineFragmentOrigin, .usesFontLeading])
-        let buttonHeight: CGFloat = buttonTitle == nil ? 0 : 30
+        let buttonHeight: CGFloat = button.isHidden ? 0 : 30
         let width = max(ceil(size.width), button.isHidden ? 0 : min(maxWidth, button.intrinsicContentSize.width)) + 2 * inset
         let height = ceil(size.height) + buttonHeight + 2 * inset
-        let x = min(max((appWindow?.midX ?? visible.midX) - width / 2, visible.minX + inset),
-                    visible.maxX - width - inset)
-        let y = min(appWindow?.maxY ?? visible.maxY, visible.maxY) - height - inset
-        panel.setFrame(CGRect(x: x, y: max(y, visible.minY + inset), width: width, height: height), display: false)
+        let panelSize = CGSize(width: width, height: height)
+        let origin = SummonNoticePlacement.origin(size: panelSize, window: appWindow, visible: visible, inset: inset)
+        panel.setFrame(CGRect(origin: origin, size: panelSize), display: false)
         label.frame = CGRect(x: inset, y: inset + buttonHeight, width: width - 2 * inset, height: ceil(size.height))
         button.frame = CGRect(x: inset, y: inset - 2, width: width - 2 * inset, height: buttonHeight)
-        panel.orderFrontRegardless()
-        dismissal.cancel()
-        if !retain { dismissal.schedule(after: 2) { [weak self] in self?.hide() } }
     }
 
     @objc private func activate() { action?() }
 
     func hide() {
         dismissal.cancel()
+        lifetime.end()
+        windowFrame = nil
         action = nil
         panel.cancelPress()
         panel.orderOut(nil)
