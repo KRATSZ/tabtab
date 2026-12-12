@@ -1,5 +1,73 @@
 import Foundation
 
+package struct SummonSuggestions {
+    struct Row {
+        let prompt: String
+        let application: SuggestionApplication
+        let preview: HUDSuggestionText.Continuation?
+    }
+
+    private(set) var rows: [Row] = []
+    package var prompts: [String] { rows.map(\.prompt) }
+
+    package init() {}
+
+    package mutating func append(
+        _ incoming: [String], application: SuggestionApplication = SuggestionApplication(),
+        preview: HUDSuggestionText.Continuation? = nil
+    ) {
+        let count = min(3, incoming.count)
+        guard count > rows.count else { return }
+        var seen = Set(prompts)
+        let additions = incoming.prefix(3).filter { seen.insert($0).inserted }.prefix(count - rows.count)
+        rows.append(contentsOf: additions.map { Row(prompt: $0, application: application, preview: preview) })
+    }
+}
+
+package enum SummonFailure: Equatable {
+    case focusChat, permissions, paused, authorizationWindow, notReady
+
+    package static func authorization(frontmostBundle: String?, secureInput: Bool) -> Self? {
+        frontmostBundle == "com.apple.SecurityAgent" || secureInput ? .authorizationWindow : nil
+    }
+
+    package static func unavailableInput(paused: Bool, permissionsGranted: Bool, reloading: Bool) -> Self {
+        if paused { return .paused }
+        if !permissionsGranted { return .permissions }
+        return reloading ? .notReady : .focusChat
+    }
+
+    package var messageKey: String {
+        switch self {
+        case .focusChat: return "Click the chat input, then press Option + Space."
+        case .permissions: return "Turn on permissions in System Settings first."
+        case .paused: return "Prompt Tab is paused. Resume it from the menu bar."
+        case .authorizationWindow: return "A system authorization window is blocking the shortcut. Deal with the system pop-up first."
+        case .notReady: return "Suggestions aren’t ready yet. Press the shortcut again."
+        }
+    }
+}
+
+package enum SummonWatchdog {
+    package static let delay: TimeInterval = 1.5
+    package enum Reason: String, Equatable {
+        case hudHidden, panelHidden, frameOffscreen
+    }
+
+    package static func reason(
+        hudVisible: Bool, panelVisible: Bool, hudFrame: CGRect, screens: [CGRect]
+    ) -> Reason? {
+        guard hudVisible else { return .hudHidden }
+        guard panelVisible else { return .panelHidden }
+        guard screens.contains(where: { !$0.intersection(hudFrame).isEmpty }) else { return .frameOffscreen }
+        return nil
+    }
+
+    package static func notice(for reason: Reason?) -> SummonFailure? {
+        reason.map { _ in .notReady }
+    }
+}
+
 package struct WarmupGuide {
     private enum State { case first, showing, finished }
     private var state: State

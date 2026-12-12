@@ -41,6 +41,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var relaunch = false
     private var dismissedTarget: ActiveTarget?
     private let log = Logger(subsystem: "com.prompttab.app", category: "Engine")
+    private let summonLog = Logger(subsystem: "com.prompttab.app", category: "Summon")
+    private var summonLogUntil: TimeInterval = 0
+    private var lastSummonHUDState: String?
     private let permissions = InputPermissions()
     private var permissionStatus = InputPermissions.Status(accessibility: false, inputMonitoring: false)
     private var accessibilityRetry = AccessibilityRetry()
@@ -56,9 +59,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var summonRetry: SummonRetry?
     private var freshDraftRequestedAt: TimeInterval?
     private let summonWork = DeferredAction()
+    private let summonWatchdogWork = DeferredAction()
     private var triggerMode: HUDTriggerMode = .manual
     private var hudRevealed = false
-    private let flashWork = DeferredAction()
     private let injector = TextInjector()
     private struct UndoOffer {
         enum State { case ready(SuggestionUndo), selecting(SuggestionUndo) }
@@ -279,11 +282,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         timer?.invalidate()
         timer = nil
         engineReload.cancel()
-        flashWork.cancel()
         cancelUndoSelection()
         undoCheck.cancel()
         undoExpiry.cancel()
-        cancelSummon()
+        cancelSummonRetry()
+        summonWatchdogWork.cancel()
         accessibilityRetryWork.cancel()
         hideHUD()
         resetDraft()
@@ -320,11 +323,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                         if !self.accessibilityRetry.isChecking { self.summonNotice.hide() }
                         if let pending = self.undoOffer, pending.target.pid != app.processIdentifier {
                             self.finishUndo(Self.undoTargetChanged)
-                        }
-                        if self.summonRetry?.decision(
-                            frontmostPID: app.processIdentifier, hasFocus: false,
-                            now: ProcessInfo.processInfo.systemUptime) == .cancel {
-                            self.cancelSummon()
                         }
                         self.update(.activation)
                     case NSWorkspace.didLaunchApplicationNotification:
@@ -370,13 +368,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         (hud.isVisible || summonNotice.isVisible) && NSApp.keyWindow?.canBecomeKey != true
     }
 
-    private func foregroundApplication(_ frontmost: NSRunningApplication?) -> NSRunningApplication? {
+    private func foregroundApplication(_ frontmost: NSRunningApplication?, summoning: Bool = false) -> NSRunningApplication? {
         guard let frontmost else { return nil }
         let own = getpid()
         if frontmost.processIdentifier != own { previousForeground = frontmost }
         let previous = previousForeground.flatMap { $0.isTerminated ? nil : $0 }
+        let preserve = overlayCanPreserveForeground || (summoning && NSApp.keyWindow?.canBecomeKey != true)
         let pid = SummonForeground.pid(frontmost: frontmost.processIdentifier, own: own,
-                                       previous: previous?.processIdentifier, overlayFocused: overlayCanPreserveForeground)
+                                       previous: previous?.processIdentifier, overlayFocused: preserve)
         return pid == frontmost.processIdentifier ? frontmost : previous
     }
 
@@ -388,48 +387,64 @@ final class AppController: NSObject, NSApplicationDelegate {
         if !enabled {
             hudRevealed = false
             lastElectronCheck = -.infinity
-            cancelSummon()
         }
         input.setListening(enabled)
         updateStatusItem()
         let frontmost = NSWorkspace.shared.frontmostApplication
-        let foreground = foregroundApplication(frontmost)
+        let foreground = foregroundApplication(frontmost, summoning: reason == .summon || summonRetry != nil)
         let overlayFocused = frontmost?.processIdentifier == getpid() && foreground?.processIdentifier != getpid()
             && overlayCanPreserveForeground
-        if summonNotice.isVisible, !accessibilityRetry.isChecking, let foreground,
+        let secure = IsSecureEventInputEnabled()
+        let authorization = SummonFailure.authorization(frontmostBundle: foreground?.bundleIdentifier, secureInput: secure)
+        if summonNotice.isVisible, !accessibilityRetry.isChecking, authorization == nil, let foreground,
             let frame = detector.focusedWindowFrame(pid: foreground.processIdentifier) {
             summonNotice.move(near: frame)
         }
         let app = enabled ? detector.watchedApplication(in: foreground) : nil
         let reason = accessibilityRetry.takeRetry(for: app?.processIdentifier) ? .summon : reason
         let now = ProcessInfo.processInfo.systemUptime
-        if enabled { prepareAccessibility(for: app, now: now, reason: reason) }
-        focusObserver.observe(pid: app?.processIdentifier)
-        if reason == .summon { beginSummon(in: app, now: now) }
-
-        let current = detector.current(in: app)
+        if reason == .summon { beginSummon(in: app, now: now, secure: secure) }
+        let tracingSummon = reason == .summon || summonRetry != nil
+        let canDetect = enabled && (!tracingSummon || authorization == nil)
+        if canDetect { prepareAccessibility(for: app, now: now, reason: reason) }
+        focusObserver.observe(pid: canDetect ? app?.processIdentifier : nil)
+        var secureFocus = false
+        let current = canDetect ? detector.current(in: app, tracingSummon: tracingSummon) { secureFocus = true } : nil
+        if tracingSummon {
+            summonLog.notice("target reason=\(String(describing: reason), privacy: .public) bundle=\(foreground?.bundleIdentifier ?? "-", privacy: .public) pid=\(foreground?.processIdentifier ?? 0) watched=\(app != nil) currentNil=\(current == nil) acceptsPaste=\(current?.acceptsPaste == true) enabled=\(enabled) overlayFocused=\(overlayFocused) windowFrame=\(String(describing: current?.frame), privacy: .public)")
+        }
+        if tracingSummon {
+            let failure = authorization ?? SummonFailure.authorization(frontmostBundle: nil, secureInput: secureFocus)
+            if failure != nil || !enabled {
+                cancelSummonRetry()
+                updateTarget(nil, reason: .summon, failure: failure)
+                return
+            }
+        }
         if let retry = summonRetry {
             let foregroundPID = foreground?.processIdentifier
-            switch retry.decision(
+            let decision = retry.decision(
                 frontmostPID: foregroundPID, hasFocus: current?.pid == foregroundPID && current?.acceptsPaste == true,
                 now: ProcessInfo.processInfo.systemUptime, overlayFocused: overlayFocused)
-            {
+            summonLog.notice("retry decision=\(String(describing: decision), privacy: .public) pid=\(foregroundPID ?? 0)")
+            switch decision {
             case .retry:
                 scheduleSummonRetry(until: retry.deadline)
                 return
             case .reveal, .timeout:
-                cancelSummon()
+                cancelSummonRetry()
                 updateTarget(current, reason: .summon)
                 return
             case .cancel:
-                cancelSummon()
+                cancelSummonRetry()
                 if !overlayFocused {
                     updateTarget(foregroundPID == app?.processIdentifier ? current : nil, reason: .activation)
                 }
+                showSummonFailure(foreground: foreground)
                 return
             }
         }
-        if enabled && overlayFocused && current == nil { return }
+        if reason != .summon && enabled && overlayFocused && current == nil { return }
         updateTarget(current, reason: reason)
     }
 
@@ -448,31 +463,41 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func beginSummon(in app: NSRunningApplication?, now: TimeInterval) {
-        guard let app, !IsSecureEventInputEnabled() else { cancelSummon(); return }
-        cancelSummon()
+    private func beginSummon(in app: NSRunningApplication?, now: TimeInterval, secure: Bool) {
+        summonLogUntil = now + 15
+        lastSummonHUDState = nil
+        summonLog.notice("begin bundle=\(app?.bundleIdentifier ?? "-", privacy: .public) pid=\(app?.processIdentifier ?? 0) secureInput=\(secure)")
+        cancelSummonRetry()
+        summonWatchdogWork.cancel()
+        guard let app, !secure else { return }
         summonRetry = SummonRetry(pid: app.processIdentifier, startedAt: now)
     }
 
     private func scheduleSummonRetry(until deadline: TimeInterval) {
-        guard !summonWork.isScheduled else { return }
+        guard !summonWork.isScheduled else {
+            summonLog.notice("retry already scheduled")
+            return
+        }
         let delay = min(SummonRetry.interval, max(0, deadline - ProcessInfo.processInfo.systemUptime))
+        summonLog.notice("retry scheduled delay=\(delay)")
         summonWork.schedule(after: delay) { [weak self] in self?.update(.summonRetry) }
     }
 
-    private func cancelSummon() {
+    private func cancelSummonRetry() {
         summonRetry = nil
         summonWork.cancel()
     }
 
-    private func updateTarget(_ current: ActiveTarget?, reason: UpdateReason) {
+    private func updateTarget(_ current: ActiveTarget?, reason: UpdateReason, failure: SummonFailure? = nil) {
         let sessionChanged = SessionSwitch.isSwitch(from: target, to: current)
         let destinationChanged = target.map { current?.sameDestination(as: $0) != true } ?? (current != nil)
         let presentation = SummonPresentation(
             explicit: reason == .summon, acceptsPaste: current?.acceptsPaste == true, wasRevealed: hudRevealed,
             hasTarget: current != nil, sessionChanged: sessionChanged, destinationChanged: destinationChanged,
             hadTarget: target != nil)
-        hudRevealed = presentation.revealed
+        if reason == .summon {
+            summonLog.notice("presentation revealed=\(presentation.revealed) clearDismissal=\(presentation.clearDismissal) hideForSwitch=\(presentation.hideForSwitch) showFailure=\(presentation.showFailure) sessionChanged=\(sessionChanged) destinationChanged=\(destinationChanged)")
+        }
         if let current { settings?.record(current) }
         if presentation.clearDismissal {
             dismissedTarget = nil
@@ -498,13 +523,20 @@ final class AppController: NSObject, NSApplicationDelegate {
             processObserver?.cancel()
             processObserver = current?.terminalSession.map(makeProcessObserver)
         }
+        hudRevealed = presentation.revealed
+        if reason == .summon || destinationChanged || sessionChanged {
+            hud.resetSummon(active: reason == .summon && presentation.revealed)
+        }
         target = current
         focusObserver.observeDraft(current.flatMap { DesktopDraft.isTarget($0) ? $0.focus : nil })
         input.updateTarget(current)
-        if current?.acceptsPaste == true && !accessibilityRetry.isChecking { summonNotice.hide() }
         if reason == .summon {
-            if presentation.showFailure { showSummonFailure() }
-            else { summonNotice.hide() }
+            if presentation.showFailure {
+                showSummonFailure(failure, foreground: foregroundApplication(NSWorkspace.shared.frontmostApplication, summoning: true))
+            } else if let current {
+                summonNotice.hide()
+                startSummonWatchdog(near: current.frame)
+            }
         }
         render()
         if reason == .summon, let current, DesktopDraft.isTarget(current) {
@@ -723,12 +755,18 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func render() {
+        var outcome = "no target or dismissed"
+        defer {
+            if summonWatchdogWork.isScheduled, hud.summonVisibilityIssue == nil { summonWatchdogWork.cancel() }
+            traceSummonHUD(outcome)
+        }
         guard !terminating, let target, dismissedTarget?.sameSwitch(as: target) != true else {
             hideHUD()
             return
         }
         let library = input.libraryList(for: target)
         guard triggerMode == .automatic || hudRevealed || library != nil || undoOffer != nil else {
+            outcome = "manual HUD not revealed"
             hideHUD()
             return
         }
@@ -740,6 +778,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             ? HUDChoices(title: text(IntentCopy.starterTitle), options: IntentCopy.starters.map { text($0) })
             : verification.map { HUDChoices(title: $0.question, options: $0.options,
                 accessibilityTitle: text(IntentCopy.verify) + ". " + $0.question) }
+        outcome = "show requested"
         hud.show(
             context.presenting(draft: draft.latest), continuation: input.continuation(for: target), library: library, on: target.frame,
             anchor: target.inputFrame, pasteEnabled: target.acceptsPaste,
@@ -750,14 +789,24 @@ final class AppController: NSObject, NSApplicationDelegate {
             appending: context.applyMode == .continue,
             draftPreview: context.applyMode == .continue
                 ? draft.latest.flatMap { HUDSuggestionText.Continuation(draft: $0) } : nil,
-            updating: (draft.isTyping || context.updating) && !engineFailed, choices: choices)
+            updating: (draft.isTyping || context.updating) && !engineFailed, choices: choices,
+            application: context.suggestionApplication)
         if hud.isVisible && library == nil && target.acceptsPaste && (!canWarmUp || draft.latest != nil)
-            && warmup.presented(cards: offersWarmup) {
+            && warmup.presented(cards: offersWarmup && hud.hasChoices) {
             UserDefaults.standard.set(true, forKey: Self.warmupPreference)
         }
-        let prompts = hud.suggestionCount > 0 ? context.brief?.nextPrompts ?? [] : []
-        let feedback = suggestionFeedback.show(prompts, at: ProcessInfo.processInfo.systemUptime)
+        let feedback = suggestionFeedback.show(Array(hud.visiblePrompts), at: ProcessInfo.processInfo.systemUptime)
         recordSuggestion(feedback, repo: target.repo)
+    }
+
+    private func traceSummonHUD(_ outcome: String) {
+        guard ProcessInfo.processInfo.systemUptime < summonLogUntil else { return }
+        let state = "render=\(outcome) bundle=\(target?.appBundle ?? "-") pid=\(target?.pid ?? 0) "
+            + "hudVisible=\(hud.isVisible) suggestionCount=\(hud.suggestionCount) noticeVisible=\(summonNotice.isVisible) "
+            + hud.windowDiagnostics
+        guard state != lastSummonHUDState else { return }
+        lastSummonHUDState = state
+        summonLog.notice("\(state, privacy: .public)")
     }
 
     private func selectChoice(_ index: Int) {
@@ -821,6 +870,8 @@ final class AppController: NSObject, NSApplicationDelegate {
         recordSuggestion(feedback, repo: target.repo)
         dismissedTarget = target
         hudRevealed = false
+        hud.resetSummon()
+        summonWatchdogWork.cancel()
         cancelUndoSelection()
         undoExpiry.cancel()
         undoOffer = nil
@@ -841,8 +892,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             return true
         }
         guard let before = DraftSnapshot(target: fresh) else { return false }
-        if context.applyMode == .replace || (context.applyMode == .continue
-            && !context.canApplyContinuation(to: DesktopDraft.boundedText(before.text), sampledDraft: draft.latest)) {
+        let application = hud.application(at: index) ?? context.suggestionApplication
+        if application.mode == .replace || (application.mode == .continue
+            && !application.canApplyContinuation(to: DesktopDraft.boundedText(before.text), sampledDraft: draft.latest)) {
             refreshDraftAfterDisplay()
             return true
         }
@@ -1118,30 +1170,41 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     @objc private func summonHUD() {
         guard !terminating else { return }
+        let app = NSWorkspace.shared.frontmostApplication
+        summonLog.notice("requested frontmostBundle=\(app?.bundleIdentifier ?? "-", privacy: .public) pid=\(app?.processIdentifier ?? 0)")
         dismissedTarget = nil
         update(.summon)
     }
 
-    private func showSummonFailure() {
-        let app = foregroundApplication(NSWorkspace.shared.frontmostApplication)
-        let feedback: SummonFailure = paused ? .paused : detector.summonFailure(
-            bundle: app?.bundleIdentifier, permissionsGranted: permissionStatus.allGranted,
-            canGuide: !paused && !reloading && !IsSecureEventInputEnabled())
-        if accessibilityRetry.isChecking { return }
+    private func showSummonFailure(_ failure: SummonFailure? = nil, foreground app: NSRunningApplication?) {
+        let feedback = failure ?? SummonFailure.unavailableInput(
+            paused: paused, permissionsGranted: permissionStatus.allGranted, reloading: reloading)
+        summonLog.notice("failure decision=\(String(describing: feedback), privacy: .public) accessibilityChecking=\(self.accessibilityRetry.isChecking)")
+        if feedback == .authorizationWindow {
+            summonNotice.show(text(feedback.messageKey), near: nil)
+            return
+        }
+        let frame = app.flatMap { detector.focusedWindowFrame(pid: $0.processIdentifier) }
+        if accessibilityRetry.isChecking {
+            summonNotice.show(text(IntentCopy.waitingForAccessibility), near: frame, retain: true)
+            return
+        }
         if feedback == .permissions && !permissionStatus.accessibility {
-            let frame = app.flatMap { detector.focusedWindowFrame(pid: $0.processIdentifier) }
             summonNotice.show(text(IntentCopy.accessibility), near: frame,
                 buttonTitle: text(IntentCopy.openAccessibility), retain: true) { [weak self] in
                 self?.openAccessibilitySettings(for: app?.processIdentifier, near: frame)
             }
             return
         }
-        if let key = feedback.messageKey {
-            let frame = app.flatMap { detector.focusedWindowFrame(pid: $0.processIdentifier) }
-            summonNotice.show(text(key), near: frame)
-        } else {
-            summonNotice.hide()
-            flashStatusItem()
+        summonNotice.show(text(feedback.messageKey), near: frame)
+    }
+
+    private func startSummonWatchdog(near frame: CGRect) {
+        summonWatchdogWork.schedule(after: SummonWatchdog.delay) { [weak self] in
+            guard let self, let reason = self.hud.summonVisibilityIssue,
+                let feedback = SummonWatchdog.notice(for: reason) else { return }
+            self.summonLog.notice("watchdog=fired reason=\(reason.rawValue, privacy: .public) \(self.hud.windowDiagnostics, privacy: .public)")
+            self.summonNotice.show(self.text(feedback.messageKey), near: self.target?.frame ?? frame)
         }
     }
 
@@ -1171,15 +1234,6 @@ final class AppController: NSObject, NSApplicationDelegate {
                 self.settings?.updatePermissions(self.permissionStatus)
                 self.scheduleAccessibilityRetry()
             }
-        }
-    }
-
-    private func flashStatusItem() {
-        guard let button = statusItem?.button else { return }
-        button.image = NSImage(systemSymbolName: "text.bubble.fill", accessibilityDescription: "Prompt Tab")
-        flashWork.schedule(after: 0.6) { [weak self] in
-            self?.statusSymbol = nil
-            self?.updateStatusItem()
         }
     }
 

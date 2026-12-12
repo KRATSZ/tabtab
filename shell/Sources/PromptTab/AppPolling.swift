@@ -128,11 +128,8 @@ package struct ContextPolling {
         return brief.verification
     }
 
-    func canApplyContinuation(to text: String, sampledDraft: String?) -> Bool {
-        guard let generatedFrom else { return false }
-        if generatedFrom.utf16.elementsEqual(text.utf16) { return true }
-        return sampledDraft?.utf16.elementsEqual(text.utf16) == true
-            && !DesktopDraft.hasSignificantChange(from: generatedFrom, to: text)
+    var suggestionApplication: SuggestionApplication {
+        SuggestionApplication(mode: applyMode, generatedFrom: generatedFrom)
     }
 
     package mutating func requestFreshDraft(_ text: String?, answer: String? = nil) {

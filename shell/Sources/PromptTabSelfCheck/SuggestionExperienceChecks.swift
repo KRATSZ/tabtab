@@ -14,7 +14,8 @@ struct SuggestionExperienceChecks {
             GuideCopy.title, ShortcutMode.coexist.labelKey, ShortcutMode.exclusive.labelKey,
             "Retry Suggestions", "Getting suggestions ready…",
             "With suggestions open, these keys are reserved. This switch controls whether they add a suggestion.",
-            try unwrap(SummonFailure.focusChat.messageKey), try unwrap(SummonFailure.permissions.messageKey),
+            SummonFailure.focusChat.messageKey, SummonFailure.permissions.messageKey,
+            SummonFailure.authorizationWindow.messageKey, SummonFailure.notReady.messageKey,
         ])
         for language in ["en", "zh-Hans", "zh-Hant"] {
             let strings = try AppText.strings(language: language)
@@ -29,16 +30,9 @@ struct SuggestionExperienceChecks {
         }
     }
 
-    func testSummonFailureGuidesSupportedChatAndMissingPermissions() {
-        let policy = TargetPolicy(desktopBundles: TargetPolicy.desktopDefaults.union(["fixture.chat"]))
-        for bundle in [TargetPolicy.codex, TargetPolicy.deepSeekHarness, TargetPolicy.devin, "fixture.chat"] {
-            checkEqual(policy.summonFailure(bundle: bundle, permissionsGranted: true, canGuide: true), .focusChat)
-        }
-        for bundle in [nil, "com.apple.TextEdit", "com.apple.Terminal"] {
-            checkEqual(policy.summonFailure(bundle: bundle, permissionsGranted: true, canGuide: true), .icon)
-        }
-        checkEqual(policy.summonFailure(bundle: TargetPolicy.codex, permissionsGranted: true, canGuide: false), .icon)
-        checkEqual(policy.summonFailure(bundle: TargetPolicy.codex, permissionsGranted: false, canGuide: false), .permissions)
-        checkEqual(policy.summonFailure(bundle: "com.apple.TextEdit", permissionsGranted: false, canGuide: false), .permissions)
+    func testSummonFailureGuidesPausedMissingPermissionsAndReloading() {
+        checkEqual(SummonFailure.unavailableInput(paused: true, permissionsGranted: true, reloading: false), .paused)
+        checkEqual(SummonFailure.unavailableInput(paused: false, permissionsGranted: false, reloading: false), .permissions)
+        checkEqual(SummonFailure.unavailableInput(paused: false, permissionsGranted: true, reloading: true), .notReady)
     }
 }

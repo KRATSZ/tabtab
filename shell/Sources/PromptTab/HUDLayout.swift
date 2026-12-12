@@ -3,12 +3,16 @@ import Foundation
 package struct HUDSuggestionContent: Equatable {
     let statusLine: String
     let nextPrompts: [String]
-    let draftPreview: HUDSuggestionText.Continuation?
+    let draftPreviews: [HUDSuggestionText.Continuation?]
 
     package init(_ brief: Brief, draftPreview: HUDSuggestionText.Continuation? = nil) {
+        self.init(brief, draftPreviews: Array(repeating: draftPreview, count: brief.nextPrompts.count))
+    }
+
+    init(_ brief: Brief, draftPreviews: [HUDSuggestionText.Continuation?]) {
         statusLine = brief.statusLine
         nextPrompts = brief.nextPrompts
-        self.draftPreview = draftPreview
+        self.draftPreviews = draftPreviews
     }
 }
 

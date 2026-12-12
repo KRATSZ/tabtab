@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import Carbon
 import ProcessProbe
+import os
 
 package enum RepositorySource: String, Codable {
     case terminal, window, session, sessionUnlocated
@@ -179,6 +180,7 @@ package enum SessionSwitch {
 
 @MainActor
 package final class ActiveTargetDetector {
+    private let summonLog = Logger(subsystem: "com.prompttab.app", category: "Summon")
     private var policy: TargetPolicy
     private var configuredRepos: [String]
     private let defaults: UserDefaults
@@ -218,10 +220,6 @@ package final class ActiveTargetDetector {
     func configure(_ config: ShellConfig) {
         policy = Self.policy(config)
         configuredRepos = config.repositories ?? []
-    }
-
-    func summonFailure(bundle: String?, permissionsGranted: Bool, canGuide: Bool) -> SummonFailure {
-        policy.summonFailure(bundle: bundle, permissionsGranted: permissionsGranted, canGuide: canGuide)
     }
 
     func focusedWindowFrame(pid: pid_t) -> CGRect? {
@@ -401,9 +399,9 @@ package final class ActiveTargetDetector {
         current(in: watchedApplication())
     }
 
-    func current(in app: NSRunningApplication?) -> ActiveTarget? {
+    func current(in app: NSRunningApplication?, tracingSummon: Bool = false, onSecureFocus: () -> Void = {}) -> ActiveTarget? {
         guard let app, let bundle = app.bundleIdentifier else { return nil }
-        return current(in: app, bundle: bundle)
+        return current(in: app, bundle: bundle, tracingSummon: tracingSummon, onSecureFocus: onSecureFocus)
     }
 
     private struct Destination {
@@ -413,24 +411,38 @@ package final class ActiveTargetDetector {
         var terminalSession: TTYSession?
     }
 
-    private func current(in app: NSRunningApplication, bundle: String) -> ActiveTarget? {
+    private func current(
+        in app: NSRunningApplication, bundle: String, tracingSummon: Bool, onSecureFocus: () -> Void
+    ) -> ActiveTarget? {
         let pid = app.processIdentifier
         let root = AXRead.application(pid)
         let codex = bundle == TargetPolicy.codex
-        guard let window: AXUIElement = AXRead.attribute(root, kAXFocusedWindowAttribute) else { return nil }
+        guard let window: AXUIElement = AXRead.attribute(root, kAXFocusedWindowAttribute) else {
+            if tracingSummon { summonLog.notice("AX no focused window bundle=\(bundle, privacy: .public) pid=\(pid)") }
+            return nil
+        }
         if codex { AXUIElementSetMessagingTimeout(window, 0.08) }
-        guard let frame = elementFrame(window) else { return nil }
+        guard let frame = elementFrame(window) else {
+            if tracingSummon { summonLog.notice("AX no window frame bundle=\(bundle, privacy: .public) pid=\(pid)") }
+            return nil
+        }
         let focus: AXUIElement? = AXRead.attribute(root, kAXFocusedUIElementAttribute)
         if codex, let focus { AXUIElementSetMessagingTimeout(focus, 0.08) }
         let role: String? = focus.flatMap { AXRead.attribute($0, kAXRoleAttribute) }
-        let secure = IsSecureEventInputEnabled() || isSecureFocus(focus, role: role)
+        let secureFocus = IsSecureEventInputEnabled() ? true : isSecureFocus(focus, role: role)
+        if secureFocus == true { onSecureFocus() }
+        // Missing AX information still prevents insertion, but does not establish secure input.
+        let secure = secureFocus != false
         let title: String = AXRead.attribute(window, kAXTitleAttribute) ?? ""
         let document: String? = AXRead.attribute(window, kAXDocumentAttribute)
         let terminal = TargetPolicy.terminalBundles.contains(bundle)
         let destination = terminal
             ? terminalDestination(pid: pid, bundle: bundle, root: root, focus: focus, window: window, role: role, secure: secure)
             : desktopDestination(bundle: bundle, document: document, title: title,
-                                 focus: focus, window: window, role: role, secure: secure)
+                                 focus: focus, window: window, role: role, secure: secure, tracingSummon: tracingSummon)
+        if tracingSummon {
+            summonLog.notice("AX bundle=\(bundle, privacy: .public) pid=\(pid) focusNil=\(focus == nil) role=\(role ?? "-", privacy: .public) secure=\(secure) destinationNil=\(destination == nil) acceptsPaste=\(destination?.acceptsPaste == true) windowFrame=\(NSStringFromRect(frame), privacy: .public)")
+        }
         guard let destination else { return nil }
         let inputFrame = inputFrame(focus, role: role, within: frame, acceptsPaste: destination.acceptsPaste)
         return ActiveTarget(
@@ -450,15 +462,18 @@ package final class ActiveTargetDetector {
 
     private func desktopDestination(
         bundle: String, document: String?, title: String, focus: AXUIElement?, window: AXUIElement,
-        role: String?, secure: Bool
+        role: String?, secure: Bool, tracingSummon: Bool
     ) -> Destination? {
         let chatOnly = DesktopInputPolicy.requiresChatFocus(bundle)
-        guard policy.kind(bundle: bundle, foregroundCommand: nil) == .desktop,
-            !chatOnly || (!secure && isAIInput(bundle, focus: focus, role: role, window: window)),
+        guard policy.kind(bundle: bundle, foregroundCommand: nil) == .desktop else { return nil }
+        let acceptsPaste = !secure && isAIInput(bundle, focus: focus, role: role, window: window)
+        if tracingSummon {
+            summonLog.notice("AX composer bundle=\(bundle, privacy: .public) chatOnly=\(chatOnly) accepted=\(acceptsPaste)")
+        }
+        guard !chatOnly || acceptsPaste,
             let (repo, source) = desktopRepo(document: document, title: title, bundle: bundle)
         else { return nil }
         if !chatOnly { remember(repo, for: bundle) }
-        let acceptsPaste = !secure && (chatOnly || isAIInput(bundle, focus: focus, role: role, window: window))
         return Destination(repo: repo, source: source, acceptsPaste: acceptsPaste)
     }
 
@@ -641,16 +656,15 @@ package final class ActiveTargetDetector {
         defaults.set(updated, forKey: "PromptTab.recent." + key)
     }
 
-    private func isSecureFocus(_ focus: AXUIElement?, role: String?) -> Bool {
-        guard let focus, let role else { return true }
+    private func isSecureFocus(_ focus: AXUIElement?, role: String?) -> Bool? {
+        guard let focus, let role else { return nil }
         if role == kAXSecureTextFieldSubrole { return true }
         let (status, value) = AXRead.read(focus, kAXSubroleAttribute)
         switch status {
         case .success:
-            guard let subrole = value as? String else { return true }
-            return subrole == kAXSecureTextFieldSubrole
+            return (value as? String).map { $0 == kAXSecureTextFieldSubrole }
         case .attributeUnsupported, .noValue: return false
-        default: return true
+        default: return nil
         }
     }
 

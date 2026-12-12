@@ -209,8 +209,10 @@
 "Run the export tests and summarize the results (paste failures verbatim)." = "執行匯出測試並摘要結果（失敗訊息原樣貼出）";
 "Draft a short release note for this change (three sentences at most)." = "起草簡短的發行說明（最多三句話）";
 
-"Getting suggestions ready…" = "建議還在準備，稍等一下";
-"Click the chat input, then press Option + Space." = "先點一下聊天輸入框，再按 Option＋空白鍵";
+"Getting suggestions ready…" = "正在想…";
+"Click the chat input, then press Option + Space." = "先點一下聊天輸入框，再按 Option + 空白鍵";
+"A system authorization window is blocking the shortcut. Deal with the system pop-up first." = "系統授權視窗正在擋住按鍵，請先處理螢幕上的系統彈窗";
+"Suggestions aren’t ready yet. Press the shortcut again." = "建議還沒準備好，請再按一次";
 "Turn on permissions in System Settings first." = "需要先在系統設定裡開啟權限";
 "Starting…" = "正在啟動…";
 "Suggestions are on" = "建議已開啟";

@@ -211,6 +211,8 @@
 
 "Getting suggestions ready…" = "Getting suggestions ready…";
 "Click the chat input, then press Option + Space." = "Click the chat input, then press Option + Space.";
+"A system authorization window is blocking the shortcut. Deal with the system pop-up first." = "A system authorization window is blocking the shortcut. Deal with the system pop-up first.";
+"Suggestions aren’t ready yet. Press the shortcut again." = "Suggestions aren’t ready yet. Press the shortcut again.";
 "Turn on permissions in System Settings first." = "Turn on permissions in System Settings first.";
 "Starting…" = "Starting…";
 "Suggestions are on" = "Suggestions are on";

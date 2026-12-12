@@ -2,6 +2,65 @@ import Foundation
 import PromptTab
 
 struct SummonPresentationChecks {
+    func testSummonOnlyAppendsSuggestionRows() {
+        var suggestions = SummonSuggestions()
+        let first = ["First", "Second", "Third"]
+        let incoming = [first, ["Streamed"], ["Streamed", "Another", "Final"], []]
+        for frame in incoming {
+            suggestions.append(frame)
+            checkEqual(suggestions.prompts, first)
+        }
+
+        suggestions = SummonSuggestions()
+        suggestions.append(["Early"])
+        checkEqual(suggestions.prompts, ["Early"])
+        suggestions.append(["Reworded"])
+        checkEqual(suggestions.prompts, ["Early"])
+        suggestions.append(["Early", "Second", "Third"])
+        checkEqual(suggestions.prompts, ["Early", "Second", "Third"])
+    }
+
+    func testSummonShowsAuthorizationNoticeForSecurityAgentOrSecureInput() {
+        let systemWindow = SummonFailure.authorization(frontmostBundle: "com.apple.SecurityAgent", secureInput: false)
+        let secureInput = SummonFailure.authorization(frontmostBundle: TargetPolicy.deepSeekHarness, secureInput: true)
+        checkEqual(systemWindow, .authorizationWindow)
+        checkEqual(secureInput, .authorizationWindow)
+        checkNil(SummonFailure.authorization(frontmostBundle: TargetPolicy.deepSeekHarness, secureInput: false))
+        checkEqual(AppText(language: "zh-Hans")(SummonFailure.authorizationWindow.messageKey),
+                    "系统授权窗口正在挡住按键，请先处理屏幕上的系统弹窗")
+    }
+
+    func testSummonShowsFocusNoticeWhenNoInputIsAvailable() {
+        let presentation = SummonPresentation(
+            explicit: true, acceptsPaste: false, wasRevealed: false, hasTarget: false,
+            sessionChanged: false, destinationChanged: false, hadTarget: false)
+        checkTrue(presentation.showFailure)
+        let failure = SummonFailure.unavailableInput(paused: false, permissionsGranted: true, reloading: false)
+        checkEqual(failure, .focusChat)
+        checkEqual(AppText(language: "zh-Hans")(failure.messageKey), "先点一下聊天输入框，再按 Option + 空格")
+    }
+
+    func testSummonWatchdogReportsEveryInvisibleHUDAtOneAndAHalfSeconds() {
+        let screens = [CGRect(x: 0, y: 0, width: 1200, height: 800), CGRect(x: -800, y: 0, width: 800, height: 600)]
+        let secondaryFrame = CGRect(x: -700, y: 120, width: 600, height: 300)
+        checkEqual(SummonWatchdog.delay, 1.5)
+        let cases: [(Bool, Bool, CGRect, SummonWatchdog.Reason)] = [
+            (false, true, secondaryFrame, .hudHidden),
+            (true, false, secondaryFrame, .panelHidden),
+            (true, true, secondaryFrame.offsetBy(dx: -1000, dy: 0), .frameOffscreen),
+            (true, true, .zero, .frameOffscreen),
+        ]
+        for (hudVisible, panelVisible, frame, expected) in cases {
+            let reason = SummonWatchdog.reason(
+                hudVisible: hudVisible, panelVisible: panelVisible, hudFrame: frame, screens: screens)
+            checkEqual(reason, expected)
+            checkEqual(SummonWatchdog.notice(for: reason), .notReady)
+        }
+        let visible = SummonWatchdog.reason(hudVisible: true, panelVisible: true, hudFrame: secondaryFrame, screens: screens)
+        checkNil(SummonWatchdog.notice(for: visible))
+        checkEqual(AppText(language: "zh-Hans")(SummonFailure.notReady.messageKey), "建议还没准备好，请再按一次")
+    }
+
     func testVerificationChoicesDisappearDuringRefreshAndAfterAnswer() throws {
         let wire = """
             {"statusLine":"Ready","nextPrompts":[],"compactBrief":"","verificationMode":"unsure",

@@ -209,8 +209,10 @@
 "Run the export tests and summarize the results (paste failures verbatim)." = "运行导出测试并总结结果（失败信息原样贴出）";
 "Draft a short release note for this change (three sentences at most)." = "起草一段简短的发布说明（最多三句话）";
 
-"Getting suggestions ready…" = "建议还在准备，稍等一下";
-"Click the chat input, then press Option + Space." = "先点一下聊天输入框，再按 Option＋空格";
+"Getting suggestions ready…" = "正在想…";
+"Click the chat input, then press Option + Space." = "先点一下聊天输入框，再按 Option + 空格";
+"A system authorization window is blocking the shortcut. Deal with the system pop-up first." = "系统授权窗口正在挡住按键，请先处理屏幕上的系统弹窗";
+"Suggestions aren’t ready yet. Press the shortcut again." = "建议还没准备好，请再按一次";
 "Turn on permissions in System Settings first." = "需要先在系统设置里打开权限";
 "Starting…" = "正在启动…";
 "Suggestions are on" = "建议已开启";

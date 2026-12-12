@@ -35,27 +35,6 @@ package struct TargetPolicy {
     package func acceptsForegroundGroup(bundle: String, commands: [String?]) -> Bool {
         !commands.isEmpty && commands.allSatisfy { kind(bundle: bundle, foregroundCommand: $0) == .terminal }
     }
-
-    package func summonFailure(bundle: String?, permissionsGranted: Bool, canGuide: Bool) -> SummonFailure {
-        guard permissionsGranted else { return .permissions }
-        guard canGuide, let bundle, kind(bundle: bundle, foregroundCommand: nil) == .desktop else {
-            return .icon
-        }
-        return .focusChat
-    }
-}
-
-package enum SummonFailure: Equatable {
-    case icon, focusChat, permissions, paused
-
-    package var messageKey: String? {
-        switch self {
-        case .icon: return nil
-        case .focusChat: return "Click the chat input, then press Option + Space."
-        case .permissions: return "Turn on permissions in System Settings first."
-        case .paused: return "Prompt Tab is paused. Resume it from the menu bar."
-        }
-    }
 }
 
 package struct DesktopFocus {

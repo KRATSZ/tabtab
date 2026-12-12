@@ -16,7 +16,8 @@ final class SuggestionExperienceTests: XCTestCase {
             GuideCopy.title, ShortcutMode.coexist.labelKey, ShortcutMode.exclusive.labelKey,
             "Retry Suggestions", "Getting suggestions ready…",
             "With suggestions open, these keys are reserved. This switch controls whether they add a suggestion.",
-            try XCTUnwrap(SummonFailure.focusChat.messageKey), try XCTUnwrap(SummonFailure.permissions.messageKey),
+            SummonFailure.focusChat.messageKey, SummonFailure.permissions.messageKey,
+            SummonFailure.authorizationWindow.messageKey, SummonFailure.notReady.messageKey,
         ])
         for language in ["en", "zh-Hans", "zh-Hant"] {
             let strings = try AppText.strings(language: language)
@@ -28,16 +29,9 @@ final class SuggestionExperienceTests: XCTestCase {
         }
     }
 
-    func testSummonFailureGuidesSupportedChatAndMissingPermissions() {
-        let policy = TargetPolicy(desktopBundles: TargetPolicy.desktopDefaults.union(["fixture.chat"]))
-        for bundle in [TargetPolicy.codex, TargetPolicy.deepSeekHarness, TargetPolicy.devin, "fixture.chat"] {
-            XCTAssertEqual(policy.summonFailure(bundle: bundle, permissionsGranted: true, canGuide: true), .focusChat)
-        }
-        for bundle in [nil, "com.apple.TextEdit", "com.apple.Terminal"] {
-            XCTAssertEqual(policy.summonFailure(bundle: bundle, permissionsGranted: true, canGuide: true), .icon)
-        }
-        XCTAssertEqual(policy.summonFailure(bundle: TargetPolicy.codex, permissionsGranted: true, canGuide: false), .icon)
-        XCTAssertEqual(policy.summonFailure(bundle: TargetPolicy.codex, permissionsGranted: false, canGuide: false), .permissions)
-        XCTAssertEqual(policy.summonFailure(bundle: "com.apple.TextEdit", permissionsGranted: false, canGuide: false), .permissions)
+    func testSummonFailureGuidesPausedMissingPermissionsAndReloading() {
+        XCTAssertEqual(SummonFailure.unavailableInput(paused: true, permissionsGranted: true, reloading: false), .paused)
+        XCTAssertEqual(SummonFailure.unavailableInput(paused: false, permissionsGranted: false, reloading: false), .permissions)
+        XCTAssertEqual(SummonFailure.unavailableInput(paused: false, permissionsGranted: true, reloading: true), .notReady)
     }
 }

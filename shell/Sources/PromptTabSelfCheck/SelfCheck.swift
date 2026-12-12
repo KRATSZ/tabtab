@@ -44,6 +44,14 @@ enum PromptTabSelfCheck {
             CodexComposerChecks().testEnhancedAccessibilityTracksLaunchResetExitAndRestore)
         run("TargetPolicyTests.testHarnessComposerFromLiveFocusSamples",
             TargetPolicyChecks().testHarnessComposerFromLiveFocusSamples)
+        run("SummonPresentationTests.testSummonOnlyAppendsSuggestionRows",
+            SummonPresentationChecks().testSummonOnlyAppendsSuggestionRows)
+        run("SummonPresentationTests.testSummonShowsAuthorizationNoticeForSecurityAgentOrSecureInput",
+            SummonPresentationChecks().testSummonShowsAuthorizationNoticeForSecurityAgentOrSecureInput)
+        run("SummonPresentationTests.testSummonShowsFocusNoticeWhenNoInputIsAvailable",
+            SummonPresentationChecks().testSummonShowsFocusNoticeWhenNoInputIsAvailable)
+        run("SummonPresentationTests.testSummonWatchdogReportsEveryInvisibleHUDAtOneAndAHalfSeconds",
+            SummonPresentationChecks().testSummonWatchdogReportsEveryInvisibleHUDAtOneAndAHalfSeconds)
         run("SummonPresentationTests.testVerificationChoicesDisappearDuringRefreshAndAfterAnswer",
             SummonPresentationChecks().testVerificationChoicesDisappearDuringRefreshAndAfterAnswer)
         run("SummonPresentationTests.testTransientPanelFocusKeepsTheOriginalSummon",
@@ -284,8 +292,8 @@ enum PromptTabSelfCheck {
             HUDAnchorChecks().testNarrowWindowKeepsTheInputClear)
         run("SuggestionExperienceTests.testGuideMenuAndSummonCopyExistsInThreeLanguages",
             SuggestionExperienceChecks().testGuideMenuAndSummonCopyExistsInThreeLanguages)
-        run("SuggestionExperienceTests.testSummonFailureGuidesSupportedChatAndMissingPermissions",
-            SuggestionExperienceChecks().testSummonFailureGuidesSupportedChatAndMissingPermissions)
+        run("SuggestionExperienceTests.testSummonFailureGuidesPausedMissingPermissionsAndReloading",
+            SuggestionExperienceChecks().testSummonFailureGuidesPausedMissingPermissionsAndReloading)
         run("LibraryTests.testTriggersOnlyAtStartOrAfterSpace", LibraryChecks().testTriggersOnlyAtStartOrAfterSpace)
         run(
             "LibraryTests.testListSwallowsNavigationOnlyWhenDisplayedAndRecordsDismissal",
