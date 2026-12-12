@@ -63,13 +63,15 @@ package struct SuggestionUndo {
     let expected: String
     package let range: NSRange
     let inserted: String
-    package init?(before: DraftSnapshot, inserted: String) {
+    let preservedSelection: NSRange?
+    package init?(before: DraftSnapshot, inserted: String, preserving selection: NSRange? = nil) {
         let caret = before.selection
         guard caret.length == 0, !inserted.isEmpty,
             let index = Self.graphemeRange(caret, in: before.text)?.lowerBound else { return nil }
         expected = String(before.text[..<index]) + inserted + before.text[index...]
         range = NSRange(location: caret.location, length: inserted.utf16.count)
         self.inserted = inserted
+        preservedSelection = selection
         // A deletion must never split a grapheme that now includes original draft text.
         guard Self.graphemeRange(range, in: expected) != nil else { return nil }
     }
@@ -85,7 +87,9 @@ package struct SuggestionUndo {
     var caretAfter: NSRange { NSRange(location: NSMaxRange(range), length: 0) }
 
     package func matches(_ draft: DraftSnapshot, selected: Bool = false) -> Bool {
-        draft.selection == (selected ? range : caretAfter) && draft.text.utf16.elementsEqual(expected.utf16)
+        let matchesSelection = selected ? draft.selection == range
+            : draft.selection == caretAfter || draft.selection == preservedSelection
+        return matchesSelection && draft.text.utf16.elementsEqual(expected.utf16)
     }
 
     package func isRestored(_ draft: DraftSnapshot) -> Bool {

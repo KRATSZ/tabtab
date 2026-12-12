@@ -1,5 +1,17 @@
 type Message = { role: string; content: string };
-export type Chat = { model: string; stream?: boolean; messages: Message[] };
+export type Chat = {
+  model: string;
+  stream?: boolean;
+  response_format?: { type: string };
+  messages: Message[];
+};
+
+function eventStream(...deltas: string[]) {
+  const events = deltas.map(content => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+  return new Response(events.join("") + "data: [DONE]\n\n", {
+    headers: { "Content-Type": "text/event-stream" },
+  });
+}
 
 export function startMock() {
   const requests: Chat[] = [];
@@ -25,7 +37,8 @@ export function startMock() {
         return Response.json({ choices: [{ message: { content: '{"ok":true}' } }] });
       }
       const input = payload.messages[1].content;
-      const user: string = payload.stream ? JSON.parse(input).prefix : input;
+      const isBrief = payload.response_format?.type === "json_object";
+      const user: string = isBrief ? input : JSON.parse(input).prefix;
       if (user.includes("fixture-300ms")) await Bun.sleep(300);
       if (user.includes("fixture-1200ms")) await Bun.sleep(1200);
       if (user.includes("fixture-rate-limit")) return new Response("rate limited", {
@@ -33,7 +46,8 @@ export function startMock() {
       });
       if (user.includes("fixture-http-error")) return new Response("provider failure", { status: 500 });
       if (user.includes("fixture-invalid-json")) {
-        return payload.stream ? new Response("data: {invalid}\n\n") : new Response("{invalid");
+        if (!payload.stream) return new Response("{invalid");
+        return isBrief ? eventStream("{invalid") : new Response("data: {invalid}\n\n");
       }
       if (user.includes("fixture-slow")) {
         return new Response(new ReadableStream({
@@ -43,13 +57,11 @@ export function startMock() {
           cancel() { if (payload.stream) cancellations++; },
         }));
       }
-      if (payload.stream) {
-        return new Response('data: {"choices":[{"delta":{"content":" then verify ✅"}}]}\n\ndata: [DONE]\n\n',
-          { headers: { "Content-Type": "text/event-stream" } });
-      }
-      return Response.json({ choices: [{ message: { content: JSON.stringify({
-        status_line: "Mock brief ready", next_prompts: ["Run the checks"], compact_brief: "Mock scope",
-      }) } }] });
+      if (!isBrief) return eventStream(" then verify ✅");
+      const prompts = '{"next_prompts":["Run the checks"],';
+      const summary = '"status_line":"Mock brief ready","compact_brief":"Mock scope"}';
+      if (payload.stream) return eventStream(prompts, summary);
+      return Response.json({ choices: [{ message: { content: prompts + summary } }] });
     },
   });
   return { server, requests, baseURL: new URL("v1", server.url).href, cancellations: () => cancellations };

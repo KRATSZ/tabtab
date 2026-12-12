@@ -265,7 +265,55 @@ async function writeContinuationFixReport(result: EvalResult) {
     : report.slice(0, start + 1) + section + (end < 0 ? "" : report.slice(end)));
 }
 
+async function writeLongSuggestionsReport(result: EvalResult) {
+  const path = join(import.meta.dir, "REPORT.md");
+  const reference = "2026-12-12T04-55-35.153Z";
+  const previous = await Bun.file(join(import.meta.dir, "results", reference + ".json")).json() as EvalResult;
+  function metrics(runs: ScoredRun[]) {
+    const rows = runs.map(run => measures(run, "full"));
+    return {
+      match: mean(rows.map(row => row.match)),
+      empty: rows.filter(row => !row.count).length,
+      length: mean(runs.flatMap(run => run.generations.full.prompts.map(text => [...text].length))),
+      total: rows.length,
+    };
+  }
+  const group = (source: EvalResult, surface?: EvalCase["surface"]) => {
+    const ids = new Set(result.cases.filter(item => !surface || item.surface === surface).map(item => item.id));
+    return metrics(source.runs.filter(run => ids.has(run.caseId)));
+  };
+  const { match, empty, length, total } = group(result);
+  const passes = [match >= 0.16, empty <= 2, length >= 60 && length <= 85];
+  const passed = passes.every(Boolean);
+  const row = (label: string, surface?: EvalCase["surface"]) => {
+    const cells = [group(previous, surface), group(result, surface)];
+    return `| ${label} | ${cells.map(item => `${pct(item.match)} | ${item.empty}/${item.total} | ${fmt(item.length)}`).join(" | ")} |`;
+  };
+  const report = await Bun.file(path).text();
+  const heading = "## 第三轮";
+  const section = [
+    ...(!report.includes(`\n${heading}\n`) ? [
+      heading,
+      `32 个场景，每场景生成 3 次。生成 \`${result.generationModel}\`，盲评 \`${result.judgeModel}\`。对比上一轮推荐交付的第 2 轮完整组。相同场景、真实下一句和评分口径。生成前按任务指定目标应用，聊天类 ${result.cases.filter(item => item.surface === "chat").map(item => item.id).join("、")} 是原 Codex 或 Claude 记录中的解释、调研、判断及文案任务，在本轮模拟聊天输入框。其余按 Codex 类运行。未加载本机个人习惯数据。`,
+      "贴题率按 96 次生成等权，空结果计 0。平均显示字数按逐条 Unicode 字符计，有草稿只算建议补充，无草稿算整句。",
+    ] : []),
+    result.round === 1 ? "### 初测" : `### 第 ${Number(result.round) - 1} 次提示词调整`,
+    result.change ?? "使用当前提示词。",
+    [
+      "| 场景 | 上轮切题率 | 上轮空结果 | 上轮平均字数 | 第三轮切题率 | 第三轮空结果 | 第三轮平均字数 |",
+      "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+      row("全部"), row("Codex 类", "coding"), row("聊天类", "chat"),
+    ].join("\n"),
+    `验收${passed ? "通过" : "未通过"}。切题率 ≥ 16% ${passes[0] ? "通过" : "未通过"}，空结果 ≤ 2/96 ${passes[1] ? "通过" : "未通过"}，平均显示 60–85 字 ${passes[2] ? "通过" : "未通过"}。`,
+    `[上一轮原始结果](results/${reference}.json) · [本次原始结果](results/${result.timestamp}.json)`,
+  ].join("\n\n") + "\n";
+  await writeFile(path, report + "\n" + section);
+  console.log(`第三轮验收${passed ? "通过" : "失败"}  切题率 ${pct(match)}  空结果 ${empty}/${total}  平均显示 ${fmt(length)} 字`);
+  return passed;
+}
+
 export async function writeReport(result: EvalResult) {
+  if (result.phase === "long-suggestions") return writeLongSuggestionsReport(result);
   if (result.phase === "continuation-fix") return writeContinuationFixReport(result);
   if (result.phase) {
     const path = join(import.meta.dir, "REPORT.md");

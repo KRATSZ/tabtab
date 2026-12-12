@@ -147,9 +147,10 @@ package struct ContextPolling {
 
     mutating func receiveSuggestions(_ result: SuggestionContextResult, draft: String?) {
         let ready = result.state == "ready"
-        receive(result.brief?.brief, ready: ready)
+        let streamed = !ready && result.brief?.brief.nextPrompts.isEmpty == false
+        receive(result.brief?.brief, ready: ready || streamed)
         updating = !ready && brief != nil
-        if ready {
+        if ready || streamed {
             applyMode = result.brief?.applyMode ?? .append
             if let draft, result.brief?.draftId == SuggestionApplyMode.draftID(draft) {
                 generatedFrom = draft

@@ -110,6 +110,19 @@ package enum HUDSuggestionText {
         return Parts(headline: cleaned, detail: detail)
     }
 
+    /// Fold only at the end of a clause. The row still owns the full text for paste and inspection.
+    package static func folded(_ value: String, draftTail: String = "", fits: (String) -> Bool) -> String {
+        if fits(draftTail + value) { return value }
+        let breaks: Set<Character> = ["，", ",", "。", "；", ";", "！", "？", "!", "?"]
+        for index in value.indices.reversed() where breaks.contains(value[index]) && index != value.startIndex {
+            let prefix = String(value[..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard prefix.count >= 4 else { break }
+            let candidate = prefix + "…"
+            if fits(draftTail + candidate) { return candidate }
+        }
+        return "…"
+    }
+
     private static func opener(for character: Character) -> Character? {
         switch character {
         case "（": return "）"
@@ -216,6 +229,9 @@ package enum HUDLayout {
     package static let compactRowHeight: CGFloat = 21
     // Two lines of 14-point suggestion text, including the font's line spacing.
     package static let expandedRowHeight: CGFloat = 38
+    package static let suggestionLineLimit = 3
+    static let suggestionRowHeight: CGFloat = 56
+    static let suggestionRowChrome: CGFloat = 72
 
     static let undoHeight: CGFloat = 24
     package enum Hit: Equatable { case suggestion(Int), dismiss, toggleRecap, undo }
@@ -333,7 +349,8 @@ package struct HUDPlacement {
         for target: CGRect, primary: CGRect, displays: [Display], rows: Int,
         showsFooter: Bool, wrapsSuggestions: Bool, anchor: CGRect? = nil, recapExpanded: Bool = false,
         showsUndo: Bool = false, mainline: HUDLayout.MainlineMetrics? = nil, chainCount: Int = 0,
-        minimumSuggestionWidth: CGFloat = 0, showsSuggestionStatus: Bool = false, choiceTitle: Bool = false
+        minimumSuggestionWidth: CGFloat = 0, showsSuggestionStatus: Bool = false, choiceTitle: Bool = false,
+        stableSuggestions: Bool = false
     ) -> Self? {
         // AX and AppKit both use points. Only the origin and vertical direction differ.
         let window = CGRect(x: target.minX, y: primary.maxY - target.maxY, width: target.width, height: target.height)
@@ -347,14 +364,19 @@ package struct HUDPlacement {
             CGRect(x: $0.minX, y: primary.maxY - $0.maxY, width: $0.width, height: $0.height)
         }
         let available = usable.width - 20
-        let preferred = anchorRect.map { min(max(320, $0.width, minimumSuggestionWidth), 640) } ?? 640
+        let preferred = if stableSuggestions {
+            min(max(620, anchorRect?.width ?? 760), 820)
+        } else {
+            anchorRect.map { min(max(320, $0.width, minimumSuggestionWidth), 640) } ?? 640
+        }
         let width = min(preferred, available)
         guard width >= 160 else { return nil }
         let fixedHeight = 2 * HUDLayout.verticalInset + HUDLayout.headerHeight + (showsFooter ? 20 : 1)
             + HUDLayout.undoSpace(shown: showsUndo)
             + HUDLayout.suggestionStatusSpace(shown: showsSuggestionStatus)
             + (choiceTitle ? HUDLayout.choiceTitleHeight + HUDLayout.spacing : 0)
-        let rowHeight = wrapsSuggestions ? HUDLayout.expandedRowHeight : HUDLayout.compactRowHeight
+        let rowHeight = stableSuggestions ? HUDLayout.suggestionRowHeight
+            : (wrapsSuggestions ? HUDLayout.expandedRowHeight : HUDLayout.compactRowHeight)
         func availableHeight(in bounds: CGRect) -> CGFloat {
             let height = bounds.height - 20
             guard let anchorRect else { return height }
@@ -383,8 +405,8 @@ package struct HUDPlacement {
             return Self(frame: CGRect(x: x, y: y, width: width, height: height), rowHeight: rowHeight,
                         mainlineMode: mode, progressHeight: progressHeight)
         }
-        func tryFit(mode: HUDMainline.Mode, ideal: CGFloat, minimum: CGFloat, in bounds: CGRect) -> Self? {
-            let base = fixedHeight + CGFloat(rows) * (rowHeight + HUDLayout.spacing)
+        func tryFit(mode: HUDMainline.Mode, ideal: CGFloat, minimum: CGFloat, in bounds: CGRect, rowCount: Int) -> Self? {
+            let base = fixedHeight + CGFloat(rowCount) * (rowHeight + HUDLayout.spacing)
             let maxHeight = availableHeight(in: bounds)
             let progress = min(ideal, maxHeight - base - HUDLayout.spacing)
             guard base <= maxHeight, ideal == 0 || progress >= minimum else { return nil }
@@ -392,21 +414,24 @@ package struct HUDPlacement {
             return place(rowHeight: rowHeight, mode: mode, progressHeight: height, in: bounds,
                          height: base + HUDLayout.progressSpace(height))
         }
+        let reservedRows = stableSuggestions ? 3 : rows
         if recapExpanded {
             let ideal = mainline?.recapHeight(width: width, chainCount: chainCount) ?? HUDLayout.recapHeight
             let minimum = mainline?.recapMinimum ?? ideal
             // Scroll the recap before expanding outside the target window. Keep suggestions visible.
-            return tryFit(mode: .hidden, ideal: ideal, minimum: minimum, in: usable)
-                ?? tryFit(mode: .hidden, ideal: ideal, minimum: minimum, in: screen.visibleFrame)
+            return tryFit(mode: .hidden, ideal: ideal, minimum: minimum, in: usable, rowCount: reservedRows)
+                ?? tryFit(mode: .hidden, ideal: ideal, minimum: minimum, in: screen.visibleFrame, rowCount: rows)
         }
         let modes: [HUDMainline.Mode] = mainline == nil ? [.hidden] : [.three, .two, .hidden]
         for mode in modes where mainline?.fits(mode, width: width) != false {
             let height = mainline?.height(for: mode) ?? 0
-            if let placement = tryFit(mode: mode, ideal: height, minimum: height, in: usable) {
+            if let placement = tryFit(mode: mode, ideal: height, minimum: height, in: usable, rowCount: reservedRows) {
                 return placement
             }
         }
-        return wrapsSuggestions ? tryFit(mode: .hidden, ideal: 0, minimum: 0, in: screen.visibleFrame) : nil
+        guard wrapsSuggestions else { return nil }
+        return tryFit(mode: .hidden, ideal: 0, minimum: 0, in: screen.visibleFrame, rowCount: reservedRows)
+            ?? tryFit(mode: .hidden, ideal: 0, minimum: 0, in: screen.visibleFrame, rowCount: rows)
     }
 
     private static func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }

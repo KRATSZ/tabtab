@@ -2,7 +2,7 @@ import { randomInt } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { joinDraftContinuation } from "../src/brief";
-import { Precompute, withReplyContext } from "../src/precompute";
+import { Precompute, withReplyContext, type SuggestionSurface } from "../src/precompute";
 import { chatCompletionsURL, modelRequest, type CloudConfig } from "../src/config";
 import type { ContextChunk } from "../src/adapters";
 import { SecretScrubber } from "../src/scrubber";
@@ -21,6 +21,7 @@ export const arms = ["baseline", "ablation", "full"] as const;
 export type Arm = typeof arms[number];
 export type EvalCase = {
   id: string; category: string; source: string; gitSource: string; chunks: ContextChunk[]; actualNext: string;
+  surface?: SuggestionSurface;
 };
 type ModelResponse = { model?: string; choices?: { finish_reason?: string; message?: { content?: string } }[] };
 type Generation = {
@@ -35,7 +36,7 @@ export type EvalResult = {
   timestamp: string; baseline: string; generationModel: string; judgeModel: string; repeats: number;
   cases: EvalCase[]; runs: ScoredRun[];
   round?: number; change?: string; draftMode?: "continue";
-  phase?: "P0" | "final" | "continuation-fix"; elapsedMs?: number;
+  phase?: "P0" | "final" | "continuation-fix" | "long-suggestions"; elapsedMs?: number;
   example?: { caseId: string; repeat: number; userMessage: string };
 };
 type CloudRunner = {
@@ -109,7 +110,7 @@ async function generate(Runner: RunnerClass, arm: Arm, example: EvalCase, cloud:
     const parsed = arm === "baseline"
       ? await compute.cloudBrief(chunks, new AbortController().signal)
       : await compute.cloudBrief(root, chunks, new AbortController().signal, undefined,
-        { continuation: arm === "full", intentTriad: arm === "full", verify: arm === "full" });
+        { continuation: arm === "full", intentTriad: arm === "full", verify: arm === "full", surface: example.surface });
     const choice = reply?.choices?.[0];
     const prompts = (parsed?.body.next_prompts ?? []).map(redact);
     return {
@@ -170,6 +171,12 @@ async function main() {
   const key = process.env.API_KEY?.trim();
   if (!key) throw new Error("缺少 API_KEY 环境变量");
   const cases = await Bun.file(join(import.meta.dir, "cases.json")).json() as EvalCase[];
+  const requestedPhase = process.env.EVAL_PHASE;
+  if (requestedPhase === "long-suggestions") {
+    // Same source conversations and gold replies. Replay non-implementation tasks in the chat composer.
+    const chatTasks = new Set(["03", "18", "21", "23", "24", "25", "26"]);
+    for (const item of cases) item.surface = chatTasks.has(item.id) ? "chat" : "coding";
+  }
   const rewrites = cases.filter(item => item.category === rewriteCategory);
   if (cases.length !== 32 || new Set(cases.map(item => item.id)).size !== cases.length
     || rewrites.length !== 6 || rewrites.some(item => {
@@ -187,8 +194,8 @@ async function main() {
   const round = Number(process.env.EVAL_ROUND ?? 1);
   if (![1, 2, 3].includes(round)) throw new Error("EVAL_ROUND 必须为 1、2 或 3");
   const change = process.env.EVAL_CHANGE ?? "按当前引擎及提示词评估";
-  const requestedPhase = process.env.EVAL_PHASE;
-  const phase = requestedPhase === "P0" || requestedPhase === "final" ? requestedPhase : "continuation-fix";
+  const phase = requestedPhase === "P0" || requestedPhase === "final" || requestedPhase === "long-suggestions"
+    ? requestedPhase : "continuation-fix";
   const result: EvalResult = { timestamp, baseline, generationModel, judgeModel, repeats, cases, runs: [], round, change: redact(change), draftMode: "continue", phase };
   const base = "/tmp/prompttab-baseline";
   const results = join(import.meta.dir, "results");
@@ -224,11 +231,12 @@ async function main() {
     result.elapsedMs = performance.now() - started;
     await writeFile(join(results, `${timestamp}.json`), JSON.stringify(result, null, 2) + "\n", { flag: "wx" });
     const { writeReport } = await import("./report");
-    await writeReport(result);
+    const passed = await writeReport(result);
     console.log(`完成 ${cases.length} 个场景、${complete} 次生成、${result.runs.length} 组盲评`);
     console.log(`总耗时 ${(result.elapsedMs / 1000).toFixed(2)} 秒`);
     console.log(`原始数据 results/${timestamp}.json`);
     console.log("报告 REPORT.md");
+    if (passed === false) process.exitCode = 1;
   } catch (error) {
     if (complete) {
       const file = `${timestamp}.partial.json`;

@@ -5,6 +5,12 @@ import XCTest
 @testable import PromptTab
 
 final class DesktopDraftTests: XCTestCase {
+    func testLongContinuationRetainsTheFullLastClauseAfterOverlap() {
+        let draft = "分析表格导出时的中文编码"
+        let ending = "，先在同一台设备上复现导出问题，随后对照出错文件和原始表格定位问题，把中文列名、空值和逗号都纳入回归样例，并列出失败样例和实际结果供核对"
+        XCTAssertEqual(DesktopDraft.adjust([draft + ending], for: draft), [ending])
+    }
+
     func testAdjustKeepsLongSuggestionsAfterRemovingOverlap() {
         let draft = "检查导出流程"
         let long = String(repeating: "核对文件字段和编码能否正确导出，", count: 6) + "并保留最后一句。"

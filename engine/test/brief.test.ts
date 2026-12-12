@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { ContextChunk } from "../src/adapters";
-import { briefInstructions, characterBigramSimilarity, distinctContinuations, joinDraftContinuation, localBrief, normalizePrompts, parseBrief, promptLimits, recentIntentChunk, parseVerification } from "../src/brief";
+import { briefInstructions, characterBigramSimilarity, parseModelBrief, distinctContinuations, joinDraftContinuation, localBrief, normalizePrompts, parseBrief, promptLimits, recentIntentChunk, parseVerification } from "../src/brief";
 import { SecretScrubber } from "../src/scrubber";
 
 const hanzi = (value: string) => (value.match(/\p{Script=Han}/gu) ?? []).length;
@@ -127,7 +127,7 @@ test("normalizePrompts keeps multiple and nested scopes without leaking stray pa
 
 test("normalizePrompts keeps the main clause when the scope is empty, repeated or over budget", () => {
   const main = "检查刚改的几个文件并跑完全部回归测试确认结果";
-  const scope = "先核对会话刷新后草稿是否保留再检查快捷键与断线重连是否正常最后换几个项目复测并汇报是否发现其他问题确认全部操作记录都成功写入历史记录";
+  const scope = "先核对会话刷新后草稿是否保留再检查快捷键与断线重连是否正常最后换几个项目复测并汇报是否发现其他问题确认全部操作记录都成功写入历史记录并补一份逐项核对的表格方便下次继续验证新的边界情况";
   const clipped = `${main}，${scope.slice(0, promptLimits.total - hanzi(main))}`;
   expect(normalizePrompts([`${main}（）`, `${main}（${main}）`, `${main}（${scope}）`, `${main}，${scope}`]))
     .toEqual([main, clipped]);
@@ -469,13 +469,15 @@ test("session status names the topic instead of echoing the request or cutting a
   expect(drafted.status_line).toBe("正在聊「CSV 导出乱码」");
 });
 
-test("the draft instructions require three distinct continuation roles and give the export example", () => {
+test("the draft instructions request two or three distinct, longer actions with deliverables", () => {
   expect(briefInstructions).toContain("只写接在草稿末尾的补充");
-  expect(briefInstructions).toContain("每条补充本身目标为 25–60 字，草稿不计入字数");
-  expect(briefInstructions).toContain("第一条最直接地补完整");
-  expect(briefInstructions).toContain("第二条补范围、约束或验收标准");
-  expect(briefInstructions).toContain("第三条写做完之后紧接的一步");
-  expect(briefInstructions).toContain("草稿「帮我看下导出」→「，表格导出时中文是乱码");
+  expect(briefInstructions).toContain("50–90 字");
+  expect(briefInstructions).toContain("每条以动词开头");
+  expect(briefInstructions).toContain("补充正文 40–80 字，草稿不计");
+  expect(briefInstructions).toContain("第一条最直接地补完");
+  expect(briefInstructions).toContain("第二条围绕同一个目标，换一个");
+  expect(briefInstructions).toContain("第三条只在有证据支持另一种请求时给");
+  expect(briefInstructions).toContain("草稿「帮我看下表格导出」可补为「，先用同一张含中文");
 });
 
 test("continuation parsing strips the repeated draft before cleaning the suffix", () => {
@@ -508,7 +510,7 @@ test("continuations reject a prefix in either order and pairs above 0.8 bigram s
 
 test("a completely filtered result recovers a usable raw request at a punctuation boundary", () => {
   // The strict filter rejects an overlong mixed-language main clause without a word boundary.
-  const request = "Check CSV " + "测".repeat(49);
+  const request = "Check CSV " + "测".repeat(promptLimits.main + 1);
   const overlong = `${request}；${"再检查编码".repeat(50)}`;
   const values = ["继续", overlong, "以下是三条建议"];
   expect(normalizePrompts(values)).toEqual([]);
@@ -520,7 +522,7 @@ test("salvages a clipped request from answer-tone output only if the strict pass
   const raw = "我已经核对导出编码" + "字".repeat(100);
   const payload = { status_line: "检查表格导出", compact_brief: "核对编码", next_prompts: [raw, " ", null] };
   expect(normalizePrompts(payload.next_prompts)).toEqual([]);
-  expect(parseBrief(payload, value => value)?.next_prompts).toEqual([raw.slice(3, 83)]);
+  expect(parseBrief(payload, value => value)?.next_prompts).toEqual([raw.slice(3, 3 + promptLimits.total)]);
   expect(parseBrief({ ...payload, next_prompts: [" ", null, "谢谢"] }, value => value)?.next_prompts).toEqual([]);
 });
 
@@ -528,4 +530,10 @@ test("verification sanitizes button choices", () => {
   expect(parseVerification({ type: "verification", question: "先做哪一步？\n", options: ["定位原因", "定位原因", " ", "核对编码"] }, x => x))
     .toEqual({ type: "verification", question: "先做哪一步？", options: ["定位原因", "核对编码"] });
   expect(parseVerification({ type: "verification", question: "先做哪一步？", options: ["定位原因"] }, x => x)).toBeUndefined();
+});
+
+test("cleaned coding suggestions keep identifiers, validation commands and the complete deliverable", () => {
+  const prompt = "核对 src/brief.ts 的 cleanModelPrompts() 如何处理多行草稿，补一组含中文和空行的样例，运行 bun test --no-env-file 后列出改动文件及逐项结果";
+  const payload = { status_line: "正在核对建议清洗", compact_brief: "验证清洗", next_prompts: [prompt, "谢谢"] };
+  expect(parseModelBrief(payload, x => x, undefined, { preserveTechnical: true })?.body.next_prompts).toEqual([prompt]);
 });

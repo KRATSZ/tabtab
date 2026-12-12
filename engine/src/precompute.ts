@@ -2,14 +2,15 @@ import { createHash } from "node:crypto";
 import { CodexAdapter, GitAdapter, activeAppId, extractIntentTriad, isTranscript, lastTurnChunk, transcriptTurns, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
 import { SecretScrubber } from "./scrubber";
 import { chatCompletionsURL, modelRequest, type CloudConfig } from "./config";
-import { briefInstructions, briefInstructionsWithoutContinuation, genericTestPrompt, localBrief, parseModelBrief, parseVerification,
+import { briefInstructions, briefInstructionsWithoutContinuation, cleanModelPrompts, genericTestPrompt, localBrief, parseModelBrief, parseVerification,
   pinDraftChain, recentIntentChunk, verificationInstructions, type BriefBody } from "./brief";
 import { fileChainSteps } from "./chain";
 import { honorsDraft, mergeDraftPriority, respectDraftConstraints } from "./draft-priority";
 import type { MainlineStore } from "./mainline";
-import type { HabitStore } from "./habits";
+import { HabitStore } from "./habits";
 import type { PromptLibrary } from "./library";
 import type { Phrase, PhraseStore } from "./phrases";
+import { readBriefStream } from "./brief-stream";
 
 export interface Brief extends BriefBody {
   apply_mode: "continue" | "append";
@@ -69,6 +70,7 @@ export function withReplyContext(chunks: ContextChunk[], scrubber: SecretScrubbe
 
 function contextPriority(chunk: ContextChunk, noDraft: boolean) {
   if (chunk.id === "verification_answer") return 11;
+  if (chunk.id === "target_app") return 10;
   if (chunk.id === "intent_triadic") return 6.5;
   if (noDraft) {
     if (chunk.id === "last_turn") return 6;
@@ -89,6 +91,19 @@ function contextPriority(chunk: ContextChunk, noDraft: boolean) {
     default: return isMatchedThread(chunk) ? 4 : 2;
   }
 }
+
+export type SuggestionSurface = "coding" | "chat";
+
+export function suggestionSurface(session: SessionContext): SuggestionSurface | undefined {
+  const app = activeAppId(session);
+  if (app === "deepseek-harness") return "chat";
+  if (app || /(?:terminal|iterm2|ghostty|wezterm|vscode|zed)/iu.test(session.appBundle ?? "")) return "coding";
+}
+
+const surfaceGuidance = {
+  coding: "目标是 Codex、终端或编辑器里的编程助手。结合当前任务，点明已知的文件、函数或报错，给出一个可验收的交付要求，例如运行上下文已有的测试命令并列出失败项，或提交可运行代码和改动文件。保留精确名称；上下文没给的路径、函数、命令和报错不得臆造。讨论、查资料或看产物时按用户眼前的任务来写。",
+  chat: "目标是 DeepSeek 这类聊天输入框。交代当前问题相关的背景或限制，明确答案该怎样交付，例如比较表、逐步说明、修改后的段落或带出处的核查结果。只用已知背景，不凭空添项目路径、函数或命令。",
+} as const;
 
 export function renderModelContext(chunks: ContextChunk[]) {
   const noDraft = !hasDraft(chunks);
@@ -124,11 +139,12 @@ function promptKey(prompts: string[]) {
   return JSON.stringify([...prompts].sort());
 }
 
-type Pending = { state: "pending"; session_key?: string };
+type Pending = { state: "pending"; session_key?: string; brief?: Brief };
 
 type Entry = {
   repo: string;
   published?: Brief;
+  partial?: Brief;
   refreshing?: boolean;
   stamp?: string;
   timer?: ReturnType<typeof setTimeout>;
@@ -147,8 +163,9 @@ type Entry = {
   signature: string;
 };
 
-const pending = ({ session: { sessionKey } }: Entry): Pending =>
-  sessionKey ? { state: "pending", session_key: sessionKey } : { state: "pending" };
+const pending = ({ session: { sessionKey }, partial }: Entry): Pending => ({
+  state: "pending", ...(sessionKey ? { session_key: sessionKey } : {}), ...(partial ? { brief: partial } : {}),
+});
 
 export class Precompute {
   private entries = new Map<string, Entry>();
@@ -175,6 +192,7 @@ export class Precompute {
     const entry = this.entry(repo, ctx);
     this.apply(entry, ctx, ctx.force === true ? "force" : "none");
     if (ctx.force === true) return pending(entry);
+    if (entry.partial) return pending(entry);
     if (entry.published && !entry.refreshing) return { state: "ready", brief: entry.published };
     if (!entry.runningAbort && !entry.timer) void this.compute(entry);
     return pending(entry);
@@ -290,6 +308,7 @@ export class Precompute {
       entry.dirty = true;
     } else if (changed && entry.runningAbort && (!sameSession || entry.refreshing || !entry.published)) {
       // An initial or explicit read is already pending. Follow it with the latest context promptly.
+      entry.partial = undefined;
       entry.generation++;
       entry.dirty = true;
     } else if (changed && (entry.runningAbort || entry.published || entry.timer)) {
@@ -310,6 +329,7 @@ export class Precompute {
       return;
     }
     entry.refreshing = true;
+    entry.partial = undefined;
     entry.generation++;
     if (entry.runningAbort) {
       entry.dirty = true;
@@ -322,6 +342,7 @@ export class Precompute {
   private notify(entry: Entry, change: "filesystem" | "viewport" | "draft" = "filesystem") {
     const viewportOnly = change === "viewport";
     if (this.closed || (viewportOnly && entry.timer && !entry.waitingForViewport)) return;
+    entry.partial = undefined;
     entry.generation++;
     entry.dirty = true;
     this.clearTimer(entry);
@@ -420,11 +441,28 @@ export class Precompute {
 
       const cloud = await this.cloudBrief(
         repo, withReplyContext(chunks, this.scrubber), controller.signal, chainRoadmap,
-        { verify: session.supportsVerification === true },
+        { verify: session.supportsVerification === true, surface: suggestionSurface(session), onPrompts: prompts => {
+          if (!isCurrent()) return;
+          const next = draft ? respectDraftConstraints(prompts, draft) : prompts;
+          if (!next.length || (draft && !session.verificationAnswer && !honorsDraft({ next_prompts: next }, draft))) return;
+          const previous = entry.partial ?? local ?? entry.published;
+          entry.partial = {
+            status_line: previous?.status_line ?? "", compact_brief: previous?.compact_brief ?? "",
+            chain: previous?.chain, recap_note: previous?.recap_note,
+            next_prompts: next, apply_mode: mode, updated_at: Date.now(),
+            ...(draftId ? { draft_id: draftId } : {}),
+            ...(session.sessionKey ? { session_key: session.sessionKey } : {}),
+          };
+        } },
       ).catch(() => undefined);
       if (!isCurrent()) return;
-      let body = local;
-      if (cloud || !local) {
+      // A terminated stream can still supply complete rows. The final response owns the metadata.
+      const partial = entry.partial;
+      entry.partial = undefined;
+      let body = partial ?? local;
+      if (!cloud && partial) {
+        this.publish(entry, partial, session.sessionKey, Boolean(draft), mode, draftId);
+      } else if (cloud || !local) {
         const candidate = cloud && draft
           ? { ...cloud.body, next_prompts: respectDraftConstraints(cloud.body.next_prompts, draft) }
           : cloud?.body;
@@ -551,7 +589,7 @@ export class Precompute {
     const templates = await library?.topEntries(repo, undefined, personalIds).catch(() => []) ?? [];
     const sections: string[] = [];
     if (samples.length) sections.push([
-      "用户最近自己改写/亲自发出的请求（最能代表其真实意图和说话习惯；也列出用户采纳的建议）",
+      "用户最近自己改写/亲自发出的请求（优先学改后采用的措辞和交付方式，再参考直接采纳的建议）",
       ...samples.map(({ kind, text }) => `- ${kind === "corrected" ? "自己改写/发出" : "采纳建议"}：${
         text.replace(/[\p{Cc}\u2028\u2029]+/gu, " ")}`),
     ].join("\n"));
@@ -565,7 +603,10 @@ export class Precompute {
   }
 
   private async cloudBrief(repo: string, chunks: ContextChunk[], signal: AbortSignal, chainRoadmap?: ContextChunk,
-    { continuation = true, intentTriad = true, verify = true } = {}) {
+    { continuation = true, intentTriad = true, verify = true, surface, onPrompts }: {
+      continuation?: boolean; intentTriad?: boolean; verify?: boolean;
+      surface?: SuggestionSurface; onPrompts?: (prompts: string[]) => void;
+    } = {}) {
     const { API_KEY, BASE_URL, MODEL = "gpt-4o-mini" } = this.cloud;
     if (!API_KEY) return;
     const endpoint = chatCompletionsURL(BASE_URL);
@@ -578,6 +619,7 @@ export class Precompute {
     const habits = await this.habitsChunk(repo);
     if (signal.aborted) return;
     const modelChunks = [...chunks, ...chainContext];
+    if (surface) modelChunks.push({ id: "target_app", text: surfaceGuidance[surface] });
     const thread = intentTriad && (chunks.find(chunk => isTranscript(chunk.id) && isMatchedThread(chunk))
       ?? chunks.find(chunk => chunk.id === "transcript"));
     if (thread) {
@@ -588,17 +630,35 @@ export class Precompute {
     }
     if (chainRoadmap && !hasDraft(chunks)) modelChunks.push(chainRoadmap);
     if (habits) modelChunks.push(habits);
+    const draft = continuation ? chunks.find(chunk => chunk.id === "draft")?.text : undefined;
+    const scrub = (value: string) => this.scrubber.scrub(value);
+    const cleanDraft = draft && scrub(draft);
+    const preserveTechnical = surface === "coding";
+    let dismissals: ReadonlyMap<string, number> = new Map();
+    try { dismissals = this.personalization.habits?.briefDismissals(repo) ?? dismissals; }
+    catch { /* feedback is optional */ }
+    const weight = (text: string) => HabitStore.briefDismissal(dismissals, text);
+    let shown: string[] = [];
     const request = async (instructions: string, context: ContextChunk[]) => {
       const response = await this.fetcher(endpoint, modelRequest(endpoint, API_KEY, {
         model: this.scrubber.scrub(MODEL),
         temperature: 0.25,
+        ...(onPrompts ? { stream: true } : {}),
         response_format: { type: "json_object" },
         messages: [{ role: "system", content: instructions },
           { role: "user", content: renderModelContext(context) }],
       }, AbortSignal.any([signal, AbortSignal.timeout(12_000)])));
       if (!response.ok) return;
-      const data = await response.json() as { choices?: { message?: { content?: string } }[] };
-      const content = data.choices?.[0]?.message?.content;
+      const content = onPrompts && response.headers.get("content-type")?.includes("text/event-stream")
+        ? await readBriefStream(response, values => {
+          const clean = cleanModelPrompts(values, scrub, cleanDraft, preserveTechnical)
+            .filter(text => weight(text) === 0);
+          if (clean.length > shown.length) {
+            shown = clean;
+            onPrompts(clean);
+          }
+        })
+        : (await response.json() as { choices?: { message?: { content?: string } }[] }).choices?.[0]?.message?.content;
       if (typeof content !== "string") return;
       try { return JSON.parse(content) as unknown; } catch {
         // Skip quoted strings. A full-width comma between object fields can be safely normalized.
@@ -611,14 +671,14 @@ export class Precompute {
     const answer = chunks.some(chunk => chunk.id === "verification_answer");
     const allowVerification = verify && !answer;
     const instructions = (continuation ? briefInstructions : briefInstructionsWithoutContinuation)
-      .replace("绝不返回空数组 []，也不硬凑 3 条废话", allowVerification ? "也不硬凑 3 条废话" : "绝不返回空数组 []，也不硬凑 3 条废话")
       + (allowVerification ? "\n" + verificationInstructions : "")
       + (answer ? "\n[verification_answer] 是用户刚点选的方向，建议要按这个方向接续当前草稿或对话。" : "");
     const candidate = await request(instructions, modelChunks);
-    const draft = continuation ? chunks.find(chunk => chunk.id === "draft")?.text : undefined;
-    const scrub = (value: string) => this.scrubber.scrub(value);
-    const parsed = parseModelBrief(candidate, scrub, draft && scrub(draft), { keepSuggestionsWithoutCompact: true });
+    const parsed = parseModelBrief(candidate, scrub, cleanDraft, {
+      keepSuggestionsWithoutCompact: true, preserveTechnical,
+    });
     if (!parsed) return;
+    parsed.body.next_prompts.sort((a, b) => weight(a) - weight(b));
     parsed.body.verification_mode = "normal";
     if (allowVerification && !parsed.body.next_prompts.length) {
       const verification = parseVerification((candidate as Record<string, unknown>).verification, scrub);

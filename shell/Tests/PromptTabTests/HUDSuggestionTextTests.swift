@@ -18,6 +18,15 @@ final class HUDSuggestionContentTests: XCTestCase {
 }
 
 final class HUDSuggestionTextTests: XCTestCase {
+    func testLongSuggestionFoldsOnlyAtAClauseBoundary() {
+        let prompt = "排查导出时中文表头出错的环节，保留原来的字段顺序与空值表示，交付复现步骤和回归结果"
+        XCTAssertEqual(HUDSuggestionText.folded(prompt) { $0.count <= 80 }, prompt)
+        XCTAssertEqual(HUDSuggestionText.folded(prompt, draftTail: "…导出") { $0.count <= 32 },
+                       "排查导出时中文表头出错的环节…")
+        XCTAssertEqual(HUDSuggestionText.folded(prompt) { $0.count <= 5 }, "…")
+        XCTAssertEqual(HUDLayout.suggestionLineLimit, 3)
+    }
+
     func testContinuationShowsDraftTailAndKeepsInsertionSeparate() throws {
         let draft = "请先说明背景\n重点核对表格导出流程"
         let suffix = "补一条覆盖中文与空值的测试"

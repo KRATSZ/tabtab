@@ -70,6 +70,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private let undoCheck = DeferredAction()
     private let undoExpiry = DeferredAction()
     private let suggestionAppendWork = DeferredAction()
+    private let suggestionCaretWork = DeferredAction()
     private var suggestionAppendSelection: (target: ActiveTarget, before: DraftSnapshot)?
     private var undoMessage: String?
     private static let undoTargetChanged = "Couldn’t undo because the AI input changed."
@@ -500,6 +501,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         target = current
         focusObserver.observeDraft(current.flatMap { DesktopDraft.isTarget($0) ? $0.focus : nil })
         input.updateTarget(current)
+        if current?.acceptsPaste == true && !accessibilityRetry.isChecking { summonNotice.hide() }
         if reason == .summon {
             if presentation.showFailure { showSummonFailure() }
             else { summonNotice.hide() }
@@ -591,7 +593,8 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func contextParams(for target: ActiveTarget) -> RPCRequest.Params {
         guard let sessionKey = target.contextSessionKey else {
-            return .init(repoPath: target.repo, verificationAnswer: context.verificationAnswer, supportsVerification: true)
+            return .init(repoPath: target.repo, appBundle: target.appBundle,
+                         verificationAnswer: context.verificationAnswer, supportsVerification: true)
         }
         let draftText = canReadDraft(for: target) ? context.lastDraft : nil
         return RPCRequest.Params(
@@ -864,7 +867,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         let separator = DraftSeparator.beforeSuggestion(after: before.text, suggestion: suggestion, terminal: false)
         let added = separator.rawValue + suggestion
         let atEnd = DraftSnapshot(text: before.text, selection: before.endCaret)
-        let undo = SuggestionUndo(before: atEnd, inserted: added)
+        guard let undo = SuggestionUndo(before: atEnd, inserted: added, preserving: before.selection) else { return false }
         let inserted = injector.insert(suggestion, into: target.pid, separator: separator) {
             guard !self.terminating, !self.paused, self.permissionStatus.allGranted,
                 let fresh = self.validInsertionTarget(target), let current = DraftSnapshot(target: fresh)
@@ -875,11 +878,24 @@ final class AppController: NSObject, NSApplicationDelegate {
         let complete = before.text + added
         adoptSuggestion(complete, repo: target.repo, expectedDraft: DesktopDraft.boundedText(complete))
         offerUndo(undo, for: target)
+        restoreSuggestionCaret(undo, in: target, attempts: 5)
         return true
+    }
+
+    private func restoreSuggestionCaret(_ edit: SuggestionUndo, in target: ActiveTarget, attempts: Int) {
+        guard attempts > 0 else { return }
+        suggestionCaretWork.schedule(after: 0.06) { [weak self] in
+            guard let self, case .ready = self.undoOffer?.state,
+                self.target?.sameDestination(as: target) == true else { return }
+            if !self.injector.restoreCaretAfterAppend(edit, in: target) {
+                self.restoreSuggestionCaret(edit, in: target, attempts: attempts - 1)
+            }
+        }
     }
 
     private func cancelSuggestionAppend() {
         suggestionAppendWork.cancel()
+        suggestionCaretWork.cancel()
         guard let pending = suggestionAppendSelection else { return }
         suggestionAppendSelection = nil
         injector.restoreCaretAfterCancelledAppend(pending.before, in: pending.target)
@@ -966,6 +982,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             return false
         }
         if isSelectingForUndo || suggestionAppendSelection != nil { return true }
+        suggestionCaretWork.cancel()
         guard let fresh = validInsertionTarget(offer.target) else {
             finishUndo(Self.undoTargetChanged)
             return false
@@ -1014,6 +1031,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard !terminating, let fresh = detector.current(), fresh.acceptsPaste, fresh.sameDestination(as: target),
             let draft = DraftSnapshot(target: fresh) else { return }
         guard edit.isRestored(draft) else { return }
+        injector.restoreCaretAfterUndo(edit, in: fresh)
         undoMessage = "Added text removed."
         updateStatusItem()
     }

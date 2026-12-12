@@ -38,6 +38,7 @@ const sampleLimit = 20;
 const day = 86_400_000;
 const halfLife = 30 * day;
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
+const suggestionId = (text: string) => sha256(text).slice(0, 16);
 const identityKey = ({ source, id }: PromptIdentity) => JSON.stringify([source, id]);
 
 export function correctionSimilarity(adopted: string, corrected: string) {
@@ -214,7 +215,7 @@ export class HabitStore {
 
   recordSuggestion({ repoPath, event, text, eventId, adoptionId, editedTimes }: SuggestionFeedback) {
     const repoHash = sha256(repoPath);
-    const id = sha256(text).slice(0, 16);
+    const id = suggestionId(text);
     const occurredAt = this.clock();
     const clean = event === "adopted" || event === "corrected" ? this.scrubber.scrub(text) : "";
     const sample = event === "adopted" ? clean : Array.from(clean.trim()).slice(0, 300).join("");
@@ -356,6 +357,25 @@ export class HabitStore {
   dismissPhraseSuggestion(repo: string, text: string) {
     this.withDatabase(db =>
       this.insertEvent(db, "phrase-suggestion", phraseFingerprint(text), sha256(repo), "ignored", this.clock()));
+  }
+
+  briefDismissals(repo: string): ReadonlyMap<string, number> {
+    const now = this.clock();
+    return this.withDatabase(db => {
+      const rows = db.query<{ prompt_id: string; occurred_at: number }, [string, number]>(`
+        SELECT prompt_id, occurred_at FROM habit_events
+        WHERE repo_hash = ? AND source = 'brief' AND event = 'dismissed' AND occurred_at >= ?
+      `).all(sha256(repo), now - 30 * day);
+      const weights = new Map<string, number>();
+      for (const { prompt_id, occurred_at } of rows) {
+        weights.set(prompt_id, (weights.get(prompt_id) ?? 0) + dismissalWeight(now - occurred_at));
+      }
+      return weights;
+    });
+  }
+
+  static briefDismissal(weights: ReadonlyMap<string, number>, text: string) {
+    return weights.get(suggestionId(text)) ?? 0;
   }
 
   briefSamples(repo: string, limit: number): Sample[] {

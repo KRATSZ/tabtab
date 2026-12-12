@@ -145,6 +145,20 @@ package final class TextInjector {
         _ = AXRead.select(before.selection, in: focus)
     }
 
+    func restoreCaretAfterAppend(_ edit: SuggestionUndo, in target: ActiveTarget) -> Bool {
+        guard let selection = edit.preservedSelection, let focus = target.focus,
+            let draft = DraftSnapshot(target: target), canEdit(focus, pid: target.pid) else { return true }
+        guard draft.matchesText(edit.expected) else { return false }
+        if draft.selection != edit.caretAfter { return true }
+        return AXRead.select(selection, in: focus)
+    }
+
+    func restoreCaretAfterUndo(_ edit: SuggestionUndo, in target: ActiveTarget) {
+        guard let selection = edit.preservedSelection, let focus = target.focus, canEdit(focus, pid: target.pid)
+        else { return }
+        _ = AXRead.select(selection, in: focus)
+    }
+
     enum UndoResult {
         case selecting, posted, changed, unavailable
 
@@ -181,7 +195,7 @@ package final class TextInjector {
         guard let focus = target.focus, let draft = DraftSnapshot(target: target),
             edit.matches(draft, selected: true) || edit.matches(draft), canEdit(focus, pid: target.pid)
         else { return }
-        _ = AXRead.select(edit.caretAfter, in: focus)
+        _ = AXRead.select(edit.preservedSelection ?? edit.caretAfter, in: focus)
     }
 
     private func canEdit(_ focus: AXUIElement, pid: pid_t) -> Bool {

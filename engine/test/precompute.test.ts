@@ -47,7 +47,7 @@ test("model user messages include habits on the next refresh only when a repo ha
     await until(() => compute.get(repo, context).state === "ready");
     await until(() => requests.length === 1);
     expect(user(0)).not.toContain("[habits]");
-    expect(requests[0][0].content).toContain("[habits] 只用来学习用户的说话习惯");
+    expect(requests[0][0].content).toContain("[habits] 只用来学习用户的措辞和交付偏好");
     habits.recordSuggestion({ repoPath: repo, event: "corrected", text: "先跑失败用例，把第一条报错贴出来。" });
     habits.recordSuggestion({ repoPath: repo, event: "adopted", text: "检查导出时空值怎么处理。" });
     habits.recordSuggestion({ repoPath: "/unrelated", event: "corrected", text: "Another repository" });
@@ -58,7 +58,7 @@ test("model user messages include habits on the next refresh only when a repo ha
     await until(() => requests.length === 2 && compute.get(repo, context).state === "ready");
     expect(user(1).slice(user(1).indexOf("[habits]"))).toBe([
       "[habits]",
-      "用户最近自己改写/亲自发出的请求（最能代表其真实意图和说话习惯；也列出用户采纳的建议）",
+      "用户最近自己改写/亲自发出的请求（优先学改后采用的措辞和交付方式，再参考直接采纳的建议）",
       "- 自己改写/发出：先跑失败用例，把第一条报错贴出来。",
       "- 采纳建议：检查导出时空值怎么处理。",
       "",
@@ -223,7 +223,7 @@ test("filesystem watch refreshes the recap when a roadmap is added, edited or re
   }
 });
 
-test("BYOK requests a plain-language brief without parentheses and validates JSON limits", async () => {
+test("BYOK requests longer distinct suggestions and validates JSON limits", async () => {
   const adapter: ContextAdapter = {
     id: "progress", watchPaths: () => [],
     async collect() { return { id: this.id, text: "PASSWORD=weak\n队列已接通", tasks: ["验证并发重试"] }; },
@@ -253,12 +253,10 @@ test("BYOK requests a plain-language brief without parentheses and validates JSO
     expect(payload.temperature).toBe(0.25);
     expect(payload.messages.map((message: { role: string }) => message.role)).toEqual(["system", "user"]);
     for (const constraint of ["简体中文", "大白话", "最近会话末尾几轮", "Git 当前改动、最近提交", "未完成待办",
-      "严禁编造", "请求语气", "1–3 条", "绝不返回空数组 []", "彼此互补", "单行", "12–28", `${promptLimits.main} 个汉字`, `${promptLimits.total} 个汉字`,
-      "30–70 个汉字", `${promptLimits.anchor} 个汉字`, "验收标准", "示例一", "示例二",
-      "禁止使用中文或英文括号", "用中文逗号接在主句后", "禁止回答腔", "viewports",
+      "严禁编造", "2–3 条", "不能只给同一句加几个字", "单行", "12–28", `${promptLimits.main} 个汉字`, `${promptLimits.total} 个汉字`,
+      "50–90 字", "40–80 字", `${promptLimits.anchor} 个汉字`, "交付形式", "每条以动词开头", "禁止回答腔", "viewport",
       "80 个汉字", "300 个 UTF-8 字节", "roadmap", "opening_goal", "recap_note", "120 个汉字"]) {
-      const instruction = constraint === "viewports" ? "viewport" : constraint;
-      expect(payload.messages[0].content).toContain(instruction);
+      expect(payload.messages[0].content).toContain(constraint);
     }
     expect(payload.messages[1].content).toContain("未完成待办：\n- 验证并发重试");
     expect(payload.messages[1].content).toContain("[roadmap]\nPLAN.md\n下一步：验证并发重试");
@@ -650,7 +648,7 @@ test("a blank draft sends the latest matched answer and longer history before pr
     expect(prompt).not.toContain("fixture-hidden-key");
     expect(prompt).toContain("[codex]\nuser: 五轮之前的相关约束");
     expect(prompt.match(/^\[(\w+)\]$/gmu)).toEqual([
-      "[viewport]", "[last_turn]", "[recent_intent]", "[codex]", "[git]", "[progress]", "[chain_roadmap]", "[roadmap]",
+      "[viewport]", "[last_turn]", "[recent_intent]", "[codex]", "[git]", "[target_app]", "[progress]", "[chain_roadmap]", "[roadmap]",
     ]);
     const draft = { ...base, draftText: "修复导出列" };
     await until(() => compute.get("/repo", draft).state === "ready");
@@ -1310,7 +1308,7 @@ test("a new viewportText during computation discards the in-flight result", asyn
 });
 
 test("a recovered cloud prompt reaches the published brief instead of the offline test prompt", async () => {
-  const kept = "Check CSV " + "测".repeat(49);
+  const kept = "Check CSV " + "测".repeat(promptLimits.main + 1);
   const fetcher = (async () => modelResponse({
     ...exportCloudBrief,
     next_prompts: ["继续", kept + "；" + "再检查编码".repeat(50), "以下是三条建议"],
@@ -1418,4 +1416,38 @@ test("a draft-grounded continuation is assessed as the text the user will actual
     expect(ready(compute, repo, ctx).next_prompts).toEqual(["先列出复现步骤并补上覆盖空值的回归测试"]);
     expect(calls).toBe(1);
   } finally { compute.close(); }
+});
+
+test("cloud briefs expose complete streaming rows before metadata and keep dismissed wording behind new rows", async () => {
+  const options = { sessionKey: "chat", appBundle: "com.deepseek.dsh" };
+  const rejected = "评估两种导出格式的限制，把已知区别列成表格";
+  const first = "整理现有导出反馈，把可复现和待核实的问题分开列成表格";
+  const second = "核对导出约束，写一份给用户确认的格式清单";
+  const habits = new HabitStore(":memory:");
+  habits.recordSuggestion({ repoPath: "/repo", event: "dismissed", text: rejected });
+  let request: { stream: boolean; messages: { content: string }[] } | undefined;
+  const { readable, writable } = new TransformStream<Uint8Array>();
+  const writer = writable.getWriter();
+  const encoder = new TextEncoder();
+  const send = (delta: string) => writer.write(encoder.encode("data: " + JSON.stringify({
+    choices: [{ delta: { content: delta } }],
+  }) + "\n\n"));
+  const fetcher = (async (_url: URL, init: RequestInit) => {
+    request = JSON.parse(String(init.body));
+    return new Response(readable, { headers: { "content-type": "text/event-stream" } });
+  }) as typeof fetch;
+  const compute = new Precompute([], { API_KEY: "fixture" }, 5, 0, fetcher, undefined, undefined, { habits });
+  try {
+    expect(compute.get("/repo", options).state).toBe("pending");
+    await until(() => request !== undefined);
+    expect(request!.stream).toBe(true);
+    expect(request!.messages[1].content).toContain("目标是 DeepSeek");
+    await send(`{"next_prompts":[${JSON.stringify(rejected)},${JSON.stringify(first)},`);
+    await until(() => compute.get("/repo", options).brief?.next_prompts[0] === first);
+    expect(compute.get("/repo", options)).toMatchObject({ state: "pending", brief: { next_prompts: [first] } });
+    await send(`${JSON.stringify(second)}],"status_line":"整理导出反馈","compact_brief":"待核对导出约束"}`);
+    await writer.close();
+    await until(() => compute.get("/repo", options).state === "ready");
+    expect(ready(compute, "/repo", options).next_prompts).toEqual([first, second, rejected]);
+  } finally { compute.close(); habits.close(); }
 });

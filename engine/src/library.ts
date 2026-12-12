@@ -204,8 +204,8 @@ export class PromptLibrary {
     return candidates.map(prompt => ({ prompt, score: HabitStore.scoreFor(scores, prompt) }))
       .filter(({ score }) => score > 0)
       .sort((a, b) => b.score - a.score || a.prompt.name.localeCompare(b.prompt.name))
-      .slice(0, Math.max(0, limit))
       .filter(({ prompt }) => prompt.source !== "template" || !personalIds?.has(prompt.id))
+      .slice(0, Math.max(0, limit))
       .map(({ prompt: { name, description } }) => ({
         name: Array.from(name).slice(0, 80).join(""), description: Array.from(description).slice(0, 160).join(""),
       }));
