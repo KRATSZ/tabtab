@@ -3,10 +3,11 @@ import { chmod, lstat, mkdir, unlink } from "node:fs/promises";
 import { createServer, createConnection } from "node:net";
 import { dirname, isAbsolute, normalize } from "node:path";
 import { Completion } from "./completion";
-import type { HabitStore } from "./habits";
+import { isSuggestionEvent, type HabitStore } from "./habits";
 import type { PromptLibrary } from "./library";
 import type { Precompute } from "./precompute";
 import { validMainlineSteps, type MainlineStore } from "./mainline";
+import { PhraseMissing, validPhraseId, validPhraseName, validPhraseText, type PhraseStore } from "./phrases";
 
 const maxRequest = 512 * 1024;
 const maxPendingResponse = 4 * 1024 * 1024;
@@ -41,18 +42,20 @@ function optional(value: unknown, max: number, multiline = false): Optional {
   return control ? { ok: false } : { ok: true, value };
 }
 
-const sessionFields = { sessionKey: 512, sessionTitle: 512, appBundle: 256, draftText: 4000, viewportText: 4000 } as const;
+const sessionFields = { sessionKey: 512, sessionTitle: 512, appBundle: 256, draftText: 4000, viewportText: 4000,
+  verificationAnswer: 180 } as const;
 
 function sessionParams(params: Record<string, unknown>) {
   const repo = repoPath(params.repoPath);
-  if (!repo || (params.force !== undefined && typeof params.force !== "boolean")) return;
+  if (!repo || (params.force !== undefined && typeof params.force !== "boolean")
+    || (params.supportsVerification !== undefined && typeof params.supportsVerification !== "boolean")) return;
   const ctx: Partial<Record<keyof typeof sessionFields, string | undefined>> = {};
   for (const field of Object.keys(sessionFields) as (keyof typeof sessionFields)[]) {
     const value = optional(params[field], sessionFields[field], field === "draftText" || field === "viewportText");
     if (!value.ok) return;
     ctx[field] = value.value;
   }
-  return { repo, ctx: { ...ctx, force: params.force === true } };
+  return { repo, ctx: { ...ctx, force: params.force === true, supportsVerification: params.supportsVerification === true } };
 }
 
 const rpcError = (code: number, message: string, id: unknown = null) =>
@@ -70,9 +73,9 @@ type Reply = ReturnType<typeof replyTo>;
 const encodeReply = (value: unknown) => value === undefined ? undefined : JSON.stringify(value);
 
 export function router(precompute: Precompute, completion = new Completion(),
-                       { habits, library, mainlines, configurationIssue, cloudEnabled }: {
+                       { habits, library, mainlines, phrases, configurationIssue, cloudEnabled }: {
                          habits?: HabitStore; library?: PromptLibrary; configurationIssue?: string; cloudEnabled?: boolean;
-                         mainlines?: MainlineStore;
+                         mainlines?: MainlineStore; phrases?: PhraseStore;
                        } = {}) {
   const cloudState = { cloud_enabled: cloudEnabled, configuration_issue: configurationIssue };
   const active = new WeakMap<AbortSignal, AbortController>();
@@ -97,6 +100,68 @@ export function router(precompute: Precompute, completion = new Completion(),
       return success({ recorded: true });
     } catch {
       return fail(-32603, "Feedback write failed");
+    }
+  }
+
+  function recordSuggestion(params: Record<string, unknown>, { fail, success }: Reply) {
+    const repo = repoPath(params.repoPath);
+    const { event, text, eventId, adoptionId, editedTimes } = params;
+    if (!repo || !isSuggestionEvent(event) || typeof text !== "string" || text.length > 65_536 ||
+        (eventId !== undefined && !identifier(eventId)) ||
+        (adoptionId !== undefined && (event !== "corrected" || !identifier(adoptionId))) ||
+        (editedTimes !== undefined && (event !== "corrected" || typeof editedTimes !== "number"
+          || !Number.isInteger(editedTimes) || editedTimes < 1 || editedTimes > 10_000))) return fail(-32602, "Invalid suggestion feedback");
+    if (!habits) return fail(-32603, "Habits unavailable");
+    try {
+      habits.recordSuggestion({ repoPath: repo, event, text, eventId,
+        adoptionId: adoptionId as string | undefined, editedTimes: editedTimes as number | undefined });
+      return success({ recorded: true });
+    } catch {
+      return fail(-32603, "Feedback write failed");
+    }
+  }
+
+  function phraseRequest(method: string, params: Record<string, unknown>, { fail, success }: Reply) {
+    const { id, name, text, candidateId } = params;
+    const repo = repoPath(params.repoPath);
+    const invalid = () => fail(-32602, "Invalid phrase parameters");
+    try {
+      switch (method) {
+        case "phrases.list":
+          if (Object.keys(params).length) return invalid();
+          if (phrases) return success({ entries: phrases.list() });
+          break;
+        case "phrases.save":
+          if ((id !== undefined && !validPhraseId(id)) || !validPhraseName(name) || !validPhraseText(text)) return invalid();
+          if (phrases) return success({ entry: phrases.save({ id: id as string | undefined, name, text }) });
+          break;
+        case "phrases.delete":
+          if (!validPhraseId(id)) return invalid();
+          if (phrases) {
+            phrases.delete(id);
+            return success({ ok: true });
+          }
+          break;
+        case "phrases.suggestions":
+          if (!repo) return invalid();
+          if (phrases) return success({ candidates: phrases.suggestions(repo) });
+          break;
+        case "phrases.accept":
+        case "phrases.dismiss":
+          if (!repo || typeof candidateId !== "string" || !/^[0-9a-f]{64}$/u.test(candidateId) ||
+              (method === "phrases.accept" && name !== undefined && !validPhraseName(name))) return invalid();
+          if (phrases) {
+            if (method === "phrases.accept")
+              return success({ entry: phrases.accept(repo, candidateId, name as string | undefined) });
+            phrases.dismiss(repo, candidateId);
+            return success({ ok: true });
+          }
+          break;
+      }
+      return fail(-32603, "Phrase storage unavailable");
+    } catch (error) {
+      if (error instanceof PhraseMissing) return fail(-32602, "Phrase or candidate is no longer available");
+      return fail(-32603, "Phrase storage failed");
     }
   }
 
@@ -179,6 +244,15 @@ export function router(precompute: Precompute, completion = new Completion(),
       }
       case "feedback.record":
         return recordFeedback(params, reply);
+      case "feedback.suggestion":
+        return recordSuggestion(params, reply);
+      case "phrases.list":
+      case "phrases.save":
+      case "phrases.delete":
+      case "phrases.suggestions":
+      case "phrases.accept":
+      case "phrases.dismiss":
+        return phraseRequest(method, params, reply);
       case "complete.suggest":
         return suggest(params, client, reply);
       default:

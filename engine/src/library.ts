@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { lstat, readdir } from "node:fs/promises";
-import { basename, extname, join } from "node:path";
+import { basename, dirname, extname, join } from "node:path";
 import { readPart } from "./adapters";
 import { HabitStore, type PromptIdentity } from "./habits";
 
@@ -12,6 +12,7 @@ export interface LibraryPrompt extends PromptIdentity {
 }
 
 type Source = "skill" | "command" | "project-command" | "template";
+export type PhraseOrigin = "preset" | "user" | "discovered";
 interface Entry { stamp: string; prompt?: LibraryPrompt; trigger?: LibraryTrigger }
 interface Root {
   path: string;
@@ -22,6 +23,7 @@ interface Root {
 }
 
 const maxFileBytes = 64 * 1024;
+export const templatesDirectory = (home: string) => join(home, "Library/Application Support/PromptTab/templates");
 const asObject = (value: unknown) =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 const line = (value: string) => value.replace(/[\p{Cc}\u2028\u2029]+/gu, " ").trim().slice(0, 512);
@@ -37,7 +39,9 @@ function markdown(text: string) {
   return { meta, body: lines.slice(end + 1).join("\n") };
 }
 
-function parse(source: Source, id: string, raw: string, json: boolean): Omit<Entry, "stamp"> {
+function parse(source: Source, id: string, raw: string, json: boolean): {
+  prompt: LibraryPrompt; trigger: LibraryTrigger; origin?: PhraseOrigin;
+} {
   if (!raw.trim()) throw new Error("Empty file");
   const decoded: unknown = json ? JSON.parse(raw.replace(/^\uFEFF/, "")) : undefined;
   const jsonObject = asObject(decoded);
@@ -55,11 +59,16 @@ function parse(source: Source, id: string, raw: string, json: boolean): Omit<Ent
     if ((trigger !== "/" && trigger !== "$") || typeof document.body !== "string") throw new Error("Invalid template");
     const text = document.body.replaceAll("\r\n", "\n").trim();
     if (!text || /[\p{Cc}\u2028\u2029]/u.test(text.replace(/[\n\t]/g, ""))) throw new Error("Invalid template body");
-    return { trigger, prompt: { source, id, name, description, text } };
+    const origin = meta.origin === "preset" || meta.origin === "discovered" ? meta.origin : "user";
+    return { trigger, origin, prompt: { source, id, name, description, text } };
   }
   if (/\s|[\p{Cc}/$]/u.test(name)) throw new Error("Invalid invocation name");
   const trigger = source === "skill" ? "$" : "/";
   return { trigger, prompt: { source, id, name, description, text: trigger + name } };
+}
+
+export function parseTemplate(id: string, raw: string) {
+  return parse("template", id, raw, extname(id) === ".json");
 }
 
 function match(query: string, { name, description, id, source }: LibraryPrompt) {
@@ -96,7 +105,7 @@ export class PromptLibrary {
     return [
       [join(this.home, ".codex/skills"), "skill"],
       [join(this.home, ".claude/commands"), "command"],
-      [join(this.home, "Library/Application Support/PromptTab/templates"), "template"],
+      [templatesDirectory(this.home), "template"],
     ];
   }
 
@@ -123,6 +132,15 @@ export class PromptLibrary {
     const previous = root.entries;
     const next = new Map<string, Entry>();
     try {
+      if (source === "template") {
+        // None of the three application-support components may redirect the library.
+        for (let ancestor = dirname(path), remaining = 3; remaining > 0; ancestor = dirname(ancestor), remaining--) {
+          if (!(await lstat(ancestor)).isDirectory()) {
+            root.entries = next;
+            return;
+          }
+        }
+      }
       if (isProject && !(await lstat(join(path, ".."))).isDirectory()) {
         root.entries = next;
         return;
@@ -170,16 +188,33 @@ export class PromptLibrary {
     }
   }
 
-  async search(query: string, trigger: LibraryTrigger, repo: string): Promise<LibraryPrompt[]> {
+  private async candidates(repo: string, trigger?: LibraryTrigger) {
     const roots = [...this.globalRoots(), [join(repo, ".claude/commands"), "project-command"] as const]
       .map(([path, source]) => this.root(path, source));
     await Promise.all(roots.map(root => root.pending ?? (root.scanned ? undefined : this.refresh(root))));
     const candidates = roots.flatMap(root => [...root.entries.values()]
-      .flatMap(entry => entry.trigger === trigger && entry.prompt ? [entry.prompt] : []));
+      .flatMap(entry => entry.prompt && (!trigger || entry.trigger === trigger) ? [entry.prompt] : []));
     const projectNames = new Set(candidates.filter(prompt => prompt.source === "project-command").map(prompt => prompt.name));
+    return candidates.filter(prompt => prompt.source !== "command" || !projectNames.has(prompt.name));
+  }
+
+  async topEntries(repo: string, limit = 5, personalIds?: ReadonlySet<string>): Promise<Pick<LibraryPrompt, "name" | "description">[]> {
+    const candidates = await this.candidates(repo);
+    const scores = this.habits.scores(candidates, repo);
+    return candidates.map(prompt => ({ prompt, score: HabitStore.scoreFor(scores, prompt) }))
+      .filter(({ score }) => score > 0)
+      .sort((a, b) => b.score - a.score || a.prompt.name.localeCompare(b.prompt.name))
+      .slice(0, Math.max(0, limit))
+      .filter(({ prompt }) => prompt.source !== "template" || !personalIds?.has(prompt.id))
+      .map(({ prompt: { name, description } }) => ({
+        name: Array.from(name).slice(0, 80).join(""), description: Array.from(description).slice(0, 160).join(""),
+      }));
+  }
+
+  async search(query: string, trigger: LibraryTrigger, repo: string): Promise<LibraryPrompt[]> {
+    const candidates = await this.candidates(repo, trigger);
     const lowerQuery = query.toLowerCase();
-    const matched = candidates.filter(prompt => prompt.source !== "command" || !projectNames.has(prompt.name))
-      .map(prompt => ({ prompt, match: match(lowerQuery, prompt) })).filter(item => item.match > 0);
+    const matched = candidates.map(prompt => ({ prompt, match: match(lowerQuery, prompt) })).filter(item => item.match > 0);
     const scores = this.habits.scores(matched.map(item => item.prompt), repo);
     return matched.sort((a, b) =>
       HabitStore.scoreFor(scores, b.prompt) - HabitStore.scoreFor(scores, a.prompt) ||

@@ -4,7 +4,9 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { GitAdapter, ProgressAdapter, RoadmapAdapter, type ContextAdapter, type ContextChunk, type SessionContext } from "../src/adapters";
 import { normalizePrompts, promptLimits } from "../src/brief";
-import { Precompute, cacheKey, defaultDebounceMs, defaultPollMs, idleTimeoutMs } from "../src/precompute";
+import { HabitStore } from "../src/habits";
+import { PromptLibrary } from "../src/library";
+import { Precompute, cacheKey, defaultDebounceMs, defaultPollMs, idleTimeoutMs, modelContextLimit, renderModelContext } from "../src/precompute";
 
 async function until(predicate: () => boolean, timeout = 2_000) {
   const deadline = Date.now() + timeout;
@@ -26,6 +28,47 @@ const tasksAdapter = (collect: (repo: string, session?: SessionContext) => strin
   },
 }) satisfies ContextAdapter;
 
+test("model user messages include habits on the next refresh only when a repo has samples or scored templates", async () => {
+  const habits = new HabitStore(":memory:", () => 1234);
+  const repo = join(import.meta.dir, "fixtures/repo");
+  const library = new PromptLibrary(join(import.meta.dir, "fixtures/home"), habits, () => {});
+  const requests: { role: string; content: string }[][] = [];
+  const fetcher = (async (_url: unknown, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)).messages);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      status_line: "正在检查回归问题", next_prompts: ["检查刚才的回归问题，先补一条覆盖空值的测试"],
+      compact_brief: "需要检查回归问题。", recap_note: "还在检查回归问题。",
+    }) } }] });
+  }) as typeof fetch;
+  const compute = new Precompute([], { API_KEY: "test-key" }, 10, 0, fetcher, undefined, undefined, { habits, library });
+  const user = (index: number) => requests[index].find(message => message.role === "user")?.content ?? "";
+  const context = { sessionKey: "habits-test", draftText: "检查导出回归问题", viewportText: "正在核对导出测试" };
+  try {
+    await until(() => compute.get(repo, context).state === "ready");
+    await until(() => requests.length === 1);
+    expect(user(0)).not.toContain("[habits]");
+    expect(requests[0][0].content).toContain("[habits] 只用来学习用户的说话习惯");
+    habits.recordSuggestion({ repoPath: repo, event: "corrected", text: "先跑失败用例，把第一条报错贴出来。" });
+    habits.recordSuggestion({ repoPath: repo, event: "adopted", text: "检查导出时空值怎么处理。" });
+    habits.recordSuggestion({ repoPath: "/unrelated", event: "corrected", text: "Another repository" });
+    habits.record({ repoPath: repo, source: "skill", id: "deep-review", event: "adopted" });
+    expect(compute.get(repo, context).state).toBe("ready");
+    expect(requests).toHaveLength(1);
+    compute.refresh(repo, context);
+    await until(() => requests.length === 2 && compute.get(repo, context).state === "ready");
+    expect(user(1).slice(user(1).indexOf("[habits]"))).toBe([
+      "[habits]",
+      "用户最近自己改写/亲自发出的请求（最能代表其真实意图和说话习惯；也列出用户采纳的建议）",
+      "- 自己改写/发出：先跑失败用例，把第一条报错贴出来。",
+      "- 采纳建议：检查导出时空值怎么处理。",
+      "",
+      "用户常用的提示词模板",
+      "- deep-review：Review code for regressions.",
+    ].join("\n"));
+    expect(user(1)).toStartWith("[draft]\n检查导出回归问题\n\n[viewport]\n正在核对导出测试");
+  } finally { compute.close(); library.close(); habits.close(); }
+});
+
 test("missing BYOK summarizes progress and suggests TODOs without making a network request", async () => {
   const git: ContextAdapter = {
     id: "git", watchPaths: () => [],
@@ -41,9 +84,9 @@ test("missing BYOK summarizes progress and suggests TODOs without making a netwo
     const brief = ready(compute, repo);
     expect(brief.status_line).toBe("fixture 分支刚改了 1 个文件，改动还没验证");
     expect(brief.next_prompts).toEqual([
-      "检查刚改的几个文件并跑测试（涉及 1 个改动文件）",
-      "继续处理未完成的待办（验证剪贴板恢复）",
-      "继续处理未完成的待办（测试断线重连）",
+      "检查刚改的几个文件并跑测试，涉及 1 个改动文件",
+      "继续处理未完成的待办，验证剪贴板恢复",
+      "继续处理未完成的待办，测试断线重连",
     ]);
     expect(Buffer.byteLength(brief.compact_brief)).toBeLessThanOrEqual(300);
     expect(brief.compact_brief).toContain("宿主已连上引擎。");
@@ -66,7 +109,8 @@ test.each([
     await writeFile(join(repo, name), contents);
     await until(() => compute.get(repo).state === "ready");
     const prompts = ready(compute, repo).next_prompts;
-    expect(prompts).toEqual([`跑一下项目已有的测试（${command}）`]);
+    expect(prompts).toEqual([`跑一下项目已有的测试，命令是 ${command}`]);
+    expect(prompts.join("")).not.toMatch(/[（）()]/u);
     expect(normalizePrompts(prompts)).toEqual(prompts);
   } finally {
     compute.close();
@@ -79,7 +123,7 @@ test("the offline test fallback ignores missing, unusable and linked test declar
   const compute = new Precompute([new GitAdapter()], {}, 30, 0);
   try {
     await until(() => compute.get(repo).state === "ready");
-    expect(ready(compute, repo).next_prompts).toEqual(["先摸清项目从哪跑测试（查找项目已有的测试命令）"]);
+    expect(ready(compute, repo).next_prompts).toEqual(["先摸清项目从哪跑测试，查找项目已有的测试命令"]);
     await writeFile(join(repo, "package.json"), '{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}');
     await writeFile(join(repo, "Makefile"), "# test:\ntest := unused\n");
     await mkdir(join(repo, "nested"));
@@ -87,7 +131,7 @@ test("the offline test fallback ignores missing, unusable and linked test declar
     await symlink("nested/pyproject.toml", join(repo, "pyproject.toml"));
     compute.refresh(repo);
     await until(() => compute.get(repo).state === "ready");
-    expect(ready(compute, repo).next_prompts).toEqual(["先摸清项目从哪跑测试（查找项目已有的测试命令）"]);
+    expect(ready(compute, repo).next_prompts).toEqual(["先摸清项目从哪跑测试，查找项目已有的测试命令"]);
   } finally {
     compute.close();
     await rm(repo, { recursive: true, force: true });
@@ -108,10 +152,10 @@ test("an available repository test command leaves draft, viewport and matched th
   try {
     await writeFile(join(repo, "Makefile"), "test:\n\t@true\n");
     const cases = [
-      [{ sessionKey: "draft", draftText: "修复草稿丢失" }, "先查清并处理这个问题（草稿丢失）"],
-      [{ sessionKey: "viewport", viewportText: "修复界面闪烁" }, "先查清并处理这个问题（界面闪烁）"],
-      [{ sessionKey: "matched" }, "先查清并处理这个问题（会话丢失）"],
-      [{ sessionKey: "visible-filler", viewportText: "谢谢" }, "先摸清项目从哪跑测试（查找项目已有的测试命令）"],
+      [{ sessionKey: "draft", draftText: "修复草稿丢失" }, "，先核对现状，再给出可以验证的处理结果"],
+      [{ sessionKey: "viewport", viewportText: "修复界面闪烁" }, "先查清并处理这个问题，界面闪烁"],
+      [{ sessionKey: "matched" }, "先查清并处理这个问题，会话丢失"],
+      [{ sessionKey: "visible-filler", viewportText: "谢谢" }, "先摸清项目从哪跑测试，查找项目已有的测试命令"],
     ] as const;
     for (const [context, expected] of cases) {
       await until(() => compute.get(repo, context).state === "ready");
@@ -179,7 +223,7 @@ test("filesystem watch refreshes the recap when a roadmap is added, edited or re
   }
 });
 
-test("BYOK requests a plain-language brief with the bracket format and validates JSON limits", async () => {
+test("BYOK requests a plain-language brief without parentheses and validates JSON limits", async () => {
   const adapter: ContextAdapter = {
     id: "progress", watchPaths: () => [],
     async collect() { return { id: this.id, text: "PASSWORD=weak\n队列已接通", tasks: ["验证并发重试"] }; },
@@ -206,10 +250,13 @@ test("BYOK requests a plain-language brief with the bracket format and validates
     expect(endpoint).toBe("https://example.test/v1/chat/completions");
     const payload = JSON.parse(body);
     expect(payload.response_format).toEqual({ type: "json_object" });
+    expect(payload.temperature).toBe(0.25);
     expect(payload.messages.map((message: { role: string }) => message.role)).toEqual(["system", "user"]);
     for (const constraint of ["简体中文", "大白话", "最近会话末尾几轮", "Git 当前改动、最近提交", "未完成待办",
       "严禁编造", "请求语气", "1–3 条", "绝不返回空数组 []", "彼此互补", "单行", "12–28", `${promptLimits.main} 个汉字`, `${promptLimits.total} 个汉字`,
-      "全角括号", "禁止回答腔", "viewports", "80 个汉字", "300 个 UTF-8 字节", "roadmap", "opening_goal", "recap_note", "120 个汉字"]) {
+      "30–70 个汉字", `${promptLimits.anchor} 个汉字`, "验收标准", "示例一", "示例二",
+      "禁止使用中文或英文括号", "用中文逗号接在主句后", "禁止回答腔", "viewports",
+      "80 个汉字", "300 个 UTF-8 字节", "roadmap", "opening_goal", "recap_note", "120 个汉字"]) {
       const instruction = constraint === "viewports" ? "viewport" : constraint;
       expect(payload.messages[0].content).toContain(instruction);
     }
@@ -255,16 +302,16 @@ test("an exact Codex match comes before project context and supplies the offline
   try {
     await until(() => compute.get("/repo", codexWindow).state === "ready");
     const prompt = messages.get("user") ?? "";
-    expect(prompt.startsWith(`[codex]\nuser: ${codexRequest}`)).toBe(true);
+    expect(prompt.startsWith(`[recent_intent]\n- ${codexRequest}\n\n[codex]\nuser: ${codexRequest}`)).toBe(true);
     expect(prompt).toContain("[progress]");
-    expect(prompt).not.toContain("[roadmap]");
+    expect(prompt.indexOf("[roadmap]")).toBeGreaterThan(prompt.indexOf("[codex]"));
     const brief = ready(compute, "/repo", codexWindow);
     // The status names the topic instead of echoing the user's request back verbatim.
     expect(brief.status_line).toBe("正在聊「会话里的重复弹窗」");
     expect(brief.next_prompts).toEqual([
-      "先查清并处理这个问题并补测试（会话里的重复弹窗）",
-      "检查刚改的几个文件并跑测试（涉及 1 个改动文件）",
-      "继续处理未完成的待办（检查重试次数）",
+      "先查清并处理这个问题并补测试，会话里的重复弹窗",
+      "检查刚改的几个文件并跑测试，涉及 1 个改动文件",
+      "继续处理未完成的待办，检查重试次数",
     ]);
     expect(brief.compact_brief).toContain(codexRequest);
   } finally { compute.close(); }
@@ -287,8 +334,8 @@ test("offline Codex brief compares Freehand and Pi and suggests the final reply'
     await until(() => compute.get("/repo", codexWindow).state === "ready");
     const { next_prompts } = ready(compute, "/repo", codexWindow);
     expect(next_prompts).toEqual([
-      "比较一下两者哪个更合适（freehand 和 PI、项目适用性）",
-      "跑一轮对比测试（NMI 预测核验任务）",
+      "比较一下两者哪个更合适，freehand 和 PI、项目适用性",
+      "跑一轮对比测试，NMI 预测核验任务",
     ]);
     expect(normalizePrompts(next_prompts)).toEqual(next_prompts);
   } finally { compute.close(); }
@@ -301,8 +348,8 @@ test("a recent Codex fallback leaves the offline brief at repository scope", asy
     const brief = ready(compute, "/repo", codexWindow);
     expect(brief.status_line).toBe("main 分支刚改了 1 个文件，改动还没验证");
     expect(brief.next_prompts).toEqual([
-      "检查刚改的几个文件并跑测试（涉及 1 个改动文件）",
-      "继续处理未完成的待办（检查重试次数）",
+      "检查刚改的几个文件并跑测试，涉及 1 个改动文件",
+      "继续处理未完成的待办，检查重试次数",
     ]);
     expect(brief.compact_brief).toContain("queue.ts");
     expect(brief.recap_note).toContain("完善断线恢复");
@@ -311,16 +358,18 @@ test("a recent Codex fallback leaves the offline brief at repository scope", asy
   } finally { compute.close(); }
 });
 
-test("the cloud prompt labels a recent Codex fallback and keeps roadmap and progress ahead of it", async () => {
+test("the no-draft cloud prompt labels unmatched history and puts project records last", async () => {
   const { compute, messages } = captureThreadBriefRequest("recent");
   try {
     await until(() => compute.get("/repo", codexWindow).state === "ready");
     const prompt = messages.get("user") ?? "";
     expect(prompt).toContain(`[codex]\n[未定位] 以下为同仓库最近的一条记录\nuser: ${codexRequest}`);
+    expect(prompt).not.toContain("[recent_intent]");
+    expect(prompt).not.toContain("[last_turn]");
     expect(prompt).toContain("[roadmap]\nPLAN.md");
     expect(prompt).toContain("[progress]\n队列已接通");
-    expect(prompt.indexOf("[roadmap]")).toBeLessThan(prompt.indexOf("[codex]"));
-    expect(prompt.indexOf("[progress]")).toBeLessThan(prompt.indexOf("[codex]"));
+    expect(prompt.indexOf("[roadmap]")).toBeGreaterThan(prompt.indexOf("[codex]"));
+    expect(prompt.indexOf("[progress]")).toBeGreaterThan(prompt.indexOf("[codex]"));
     const instructions = messages.get("system") ?? "";
     expect(instructions).toContain("标记片段只能作为同仓库的背景参考");
     expect(instructions).toMatch(/status_line 和 next_prompts[^\n]*写仓库整体状态和下一步/u);
@@ -532,13 +581,105 @@ test("the cloud brief sees scrubbed draft text before the viewport and matched t
     const prompt = messages.get("user") ?? "";
     const cleaned = "增加会话刷新取消按钮\n[REDACTED]\n补状态测试\n";
     const draft = (cleaned + "长".repeat(4_100)).slice(0, 4_000);
-    expect(prompt.startsWith(`[draft]\n${draft}\n\n[viewport]\n${ctx.viewportText}\n\n[codex]\n`)).toBe(true);
+    expect(prompt.startsWith(`[draft]\n${draft}\n\n[viewport]\n${ctx.viewportText}\n\n[recent_intent]\n- ${codexRequest}\n\n[codex]\n`)).toBe(true);
     expect(prompt).not.toContain("hidden-draft-value");
     expect(prompt).not.toContain("[roadmap]");
     const instructions = messages.get("system") ?? "";
     expect(instructions).toContain("[draft] 是输入框里的草稿，可信度最高");
     expect(instructions).toContain("[viewport] 是屏幕上可见的其他文字");
   } finally { compute.close(); }
+});
+
+test("the actual user message keeps visible intent and scrubbed diffs within its shared budget", async () => {
+  const root = await mkdtemp(join(tmpdir(), "prompt-tab-context-"));
+  const chunk: ContextChunk = { id: "codex", activeThreadId: "thread", threadMatch: "exact",
+    userTurns: ["核对重新连接后的状态", "好的，谢谢", "检查重试结果 private-fixture-key", "继续"],
+    text: "对话".repeat(7000),
+  };
+  const adapter = (data: ContextChunk): ContextAdapter => ({ id: data.id, watchPaths: () => [], collect: async () => data });
+  let sent = "";
+  const fetcher = (async (_url: URL, options: RequestInit) => {
+    sent = JSON.parse(String(options.body)).messages[1].content;
+    return new Response(null, { status: 503 });
+  }) as typeof fetch;
+  const compute = new Precompute([
+    adapter({ id: "progress", text: "以前的进度".repeat(4000) }), new GitAdapter(), adapter(chunk),
+  ], { API_KEY: "private-fixture-key" }, 5, 0, fetcher);
+  try {
+    expect(Bun.spawnSync(["git", "-C", root, "init"]).exitCode).toBe(0);
+    await writeFile(join(root, "retry.ts"), "const retryCount = 3;\nconst detail = 'private-fixture-key';\n");
+    expect(Bun.spawnSync(["git", "-C", root, "add", "retry.ts"]).exitCode).toBe(0);
+    const context = { draftText: "核对重试", viewportText: "刚完成修改" };
+    await until(() => compute.get(root, context).state === "ready");
+    expect(sent).toStartWith("[draft]\n核对重试\n\n[viewport]\n刚完成修改\n\n[recent_intent]\n- 核对重新连接后的状态\n- 检查重试结果 [REDACTED]\n\n[codex]\n");
+    expect(sent).toContain("[recent_changes]\nretry.ts\n+ const retryCount = 3;\n+ const detail = '[REDACTED]';");
+    expect(sent).not.toContain("private-fixture-key");
+    expect(sent).not.toContain("[progress]");
+    expect(sent.length).toBeLessThanOrEqual(modelContextLimit);
+    expect(sent.length).toBeGreaterThan(modelContextLimit - 5);
+  } finally {
+    compute.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a blank draft sends the latest matched answer and longer history before project records", async () => {
+  const thread: ContextChunk = {
+    id: "codex", activeThreadId: "matched", threadMatch: "exact",
+    text: "user: 检查导出\nassistant: 旧的短片段",
+    recentDialogue: "user: 五轮之前的相关约束\nuser: 检查导出\nassistant: 检查结束",
+    lastAssistant: "测试失败：导出缺列。\n要用 fixture-hidden-key 重查吗？",
+  };
+  const chunks: ContextChunk[] = [
+    { id: "progress", text: "历史进度" }, thread,
+    { id: "roadmap", text: "PLAN.md\n- [ ] 另一个需求" }, { id: "git", text: "导出有改动" },
+  ];
+  let prompt = "";
+  const fetcher = (async (_url: URL, request: RequestInit) => {
+    prompt = JSON.parse(String(request.body)).messages[1].content;
+    return new Response(null, { status: 503 });
+  }) as typeof fetch;
+  const compute = new Precompute(chunks.map(chunk => ({ id: chunk.id, watchPaths: () => [], collect: async () => chunk })),
+    { API_KEY: "fixture-hidden-key" }, 5, 0, fetcher);
+  const base = { appBundle: "com.openai.codex", viewportText: "屏幕可见区" };
+  try {
+    const blank = { ...base, draftText: " \n " };
+    await until(() => compute.get("/repo", blank).state === "ready");
+    expect(prompt).toStartWith("[viewport]\n屏幕可见区\n\n[last_turn]\nAI 最后说的\n测试失败：导出缺列。\n要用 [REDACTED] 重查吗？");
+    expect(prompt).toContain("等你回应的点");
+    expect(prompt).not.toContain("fixture-hidden-key");
+    expect(prompt).toContain("[codex]\nuser: 五轮之前的相关约束");
+    expect(prompt.match(/^\[(\w+)\]$/gmu)).toEqual([
+      "[viewport]", "[last_turn]", "[recent_intent]", "[codex]", "[git]", "[progress]", "[chain_roadmap]", "[roadmap]",
+    ]);
+    const draft = { ...base, draftText: "修复导出列" };
+    await until(() => compute.get("/repo", draft).state === "ready");
+    await until(() => prompt.startsWith("[draft]"));
+    expect(prompt).toStartWith("[draft]\n修复导出列\n\n[viewport]\n屏幕可见区\n\n[recent_intent]");
+    expect(prompt).toContain("[codex]\nuser: 检查导出\nassistant: 旧的短片段");
+    expect(prompt).not.toContain("[last_turn]");
+    expect(prompt).not.toContain("五轮之前的相关约束");
+  } finally { compute.close(); }
+});
+
+test("project records lose the no-draft budget before other blocks and matched history keeps its ending", () => {
+  const prompt = renderModelContext([
+    { id: "draft", text: " \n " },
+    { id: "progress", text: "旧记录".repeat(6000) },
+    { id: "roadmap", text: "另一个需求".repeat(6000) },
+    { id: "chain_roadmap", text: "某阶段".repeat(6000) },
+    { id: "viewport", text: "屏幕".repeat(2000) },
+    { id: "codex", text: "对话".repeat(2900) + "\nassistant: 最近一句完整保留", activeThreadId: "matched", threadMatch: "key" },
+    { id: "recent_changes", text: "改动".repeat(2000) },
+    { id: "recent_intent", text: "最近的要求" },
+    { id: "last_turn", text: "最近的回答" },
+  ]);
+  expect(prompt).toStartWith("[viewport]");
+  expect(prompt).toContain("[last_turn]\n最近的回答\n\n[recent_intent]\n最近的要求");
+  expect(prompt).toContain("assistant: 最近一句完整保留");
+  expect(prompt).toContain("[recent_changes]");
+  expect(prompt).not.toMatch(/\[(?:draft|progress|roadmap|chain_roadmap)\]/u);
+  expect(prompt.length).toBe(modelContextLimit);
 });
 
 test("a watched draft change bypasses a pending viewport debounce and publishes new suggestions", async () => {
@@ -548,20 +689,17 @@ test("a watched draft change bypasses a pending viewport debounce and publishes 
     compute.watch("/repo", first);
     await until(() => compute.get("/repo", first).state === "ready");
     const original = ready(compute, "/repo", first);
-    expect(original.next_prompts).toEqual([
-      "先查清并处理这个问题（CSV 导出乱码）",
-    ]);
+    expect(original.next_prompts).toEqual(["，先核对现状，再给出可以验证的处理结果"]);
     const viewportChanged = { ...first, viewportText: "整理重连步骤" };
     expect(ready(compute, "/repo", viewportChanged)).toBe(original);
     const second = { ...viewportChanged, draftText: "增加会话刷新取消按钮，补上取消后的状态测试" };
     expect(await compute.fingerprintOf("/repo", second)).not.toBe(await compute.fingerprintOf("/repo", viewportChanged));
     compute.watch("/repo", second);
-    await until(() => ready(compute, "/repo", second).next_prompts[0].includes("取消按钮"), 500);
+    await until(() => ready(compute, "/repo", second).chain?.some(step => step.state === "current" && step.label.includes("取消按钮")), 500);
     const updated = ready(compute, "/repo", second);
-    expect(updated.next_prompts).toEqual([
-      "先把这个功能加上并补测试（会话刷新取消按钮、取消后的状态测试）",
-    ]);
-    expect(updated.next_prompts).toEqual(normalizePrompts(updated.next_prompts));
+    expect(updated.next_prompts).toEqual(["，先核对现状，再给出可以验证的处理结果"]);
+    expect(updated.apply_mode).toBe("continue");
+    expect(updated.draft_id).not.toBe(original.draft_id);
     expect(updated.updated_at).toBeGreaterThan(original.updated_at);
 
     const cleared = { ...second, draftText: undefined };
@@ -593,17 +731,17 @@ test("new draft text cancels the obsolete model request and publishes while the 
   try {
     compute.get("/repo", first);
     await until(() => seen.length === 1, 500);
-    expect(ready(compute, "/repo", second).next_prompts[0]).toContain("旧导出");
+    expect(ready(compute, "/repo", second).compact_brief).toContain("旧导出");
     await until(() => seen.length === 2, 500);
     const latest = { ...second, viewportText: "屏幕消息更新了" };
-    expect(ready(compute, "/repo", latest).next_prompts[0]).toBe("补上这块的测试（新导出的测试）");
+    expect(ready(compute, "/repo", latest).next_prompts[0]).toBe("，先核对现状，再给出可以验证的处理结果");
     finishDraft(new Response(null, { status: 503 }));
     await until(() => seen.length === 3, 500);
     expect(aborted).toBe(true);
     expect(seen).toHaveLength(3);
     expect(seen[1]).toContain(`[draft]\n${second.draftText}`);
     expect(seen[2]).toContain(`[viewport]\n${latest.viewportText}`);
-    expect(ready(compute, "/repo", latest).next_prompts[0]).toBe("补上这块的测试（新导出的测试）");
+    expect(ready(compute, "/repo", latest).next_prompts[0]).toBe("，先核对现状，再给出可以验证的处理结果");
   } finally {
     finishDraft(new Response(null, { status: 503 }));
     compute.close();
@@ -635,14 +773,14 @@ test("an explicit refresh with a new draft clears a viewport timer during backgr
     expect(compute.refresh("/repo", latest).state).toBe("pending");
     await until(() => compute.get("/repo", latest).state === "ready", 500);
     expect(requests).toBe(3);
-    expect(ready(compute, "/repo", latest).next_prompts[0]).toContain(latest.draftText);
+    expect(ready(compute, "/repo", latest).compact_brief).toContain(latest.draftText);
   } finally { compute.close(); }
 });
 
 const draftCloudConfig = { BASE_URL: "https://example.test/v1/", API_KEY: "test-key" };
 const exportCloudBrief = {
   status_line: "表格导出已定位到编码问题",
-  next_prompts: ["核对各平台表格的编码（CSV 导出）"],
+  next_prompts: ["核对各平台表格的编码，CSV 导出"],
   compact_brief: "云端定位到 CSV 编码问题。",
   recap_note: "先核对表格的编码。",
   chain: [{ label: "核对输入格式", state: "done" }, { label: "查找编码问题", state: "current" },
@@ -684,19 +822,19 @@ test("cloud drift from the DSH BOM CSV draft keeps the draft brief in front", as
     const fast = ready(compute, "/repo", ctx);
     expect(fast.status_line).toContain(ctx.draftText);
     expect(fast.chain?.find(step => step.state === "current")?.label).toBe("导出表格改成带 BOM 的 CSV");
-    expect(fast.next_prompts[0]).toBe("导出表格改成带BOM的CSV");
+    expect(fast.next_prompts[0]).toBe("，先核对现状，再给出可以验证的处理结果");
 
     requests[0].respond(modelResponse(stale));
-    await until(() => ready(compute, "/repo", ctx).next_prompts.length === 3);
+    await Bun.sleep(5);
     const merged = ready(compute, "/repo", ctx);
     expect(merged.status_line).toBe(fast.status_line);
     expect(merged.chain).toEqual(fast.chain);
-    expect(merged.next_prompts).toEqual([fast.next_prompts[0], ...stale.next_prompts.slice(0, 2)]);
+    expect(merged.next_prompts).toEqual(fast.next_prompts);
     expect(new Set(merged.next_prompts).size).toBe(merged.next_prompts.length);
     expect(merged.compact_brief).toBe(fast.compact_brief);
     expect(merged.recap_note).toBe(fast.recap_note);
     expect(merged.session_key).toBe(fast.session_key);
-    expect(merged.updated_at).toBeGreaterThan(fast.updated_at);
+    expect(merged.updated_at).toBe(fast.updated_at);
 
     compute.notifyChange("/repo", ctx.sessionKey);
     await until(() => requests.length === 2);
@@ -728,28 +866,24 @@ test("an inferred cloud current cannot qualify a stale first suggestion", async 
     await until(() => ready(compute, "/repo", ctx).next_prompts[0] === fast.next_prompts[0]);
     const merged = ready(compute, "/repo", ctx);
     expect(merged.chain).toEqual(fast.chain);
-    expect(merged.next_prompts).toEqual([fast.next_prompts[0], stale]);
+    expect(merged.next_prompts).toEqual(fast.next_prompts);
     expect(merged.session_key).toBe(accepted.session_key);
     expect(merged.updated_at).toBeGreaterThan(accepted.updated_at);
   } finally { compute.close(); }
 });
 
-test("a punctuation-only draft shares the no-draft cache and cloud publication", async () => {
-  const { fetcher, requests } = controlledCloud();
-  const compute = new Precompute([], draftCloudConfig, 5, 0, fetcher);
-  const ctx = { sessionKey: "export" };
-  const empty = { ...ctx, draftText: "　！？…… \n" };
+test("a nonempty punctuation-only draft has a continuation and a separate cache key", async () => {
+  const compute = new Precompute([], {}, 5, 0);
+  const ctx = { sessionKey: "export", draftText: "！？" };
   try {
-    expect(compute.get("/repo", empty)).toEqual({ state: "pending", session_key: "export" });
-    await until(() => requests.length === 1);
-    expect(compute.get("/repo", ctx)).toEqual({ state: "pending", session_key: "export" });
-    requests[0].respond(modelResponse(exportCloudBrief));
-    await until(() => compute.get("/repo", empty).state === "ready");
+    await until(() => compute.get("/repo", ctx).state === "ready");
     const published = ready(compute, "/repo", ctx);
-    expect(published.status_line).toBe(exportCloudBrief.status_line);
-    expect(published.next_prompts).toEqual(exportCloudBrief.next_prompts);
-    expect(ready(compute, "/repo", empty)).toBe(published);
-    expect(requests).toHaveLength(1);
+    expect(published.apply_mode).toBe("continue");
+    expect(published.draft_id).toBeDefined();
+    await until(() => {
+      const cleared = compute.get("/repo", { ...ctx, draftText: "" });
+      return cleared.state === "ready" && cleared.brief.apply_mode === "append";
+    });
   } finally { compute.close(); }
 });
 
@@ -768,44 +902,61 @@ test("an empty cloud suggestion list keeps the complete draft brief even when cu
   } finally { compute.close(); }
 });
 
-test("a changed draft is ready before a 500 ms model reply and is then upgraded", async () => {
-  const cloudStatus = exportCloudBrief.status_line;
-  const fetcher = (async (_input: URL, options: RequestInit) => {
-    if (!String(options.body).includes("[draft]")) return new Response(null, { status: 503 });
-    await Bun.sleep(500);
-    return modelResponse(exportCloudBrief);
-  }) as typeof fetch;
-  const compute = new Precompute(threadAdapters("exact"), draftCloudConfig, 5, 0, fetcher);
-  const previous = { ...codexWindow, sessionKey: "export" };
-  const ctx = { ...previous, draftText: "修复 CSV 导出乱码" };
+test("a forced summon with a newer draft waits for its cloud continuation and cancels obsolete work", async () => {
+  const { fetcher, requests } = controlledCloud();
+  const compute = new Precompute([], draftCloudConfig, 5, 0, fetcher);
+  const previous = { sessionKey: "export", draftText: "核对日期格式" };
+  const ctx = { ...previous, draftText: "修复 CSV 导出乱码，导出为 CSV" };
   try {
-    await until(() => compute.get("/repo", previous).state === "ready");
-    const started = performance.now();
-    expect(compute.get("/repo", { ...ctx, force: true })).toEqual({ state: "pending", session_key: "export" });
-    await until(() => compute.cachedCompactBrief("/repo", "export").includes(ctx.draftText), 500);
-    const fast = ready(compute, "/repo", ctx);
-    expect(performance.now() - started).toBeLessThan(500);
-    expect(fast.status_line).toBe("正在聊「CSV 导出乱码」");
-    expect(fast.next_prompts.length).toBeGreaterThanOrEqual(1);
-    expect(fast.next_prompts[0]).toContain("CSV 导出乱码");
-    expect(fast.compact_brief).toContain(ctx.draftText);
-    expect(fast.chain!.length).toBeWithin(3, 7);
-    expect(fast.chain!.filter(step => step.state === "current").map(step => step.label)).toEqual([ctx.draftText]);
-    expect(fast.session_key).toBe("export");
-    expect(compute.get("/repo", { ...ctx, force: true }).state).toBe("pending");
-    expect(ready(compute, "/repo", ctx)).toBe(fast);
+    compute.get("/repo", previous);
+    await until(() => requests.length === 1);
+    const old = ready(compute, "/repo", previous);
+    expect(old.apply_mode).toBe("continue");
 
-    await until(() => ready(compute, "/repo", ctx).status_line === cloudStatus);
+    expect(compute.get("/repo", { ...ctx, force: true })).toEqual({ state: "pending", session_key: "export" });
+    await until(() => requests.length === 2);
+    expect(requests[0].signal.aborted).toBe(true);
+    expect(compute.get("/repo", ctx).state).toBe("pending");
+    expect(compute.get("/repo", { ...ctx, force: true }).state).toBe("pending");
+    requests[0].respond(modelResponse({ ...exportCloudBrief, next_prompts: ["核对日期格式，验证空值"] }));
+
+    requests[1].respond(modelResponse({
+      ...exportCloudBrief,
+      next_prompts: [ctx.draftText + "，核对各平台表格的编码，CSV 导出", "把表格改为 XLSX"],
+      chain: [{ label: ctx.draftText, state: "current" }],
+    }));
+    await until(() => compute.get("/repo", ctx).state === "ready");
     const upgraded = ready(compute, "/repo", ctx);
-    expect(performance.now() - started).toBeGreaterThanOrEqual(500);
-    expect(upgraded.next_prompts).toEqual(exportCloudBrief.next_prompts);
-    expect(upgraded.chain?.find(step => step.state === "current")?.label).toBe(ctx.draftText);
-    expect(upgraded.session_key).toBe(fast.session_key);
-    expect(upgraded.updated_at).toBeGreaterThan(fast.updated_at);
+    expect(upgraded.next_prompts).toEqual(["，" + exportCloudBrief.next_prompts[0]]);
+    expect(upgraded.apply_mode).toBe("continue");
+    expect(upgraded.draft_id).toMatch(/^[a-f0-9]{64}$/);
+    expect(upgraded.chain?.find(step => step.state === "current")?.label).toBe("修复 CSV 导出乱码");
+    expect(upgraded.session_key).toBe(old.session_key);
+    expect(upgraded.updated_at).toBeGreaterThan(old.updated_at);
+    expect(requests).toHaveLength(2);
   } finally { compute.close(); }
 });
 
-test.each(["failed", "invalid", "identical"] as const)("a %s model reply leaves the draft brief as published", async outcome => {
+test.each(["", "修复 CSV 导出乱码" + "字".repeat(201)])("cloud suggestions continue long drafts and append for empty inputs (%j)", async draftText => {
+  const { fetcher, requests } = controlledCloud();
+  const compute = new Precompute([], draftCloudConfig, 5, 0, fetcher);
+  const ctx = { draftText };
+  try {
+    compute.get("/repo", { ...ctx, force: true });
+    await until(() => requests.length === 1);
+    requests[0].respond(modelResponse(exportCloudBrief));
+    await until(() => {
+      const result = compute.get("/repo", ctx);
+      return result.state === "ready" && result.brief.status_line === exportCloudBrief.status_line;
+    });
+    const brief = ready(compute, "/repo", ctx);
+    expect(brief.apply_mode).toBe(draftText ? "continue" : "append");
+    if (draftText) expect(brief.draft_id).toBeDefined();
+    else expect(brief.draft_id).toBeUndefined();
+  } finally { compute.close(); }
+});
+
+test.each(["failed", "invalid", "identical"] as const)("a %s model reply preserves the local continuation", async outcome => {
   const { fetcher, requests } = controlledCloud();
   const compute = new Precompute([], draftCloudConfig, 5, 0, fetcher);
   const ctx = { sessionKey: "export", draftText: "修复 CSV 导出乱码" };
@@ -813,12 +964,14 @@ test.each(["failed", "invalid", "identical"] as const)("a %s model reply leaves 
     compute.get("/repo", ctx);
     await until(() => requests.length === 1);
     const fast = ready(compute, "/repo", ctx);
-    expect(fast.next_prompts[0]).toContain("CSV 导出乱码");
+    expect(fast.next_prompts[0]).toBe("，先核对现状，再给出可以验证的处理结果");
     if (outcome === "failed") requests[0].fail(new Error("fixture offline"));
     else requests[0].respond(modelResponse(outcome === "identical" ? fast : { status_line: "", next_prompts: [] }));
     await Bun.sleep(5);
-    expect(ready(compute, "/repo", ctx)).toBe(fast);
-    expect(ready(compute, "/repo", { ...ctx, draftText: ` ${ctx.draftText}\n` })).toBe(fast);
+    const published = ready(compute, "/repo", ctx);
+    expect(published.next_prompts).toEqual(fast.next_prompts);
+    expect(published.apply_mode).toBe("continue");
+    if (outcome !== "identical") expect(published).toBe(fast);
     expect(requests).toHaveLength(1);
   } finally { compute.close(); }
 });
@@ -878,12 +1031,12 @@ test("a new draft publishes while an obsolete model request is still unresolved"
   try {
     compute.get("/repo", old);
     await until(() => requests.length === 1);
-    expect(ready(compute, "/repo", old).next_prompts[0]).toContain("CSV 导出乱码");
+    expect(ready(compute, "/repo", old).compact_brief).toContain("CSV 导出乱码");
     compute.get("/repo", latest);
     await until(() => requests.length === 2, 500);
     expect(requests[0].signal.aborted).toBe(true);
     const fast = ready(compute, "/repo", latest);
-    expect(fast.next_prompts[0]).toContain("日期格式测试");
+    expect(fast.compact_brief).toContain("日期格式测试");
 
     requests[0].respond(modelResponse(exportCloudBrief));
     await Bun.sleep(5);
@@ -915,7 +1068,7 @@ test("late context from an obsolete draft cannot publish a brief or start a mode
     compute.get("/repo", latest);
     await until(() => requests.length === 1, 500);
     const fast = ready(compute, "/repo", latest);
-    expect(fast.next_prompts[0]).toContain("新表格");
+    expect(fast.compact_brief).toContain("新表格");
     release();
     await Bun.sleep(5);
     expect(ready(compute, "/repo", latest)).toBe(fast);
@@ -928,7 +1081,7 @@ test("late context from an obsolete draft cannot publish a brief or start a mode
 });
 
 test.each([["deepseek-harness", "com.deepseek.dsh"], ["devin", "com.exafunction.windsurf"]])(
-  "%s drafts drive all three local recommendations and the current chain step", async (id, appBundle) => {
+  "%s drafts drive the local continuation and the current chain step", async (id, appBundle) => {
     const thread: ContextChunk = {
       id, text: "user: 修复离线重连\nassistant: 建议先整理缓存文档。", activeThreadId: "export", threadMatch: "exact",
     };
@@ -939,9 +1092,7 @@ test.each([["deepseek-harness", "com.deepseek.dsh"], ["devin", "com.exafunction.
     try {
       await until(() => compute.get("/repo", ctx).state === "ready");
       const brief = ready(compute, "/repo", ctx);
-      expect(brief.next_prompts).toEqual([
-        "先查清并处理这个问题（CSV 导出乱码）", "先核对这件事（空表导出）", "整理这块的文档（导出文档）",
-      ]);
+      expect(brief.next_prompts).toEqual(["，先核对现状，再给出可以验证的处理结果"]);
       expect(brief.chain?.filter(step => step.state === "current").map(step => step.label)).toEqual(["修复 CSV 导出乱码"]);
       expect(brief.chain?.map(step => step.label)).not.toContain("整理缓存文档");
     } finally { compute.close(); }
@@ -1048,13 +1199,13 @@ test("an empty cloud suggestion list uses local TODOs and fills in a missing rec
   try {
     await until(() => compute.get("/repo", ctx).state === "ready");
     const brief = ready(compute, "/repo", ctx);
-    expect(brief.next_prompts).toEqual(["继续处理未完成的待办（核对断线原因）"]);
+    expect(brief.next_prompts).toEqual(["继续处理未完成的待办，核对断线原因"]);
     expect(brief.status_line).toBe("刚报错，还没看清你要改哪一块");
     expect(brief.recap_note).toContain("核对断线原因");
   } finally { compute.close(); }
 });
 
-test("answer-tone openers are stripped from cloud prompts instead of being shown", async () => {
+test("cloud prompts lose answer-tone openers and parentheses while keeping their scope", async () => {
   const fetcher = (async () => Response.json({ choices: [{ message: { content: JSON.stringify({
     status_line: "缓存隔离做完了，还差刷新验证",
     next_prompts: ["好的，我来跑测试（看缓存隔离的测试是否全过）", "当然可以！以下是建议", "太好了", "继续", "谢谢"],
@@ -1063,7 +1214,9 @@ test("answer-tone openers are stripped from cloud prompts instead of being shown
   const compute = new Precompute([], { BASE_URL: "https://example.test/v1/", API_KEY: "k", MODEL: "m" }, 5, 0, fetcher);
   try {
     await until(() => compute.get("/repo").state === "ready");
-    expect(ready(compute, "/repo").next_prompts).toEqual(["跑测试（看缓存隔离的测试是否全过）"]);
+    const prompts = ready(compute, "/repo").next_prompts;
+    expect(prompts).toEqual(["跑测试，看缓存隔离的测试是否全过"]);
+    expect(prompts.join("")).not.toMatch(/[（）()]/u);
   } finally { compute.close(); }
 });
 
@@ -1078,7 +1231,7 @@ test("a cloud brief whose prompts are all noise gets a fallback even without loc
   try {
     await until(() => compute.get("/repo").state === "ready");
     const brief = ready(compute, "/repo");
-    expect(brief.next_prompts).toEqual(["先摸清项目从哪跑测试（查找项目已有的测试命令）"]);
+    expect(brief.next_prompts).toEqual(["先摸清项目从哪跑测试，查找项目已有的测试命令"]);
     expect(brief.recap_note).toBe("刚报错，等你确认先改哪块。");
   } finally { compute.close(); }
 });
@@ -1099,7 +1252,7 @@ for (const [failure, respond] of [
     try {
       await until(() => compute.get("/repo").state === "ready");
       const { next_prompts } = ready(compute, "/repo");
-      expect(next_prompts).toEqual(["先摸清项目从哪跑测试（查找项目已有的测试命令）"]);
+      expect(next_prompts).toEqual(["先摸清项目从哪跑测试，查找项目已有的测试命令"]);
       expect(normalizePrompts(next_prompts)).toEqual(next_prompts);
     } finally { compute.close(); }
   });
@@ -1153,5 +1306,116 @@ test("a new viewportText during computation discards the in-flight result", asyn
     expect(compute.cachedCompactBrief("/repo")).toContain("第二版草稿");
     expect(compute.cachedCompactBrief("/repo")).not.toContain("第一版草稿");
     expect(seen).toContain("第二版草稿");
+  } finally { compute.close(); }
+});
+
+test("a recovered cloud prompt reaches the published brief instead of the offline test prompt", async () => {
+  const kept = "Check CSV " + "测".repeat(49);
+  const fetcher = (async () => modelResponse({
+    ...exportCloudBrief,
+    next_prompts: ["继续", kept + "；" + "再检查编码".repeat(50), "以下是三条建议"],
+  })) as typeof fetch;
+  const compute = new Precompute([], draftCloudConfig, 5, 0, fetcher);
+  try {
+    await until(() => compute.get("/repo").state === "ready");
+    expect(ready(compute, "/repo").next_prompts).toEqual([kept]);
+  } finally { compute.close(); }
+});
+
+test("suggestions with little keyword overlap still win over an inline verification", async () => {
+  const requests: string[] = [];
+  const suggestion = "先列出复现步骤并补上覆盖空值的回归测试";
+  const thread = { id: "codex", threadMatch: "exact", activeThreadId: "export",
+    text: "user: 表格导出中文乱码，已经核对字体，希望统一编码。" } satisfies ContextChunk;
+  const adapter = { id: thread.id, watchPaths: () => [], collect: async () => thread };
+  const fetcher = (async (_url: unknown, init?: RequestInit) => {
+    requests.push(JSON.parse(String(init?.body)).messages[1].content);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      status_line: "正在检查导出编码", compact_brief: "正在核对导出条件", next_prompts: [suggestion],
+      verification: { type: "verification", question: "你想先做哪一步？", options: ["核对导出编码", "检查显示字体"] },
+    }) } }] });
+  }) as typeof fetch;
+  const compute = new Precompute([adapter], { API_KEY: "test-key" }, 5, 0, fetcher);
+  const repo = "/low-overlap";
+  const ctx = { ...codexWindow, sessionKey: "export", supportsVerification: true };
+  try {
+    compute.refresh(repo, ctx);
+    await until(() => compute.get(repo, ctx).state === "ready");
+    expect(ready(compute, repo, ctx)).toMatchObject({ next_prompts: [suggestion], verification_mode: "normal" });
+    expect(ready(compute, repo, ctx).verification).toBeUndefined();
+    expect(requests).toHaveLength(1);
+    expect(requests[0]).toContain("[intent_triadic]");
+  } finally { compute.close(); }
+});
+
+test("a brief can keep valid suggestions with a missing summary and mixed-width field separators", async () => {
+  const content = '{"status_line":"正在核对格式，保留当前字段"、"next_prompts":["修复表格导出乱码，再验证中文字段"]}';
+  const fetcher = (async () => Response.json({ choices: [{ message: { content } }] })) as typeof fetch;
+  const compute = new Precompute([], { API_KEY: "test-key" }, 5, 0, fetcher);
+  try {
+    const repo = "/partial-metadata";
+    await until(() => compute.get(repo).state === "ready");
+    expect(ready(compute, repo)).toMatchObject({
+      status_line: "正在核对格式，保留当前字段",
+      next_prompts: ["修复表格导出乱码，再验证中文字段"],
+      compact_brief: "正在核对格式，保留当前字段",
+    });
+  } finally { compute.close(); }
+});
+
+test("an inline verification appears only after all suggestions are cleaned away and is ignored after a choice", async () => {
+  const requests: { content: string }[][] = [];
+  const fetcher = (async (_url: unknown, init?: RequestInit) => {
+    const { messages } = JSON.parse(String(init?.body));
+    requests.push(messages);
+    const answered = messages[1].content.includes("[verification_answer]");
+    const response = {
+      status_line: "正在排查导出", compact_brief: "检查导出问题",
+      next_prompts: answered ? ["核对导出编码并补上包含中文的回归测试"] : ["继续", "谢谢"],
+      verification: { type: "verification", question: "你想先做哪一步？", options: ["核对导出编码", "检查显示字体"] },
+    };
+    return Response.json({ choices: [{ message: { content: JSON.stringify(response) } }] });
+  }) as typeof fetch;
+  const compute = new Precompute([], { API_KEY: "test-key" }, 5, 0, fetcher);
+  const repo = "/verification";
+  const draft = { sessionKey: "session-a", draftText: "检查导出中文乱码", supportsVerification: true };
+  const choice = { ...draft, verificationAnswer: "核对导出编码" };
+  try {
+    await until(() => {
+      const result = compute.get(repo, draft);
+      return result.state === "ready" && result.brief.verification_mode === "unsure";
+    });
+    expect(ready(compute, repo, draft)).toMatchObject({ next_prompts: [], verification: { options: ["核对导出编码", "检查显示字体"] } });
+    expect(requests).toHaveLength(1);
+    compute.refresh(repo, choice);
+    await until(() => {
+      const result = compute.get(repo, choice);
+      return result.state === "ready" && result.brief.verification_mode === "normal";
+    });
+    expect(requests).toHaveLength(2);
+    expect(requests[1][1].content).toContain("[verification_answer]\n核对导出编码");
+    expect(requests[1][0].content).not.toContain("verification 字段示例");
+  } finally { compute.close(); }
+});
+
+test("a draft-grounded continuation is assessed as the text the user will actually submit", async () => {
+  let calls = 0;
+  const fetcher = (async () => {
+    calls++;
+    return Response.json({ choices: [{ message: { content: JSON.stringify({
+      status_line: "正在检查导出编码", compact_brief: "正在核对导出条件",
+      next_prompts: ["先列出复现步骤并补上覆盖空值的回归测试"],
+      chain: [{ label: "核对导出编码", state: "current" }],
+    }) } }] });
+  }) as typeof fetch;
+  const compute = new Precompute([], { API_KEY: "test-key" }, 5, 0, fetcher);
+  const repo = "/grounded-draft";
+  const ctx = { draftText: "核对表格导出时中文乱码与编码问题", supportsVerification: true };
+  try {
+    compute.refresh(repo, ctx);
+    await until(() => compute.get(repo, ctx).state === "ready");
+    expect(ready(compute, repo, ctx).verification_mode).toBe("normal");
+    expect(ready(compute, repo, ctx).next_prompts).toEqual(["先列出复现步骤并补上覆盖空值的回归测试"]);
+    expect(calls).toBe(1);
   } finally { compute.close(); }
 });

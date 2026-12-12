@@ -8,6 +8,8 @@
     <string>Prompt Tab</string>
     <key>CFBundleExecutable</key>
     <string>PromptTab</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.prompttab.app</string>
     <key>CFBundleInfoDictionaryVersion</key>

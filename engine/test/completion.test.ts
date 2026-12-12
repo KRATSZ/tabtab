@@ -72,6 +72,7 @@ test("complete.suggest sends only scrubbed compact brief, prefix and three recen
     const reply = await dispatch(request(2, "complete.suggest", { repoPath: "/repo/", prefix: "Fix TOKEN=prefix-secret" }));
     expect(JSON.parse(reply!)).toEqual({ jsonrpc: "2.0", id: 2, result: { suffix: " then 验证" } });
     expect(payload.model).toBe("continuation-model");
+    expect(payload.temperature).toBe(0.2);
     expect(payload.max_tokens).toBe(60);
     expect(payload.stream).toBe(true);
     expect(payload.messages.map((message: { role: string }) => message.role)).toEqual(["system", "user"]);

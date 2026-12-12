@@ -67,27 +67,27 @@ struct MainlineChecks {
         let display = HUDPlacement.Display(frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
                                            visibleFrame: CGRect(x: 0, y: 45, width: 1440, height: 825))
         func fit(width: CGFloat = 320, inputY: CGFloat, metrics: HUDLayout.MainlineMetrics = .init()) throws -> HUDPlacement {
-            let window = CGRect(x: 50, y: 100, width: width, height: 240)
+            let window = CGRect(x: 50, y: 100, width: width, height: 300)
             let input = CGRect(x: 60, y: inputY, width: width - 20, height: 28)
             let placement = try unwrap(HUDPlacement.fit(
                 for: window, primary: display.frame, displays: [display], rows: 3,
                 showsFooter: false, wrapsSuggestions: true, anchor: input, mainline: metrics))
             checkEqual(placement.frame.minY, display.frame.maxY - inputY + 8)
-            checkEqual(placement.rowHeight, HUDLayout.compactRowHeight)
+            checkEqual(placement.rowHeight, HUDLayout.expandedRowHeight)
             return placement
         }
 
-        let three = try fit(inputY: 290)
-        let two = try fit(inputY: 282)
-        let hidden = try fit(inputY: 270)
+        let three = try fit(inputY: 341)
+        let two = try fit(inputY: 333)
+        let hidden = try fit(inputY: 321)
         checkEqual(three.mainlineMode, .three)
         checkEqual(two.mainlineMode, .two)
         checkEqual(hidden.mainlineMode, .hidden)
-        checkEqual(three.frame.height, 170)
-        checkEqual(two.frame.height, 162)
-        checkEqual(hidden.frame.height, 121)
-        checkEqual(try fit(width: 195, inputY: 290).mainlineMode, .two)
-        checkEqual(try fit(inputY: 310, metrics: .init(fontSize: 19, currentWidth: 99)).progressHeight, 59)
+        checkEqual(three.frame.height, 221)
+        checkEqual(two.frame.height, 213)
+        checkEqual(hidden.frame.height, 172)
+        checkEqual(try fit(width: 195, inputY: 341).mainlineMode, .two)
+        checkEqual(try fit(inputY: 361, metrics: .init(fontSize: 19, currentWidth: 99)).progressHeight, 59)
     }
 
     func testExpandedRecapFitsAFullGridOrUsesAScrollableArea() throws {
@@ -102,11 +102,11 @@ struct MainlineChecks {
         let full = try fit(width: 660, height: 700)
         checkEqual(full.progressHeight, 193)
         checkEqual(full.rowHeight, HUDLayout.expandedRowHeight)
-        let short = try fit(width: 195, height: 210)
-        checkEqual(short.progressHeight, 64)
-        checkEqual(short.rowHeight, HUDLayout.compactRowHeight)
-        checkTrue(CGRect(x: 50, y: 590, width: 195, height: 210).contains(short.frame))
-        let shorter = try fit(width: 195, height: 160)
+        let short = try fit(width: 195, height: 260)
+        checkEqual(short.progressHeight, 63)
+        checkEqual(short.rowHeight, HUDLayout.expandedRowHeight)
+        checkTrue(CGRect(x: 50, y: 540, width: 195, height: 260).contains(short.frame))
+        let shorter = try fit(width: 195, height: 210)
         checkEqual(shorter.progressHeight, 361)
         checkTrue(display.visibleFrame.contains(shorter.frame))
     }

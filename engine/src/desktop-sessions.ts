@@ -4,8 +4,9 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 import { constants as zstd, zstdDecompress } from "node:zlib";
 import {
-  activeAppId, containsTitle, isEnv, mayReadSession, messageLine, object, parseObject, readBytes, repoMatcher, sessionDirectory,
-  sessionKeySuffix, titleHints, withOpeningGoal, withRegularFile, type ContextAdapter, type SessionContext,
+  activeAppId, assistantTail, containsTitle, isEnv, mayReadSession, messageLine, object, parseObject, readBytes,
+  recentDialogue, repoMatcher, sessionDirectory,
+  sessionKeySuffix, titleHints, withOpeningGoal, withRegularFile, type ContextAdapter, type ContextChunk, type SessionContext,
 } from "./adapters";
 import { SecretScrubber } from "./scrubber";
 
@@ -351,10 +352,10 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
     )));
   }
 
-  async collect(repo: string, session?: SessionContext) {
-    const text = mayReadSession(this.id, this.count, activeAppId(session))
-      ? await withinBudget("", signal => this.readSession(repo, signal, session)) : "";
-    return { id: this.id, text };
+  async collect(repo: string, session?: SessionContext): Promise<ContextChunk> {
+    const thread = mayReadSession(this.id, this.count, activeAppId(session))
+      ? await withinBudget(undefined, signal => this.readSession(repo, signal, session)) : undefined;
+    return thread ?? { id: this.id, text: "" };
   }
 
   /**
@@ -402,6 +403,7 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
     }
     const matches = repoMatcher(repo);
     const ordered = await this.rankSessions(files, sidecars, matches, signal, session);
+    const hints = titleHints([session?.sessionTitle, session?.sessionKey, sessionKeySuffix(session)], 2);
     let decompressions = 0;
     for (const { path } of ordered) {
       if (signal.aborted || decompressions >= sessionLimit) break;
@@ -412,10 +414,12 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
       if (metadata.length > 1 || (uuid && !metadata.length)) continue;
       let indexedCwd: string | undefined;
       let current: string | undefined;
+      let titleMatch = 0;
       if (metadata[0]) {
         // Re-read after ranking, since sidecar scope may have changed in the meantime.
         const info = parseDshSidecar(await readJSON(this.home, metadata[0].path, signal));
         ({ cwd: indexedCwd, workingDirectory: current } = info);
+        titleMatch = dshMatch(info, hints);
         // Harness also uses bare UUIDs for delegated sessions.
         if (uuid && (!info.usable || !indexedCwd || info.delegated)) continue;
         if (indexedCwd && !current && !await matches(indexedCwd)) continue;
@@ -440,9 +444,25 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
         opening = messageLine(this.scrubber, role, content);
         if (opening) break;
       }
-      return withOpeningGoal(recent, opening);
+      const chunk = { id: this.id, text: withOpeningGoal(recent, opening) };
+      if (!titleMatch) return chunk;
+      const userTurns = recentLines((function* () {
+        for (const message of dshMessages(source, scope.ranges, scope.seedEnd)) {
+          if (message.role === "user") yield message;
+        }
+      })(), 24, this.scrubber).map(line => line.slice(6));
+      const matched = { ...chunk, activeThreadId: id, threadMatch: titleMatch === 2 ? "exact" as const : "loose" as const, userTurns };
+      if (session?.draftText?.trim()) return matched;
+      let assistant: string | undefined;
+      const scrubber = this.scrubber;
+      const replyHistory = recentLines((function* () {
+        for (const message of dshMessages(source, scope.ranges, scope.seedEnd)) {
+          if (message.role === "assistant" && !assistant) assistant = assistantTail(message.content, scrubber);
+          yield message;
+        }
+      })(), 32, scrubber);
+      return { ...matched, lastAssistant: assistant, recentDialogue: recentDialogue(replyHistory) };
     }
-    return "";
   }
 }
 

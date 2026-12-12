@@ -29,12 +29,16 @@ package struct DraftPolling {
     private var generation = 0
     private var reading = false
     package var value: String? { debounce.value }
+    var latest: String? { debounce.candidate }
+    var isTyping: Bool { debounce.deadline != nil }
 
     package init() {}
 
-    package mutating func reset() {
+    package mutating func reset() { capture(nil) }
+
+    mutating func capture(_ text: String?) {
         generation += 1
-        debounce = DesktopDraftDebounce()
+        debounce = DesktopDraftDebounce(captured: text)
     }
 
     package mutating func beginRead() -> Int? {
@@ -74,6 +78,12 @@ package struct ContextPolling {
 
     private(set) var fetching = false
     var loading = false
+    var updating = false
+    private(set) var forceRequested = false
+    private(set) var applyMode: SuggestionApplyMode = .append
+    private(set) var generatedFrom: String?
+    private(set) var verificationAnswer: String?
+    private var evaluatedDraft: String?
     var nextFetch = Date.distantPast
     var lastDraft = ""
     package private(set) var brief: Brief?
@@ -88,14 +98,65 @@ package struct ContextPolling {
 
     package mutating func beginFetch(draft: String?, draftOnly: Bool, now: Date = Date()) -> Fetch? {
         guard !fetching else { return nil }
-        if let draft, draft != lastDraft {
-            lastDraft = draft
+        if forceRequested {
+            forceRequested = false
             fetching = true
             return .draftChanged
+        }
+        if let draft, draft != evaluatedDraft {
+            evaluatedDraft = draft
+            if DesktopDraft.hasSignificantChange(from: lastDraft, to: draft) {
+                lastDraft = draft
+                verificationAnswer = nil
+                updating = brief != nil
+                fetching = true
+                return .draftChanged
+            }
         }
         guard !draftOnly, now >= nextFetch else { return nil }
         fetching = true
         return .scheduled
+    }
+
+    func presenting(draft: String?) -> Brief? {
+        guard let brief, let draft, draft != (generatedFrom ?? lastDraft) else { return brief }
+        return brief.withPrompts(DesktopDraft.adjust(brief.nextPrompts, for: draft))
+    }
+
+    package func verificationForPresentation(typing: Bool) -> Brief.Verification? {
+        guard !typing, !updating, let brief, brief.nextPrompts.isEmpty else { return nil }
+        return brief.verification
+    }
+
+    func canApplyContinuation(to text: String, sampledDraft: String?) -> Bool {
+        guard let generatedFrom else { return false }
+        if generatedFrom.utf16.elementsEqual(text.utf16) { return true }
+        return sampledDraft?.utf16.elementsEqual(text.utf16) == true
+            && !DesktopDraft.hasSignificantChange(from: generatedFrom, to: text)
+    }
+
+    package mutating func requestFreshDraft(_ text: String?, answer: String? = nil) {
+        if answer != nil || text != lastDraft { verificationAnswer = answer }
+        lastDraft = text ?? ""
+        evaluatedDraft = text
+        if answer != nil { brief = brief?.resolvingVerification() }
+        forceRequested = true
+        loading = brief == nil
+        updating = brief != nil
+    }
+
+    mutating func receiveSuggestions(_ result: SuggestionContextResult, draft: String?) {
+        let ready = result.state == "ready"
+        receive(result.brief?.brief, ready: ready)
+        updating = !ready && brief != nil
+        if ready {
+            applyMode = result.brief?.applyMode ?? .append
+            if let draft, result.brief?.draftId == SuggestionApplyMode.draftID(draft) {
+                generatedFrom = draft
+            } else {
+                generatedFrom = nil
+            }
+        }
     }
 
     package mutating func finishFetch() { fetching = false }
@@ -118,6 +179,12 @@ package struct ContextPolling {
         brief = nil
         revision += 1
         loading = hasTarget
+        updating = false
+        forceRequested = false
+        applyMode = .append
+        generatedFrom = nil
+        verificationAnswer = nil
+        evaluatedDraft = nil
         nextFetch = .distantPast
         lastDraft = ""
         watched = nil

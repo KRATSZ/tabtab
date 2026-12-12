@@ -240,3 +240,47 @@
 "Couldn’t undo because the AI input changed." = "Couldn’t undo because the AI input changed.";
 "Demo draft" = "Demo draft";
 "Check your draft to confirm the undo." = "Check your draft to confirm the undo.";
+
+"Append after draft" = "Append after draft";
+"Updating…" = "Updating…";
+
+"Common Phrases" = "Common Phrases";
+"Type / and a keyword in the input box to find a phrase." = "Type / and a keyword in the input box to find a phrase.";
+"Add Phrase" = "Add Phrase";
+"Edit Phrase" = "Edit Phrase";
+"Delete Phrase" = "Delete";
+"Delete this phrase?" = "Delete this phrase?";
+"Cancel Phrase Edit" = "Cancel";
+"Save Phrase" = "Save";
+"Phrase Name" = "Name";
+"Phrase Text" = "Text";
+"Name up to 80 characters. Text up to 1,000 characters." = "Name up to 80 characters. Text up to 1,000 characters.";
+"Preset phrase" = "Preset";
+"Added by you" = "Added by you";
+"Discovered phrase" = "Discovered";
+"You say this often. Save it?" = "You say this often. Save it?";
+"Keep Phrase" = "Save";
+"Dismiss Phrase" = "No thanks";
+"Loading phrases…" = "Loading phrases…";
+"No common phrases yet." = "No common phrases yet.";
+"Retry Phrases" = "Retry";
+"Couldn’t load common phrases." = "Couldn’t load common phrases.";
+"Couldn’t load phrase suggestions." = "Couldn’t load phrase suggestions.";
+"Couldn’t save the phrase." = "Couldn’t save the phrase.";
+"Couldn’t delete the phrase." = "Couldn’t delete the phrase.";
+"Couldn’t update the phrase suggestion." = "Couldn’t update the phrase suggestion.";
+
+"Help me write a unit test" = "Help me write a unit test";
+"Check why Chinese text is garbled in the export" = "Check why Chinese text is garbled in the export";
+"Run the tests first and fix the failures" = "Run the tests first and fix the failures";
+"Pick a starter prompt" = "Pick a starter prompt";
+"Confirm your intent" = "Confirm your intent";
+"Accessibility permission is needed" = "Accessibility permission is needed";
+"Open Accessibility Settings" = "Open Accessibility Settings";
+"Waiting for Accessibility permission…" = "Waiting for Accessibility permission…";
+"Couldn’t open System Settings." = "Couldn’t open System Settings.";
+"Suggested phrases" = "Suggested phrases";
+"Similarity %@" = "Similarity %@";
+"Used %@ times" = "Used %@ times";
+
+"Prompt Tab is paused. Resume it from the menu bar." = "Prompt Tab is paused. Resume it from the menu bar.";

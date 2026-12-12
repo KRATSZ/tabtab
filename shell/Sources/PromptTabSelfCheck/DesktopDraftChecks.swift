@@ -3,6 +3,13 @@ import Foundation
 import PromptTab
 
 struct DesktopDraftChecks {
+    func testAdjustKeepsLongSuggestionsAfterRemovingOverlap() {
+        let draft = "检查导出流程"
+        let long = String(repeating: "核对文件字段和编码能否正确导出，", count: 6) + "并保留最后一句。"
+        checkEqual(DesktopDraft.adjust(["导出流程，" + long, draft + "，" + long], for: draft), ["，" + long])
+        checkEqual(DesktopDraft.adjust(["，" + long], for: draft + "。"), [long])
+    }
+
     private let pid: pid_t = getpid() + 1
 
     private struct Node {
@@ -38,8 +45,11 @@ struct DesktopDraftChecks {
             }, children: { index, limit in Array(nodes[index].children.prefix(limit)) })
     }
 
-    func testDshAndDevinReadFocusedAXValueWithNewlines() {
-        for (bundle, role) in [(TargetPolicy.deepSeekHarness, "AXTextArea"), (TargetPolicy.devin, "AXTextField")] {
+    func testSupportedDesktopComposersReadFocusedAXValueWithNewlines() {
+        for (bundle, role) in [
+            (TargetPolicy.deepSeekHarness, "AXTextArea"), (TargetPolicy.devin, "AXTextField"),
+            ("com.todesktop.230313mzl4w4u92", "AXTextArea"),
+        ] {
             let nodes = [Node(role: role, value: "  第一行\r\n\r\n第二行\n第 3 行", focused: true, children: [1]),
                          Node(role: "AXStaticText", value: "可见的一行")]
             checkEqual(read(nodes, in: target(bundle: bundle), frontmostPID: pid), "  第一行\n\n第二行\n第 3 行")
@@ -89,21 +99,24 @@ struct DesktopDraftChecks {
     }
 
     func testDebouncedChangesBypassPollAndRefreshOnce() throws {
+        checkFalse(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abcdefghik"))
+        checkTrue(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abc"))
+        checkTrue(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abc1234567"))
         var draft = DraftPolling()
         var context = ContextPolling()
         let beforePoll = Date.distantPast.addingTimeInterval(-1)
         let first = try unwrap(draft.beginRead())
         checkTrue(draft.finishRead(first, text: "第一行\n第二行", at: 10))
         let beforeDeadline = try unwrap(draft.beginRead())
-        checkTrue(draft.finishRead(beforeDeadline, text: "第一行\n第二行", at: 10.59))
+        checkTrue(draft.finishRead(beforeDeadline, text: "第一行\n第二行", at: 12.99))
         checkNil(context.beginFetch(draft: draft.value, draftOnly: false, now: beforePoll))
         let atDeadline = try unwrap(draft.beginRead())
-        checkTrue(draft.finishRead(atDeadline, text: "第一行\n第二行", at: 10.6))
+        checkTrue(draft.finishRead(atDeadline, text: "第一行\n第二行", at: 13))
         checkEqual(context.beginFetch(draft: draft.value, draftOnly: true, now: beforePoll), .draftChanged)
         checkNil(context.beginFetch(draft: draft.value, draftOnly: true))
         context.finishFetch()
         let unchanged = try unwrap(draft.beginRead())
-        checkTrue(draft.finishRead(unchanged, text: "第一行\n第二行", at: 11))
+        checkTrue(draft.finishRead(unchanged, text: "第一行\n第二行", at: 14))
         checkNil(context.beginFetch(draft: draft.value, draftOnly: true))
     }
 
@@ -117,7 +130,7 @@ struct DesktopDraftChecks {
             let initial = try unwrap(draft.beginRead())
             checkTrue(draft.finishRead(initial, text: "Old draft", at: 1))
             let confirm = try unwrap(draft.beginRead())
-            checkTrue(draft.finishRead(confirm, text: "Old draft", at: 1.7))
+            checkTrue(draft.finishRead(confirm, text: "Old draft", at: 4))
             checkEqual(context.beginFetch(draft: draft.value, draftOnly: true), .draftChanged)
             context.finishFetch()
             let late = try unwrap(draft.beginRead())
@@ -125,7 +138,7 @@ struct DesktopDraftChecks {
             context.switchTarget(hasTarget: true)
             draft.reset()
             checkNil(draft.value)
-            checkFalse(draft.finishRead(late, text: "Old draft", at: 2))
+            checkFalse(draft.finishRead(late, text: "Old draft", at: 5))
             checkNil(context.beginFetch(draft: draft.value, draftOnly: true))
             checkEqual(context.beginFetch(draft: "Old draft", draftOnly: true), .draftChanged)
         }

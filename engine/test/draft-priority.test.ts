@@ -1,11 +1,11 @@
 import { expect, test } from "bun:test";
 import type { BriefBody } from "../src/brief";
-import { hasDraftContent, honorsDraft, mergeDraftPriority } from "../src/draft-priority";
+import { hasDraftContent, honorsDraft, mergeDraftPriority, respectDraftConstraints } from "../src/draft-priority";
 
 const draft = "帮我把导出表格改成带 BOM 的 CSV";
 const local: BriefBody = {
   status_line: "当前会话「帮我把导出表格改成带 BOM 的 CSV」",
-  next_prompts: ["导出表格改成带BOM的CSV"],
+  next_prompts: ["，用空表验证表头仍能导出"],
   compact_brief: draft,
   chain: [{ label: "导出表格改成带 BOM 的 CSV", state: "current" }],
 };
@@ -55,19 +55,25 @@ test.each(["", "　\t \n", "…… ！？（）", "✨\n[REDACTED] !!!"])(
 
 test("the fallback skips duplicate and explicitly conflicting additions and keeps the local object if empty", () => {
   const rejected = { ...cloud, next_prompts: [
-    "导出表格改成带 bom 的 csv！", "把默认输出改成无 BOM 的 CSV", "把表格改为 XLSX",
+    "用空表验证表头仍能导出！", "把默认输出改成无 BOM 的 CSV", "把表格改为 XLSX",
   ] };
   expect(mergeDraftPriority(local, rejected, draft)).toBe(local);
   expect(mergeDraftPriority(local, undefined, draft)).toBe(local);
   expect(mergeDraftPriority(local, { ...cloud, next_prompts: [] }, draft)).toBe(local);
 
   const localWithFollowup = { ...local, next_prompts: [...local.next_prompts, "验证空表导出"] };
-  const mixed = { ...cloud, next_prompts: [...rejected.next_prompts, "验证空表导出！", ...cloud.next_prompts, "更新算法文档"] };
+  const related = "核对 CSV 输出开头的编码标记";
+  const mixed = { ...cloud, next_prompts: [...rejected.next_prompts, "验证空表导出！", ...cloud.next_prompts, related] };
   expect(mergeDraftPriority(localWithFollowup, mixed, draft)).toEqual({
-    ...localWithFollowup, next_prompts: [...localWithFollowup.next_prompts, ...cloud.next_prompts],
+    ...localWithFollowup, next_prompts: [...localWithFollowup.next_prompts, related],
   });
   expect(mergeDraftPriority(local, { ...cloud, next_prompts: ["Export with BOM"] }, "Export CSV without BOM")).toBe(local);
   expect(mergeDraftPriority(local, { ...cloud, next_prompts: ["修改 shell"] }, "先改引擎，不改 shell")).toBe(local);
-  expect(mergeDraftPriority(local, { ...cloud, next_prompts: ["禁用自动重试", "禁用自动保存"] }, "启用自动重试").next_prompts)
-    .toEqual([...local.next_prompts, "禁用自动保存"]);
+  expect(mergeDraftPriority(local, { ...cloud, next_prompts: ["禁用自动重试", "验证自动重试"] }, "启用自动重试").next_prompts)
+    .toEqual([...local.next_prompts, "验证自动重试"]);
+});
+
+test("continued suggestions keep the original format and inclusion constraints", () => {
+  const additions = ["，再验证中文表头", "把表格改为 XLSX", "去掉 BOM"];
+  expect(respectDraftConstraints(additions, draft)).toEqual(["，再验证中文表头"]);
 });

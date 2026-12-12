@@ -88,6 +88,7 @@ package final class SettingsModel: ObservableObject {
     @Published private(set) var mainlineDraft: MainlineDraft?
     @Published private(set) var mainlineActivity: MainlineActivity?
     @Published private(set) var mainlineMessage: String?
+    @Published var phrasesOpening = 0
     @Published private(set) var permissions = InputPermissions.Status(accessibility: false, inputMonitoring: false)
     @Published private(set) var restartNeeded = false
     @Published private(set) var loginStatus: SMAppService.Status?
@@ -115,6 +116,10 @@ package final class SettingsModel: ObservableObject {
     var setMainline: (String, [String], @escaping @MainActor (Result<MainlineSaveResult, Error>) -> Void) -> Void = {
         _, _, reply in reply(.failure(RPCProblem.unavailable))
     }
+    var requestPhrases: (PhraseRequest, @escaping @MainActor (Result<PhraseRPCResult, Error>) -> Void) -> Void = {
+        _, reply in reply(.failure(RPCProblem.unavailable))
+    }
+
     private struct KeyWrite {
         let value: String
         let account: String

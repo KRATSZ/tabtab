@@ -1,6 +1,7 @@
 .build/
 .build-tmp/
 /.dsh/
+/dsh-collab-mode/
 /build/
 /shell/.swiftpm/
 node_modules/

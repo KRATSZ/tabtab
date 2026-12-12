@@ -4,12 +4,12 @@ package enum DesktopDraft {
     package enum Attribute { case value, placeholder, role }
 
     static let elementLimit = 24
-    static let timeLimit: TimeInterval = 0.5
+    static let timeLimit: TimeInterval = 0.1
     static let messagingTimeout: Float = 0.05
 
     static func isTarget(_ target: ActiveTarget) -> Bool {
-        DesktopInputPolicy.requiresChatFocus(target.appBundle) && target.acceptsPaste
-            && target.terminalSession == nil && !target.secureInput && target.focus != nil
+        // The target detector already verified a desktop AI composer before enabling paste.
+        target.acceptsPaste && target.terminalSession == nil && !target.secureInput && target.focus != nil
     }
 
     package static func canRead(_ target: ActiveTarget, frontmostPID: pid_t?, secureEventInput: Bool) -> Bool {
@@ -24,9 +24,10 @@ package enum DesktopDraft {
     package static func read<Element>(
         composer: Element, elementLimit: Int, hasTime: () -> Bool, isFocused: (Element) -> Bool,
         attribute: (Element, Attribute) -> String?, children: (Element, Int) -> [Element]?,
-        isPlaceholder: (Element) -> Bool = { _ in false }
+        isPlaceholder: (Element) -> Bool = { _ in false }, allowEditableGroup: Bool = false
     ) -> String? {
-        guard hasTime(), let role = attribute(composer, .role), ["AXTextArea", "AXTextField"].contains(role),
+        guard hasTime(), let role = attribute(composer, .role),
+            DesktopInputPolicy.textRoles.contains(role) || (allowEditableGroup && role == "AXGroup"),
             isFocused(composer), hasTime() else { return nil }
         let value = attribute(composer, .value) ?? ""
         let placeholder = attribute(composer, .placeholder)
@@ -96,15 +97,69 @@ package enum DesktopDraft {
         }
         return boundedText(value)
     }
+    package static func hasSignificantChange(from previous: String, to current: String) -> Bool {
+        guard previous != current else { return false }
+        let left = Array(previous)
+        let right = Array(current)
+        let length = max(left.count, right.count)
+        if abs(left.count - right.count) * 5 > left.count { return true }
+        let prefix = zip(left, right).prefix { $0.0 == $0.1 }.count
+        let suffix = zip(left.dropFirst(prefix).reversed(), right.dropFirst(prefix).reversed())
+            .prefix { $0.0 == $0.1 }.count
+        let a = left.dropFirst(prefix).dropLast(suffix)
+        let b = right.dropFirst(prefix).dropLast(suffix)
+        let threshold = length / 2
+        guard max(a.count, b.count) > threshold else { return false }
+        var prior = Array(0...b.count)
+        var row = prior
+        for (i, first) in a.enumerated() {
+            row[0] = i + 1
+            for (j, second) in b.enumerated() {
+                row[j + 1] = min(prior[j + 1] + 1, row[j] + 1, prior[j] + (first == second ? 0 : 1))
+            }
+            if row.min()! > threshold { return true }
+            swap(&prior, &row)
+        }
+        return prior[b.count] > threshold
+    }
+
+    package static func adjust(_ prompts: [String], for value: String) -> [String] {
+        let punctuation = CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines)
+        let draft = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tail = draft.suffix(80).trimmingCharacters(in: punctuation)
+        var seen = Set<String>()
+        return prompts.compactMap { prompt in
+            let raw = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = raw.hasPrefix(draft) ? String(raw.dropFirst(draft.count)) : raw
+            let plain = body.drop { $0.isPunctuation || $0.isWhitespace }
+            let overlap = (2...max(2, min(tail.count, plain.count))).reversed().first {
+                $0 <= tail.count && $0 <= plain.count && tail.suffix($0) == plain.prefix($0)
+            } ?? 0
+            let remainder = (overlap == 0 ? body : String(plain.dropFirst(overlap)))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = remainder.trimmingCharacters(in: punctuation)
+            guard !key.isEmpty, seen.insert(key).inserted else { return nil }
+            if let last = value.unicodeScalars.last, punctuation.contains(last) {
+                return String(remainder.drop { $0.isPunctuation || $0.isWhitespace })
+            }
+            let separator = DraftSeparator.beforeSuggestion(after: value, suggestion: remainder, terminal: false)
+            return separator.rawValue + remainder
+        }
+    }
 }
 
 package struct DesktopDraftDebounce {
-    private static let interval: TimeInterval = 0.6
-    private var candidate: String?
+    private static let interval: TimeInterval = 3
+    package private(set) var candidate: String?
     private var changedAt: TimeInterval = 0
     package private(set) var value: String?
 
     package init() {}
+
+    init(captured text: String?) {
+        candidate = text
+        value = text
+    }
 
     package var deadline: TimeInterval? {
         candidate == value ? nil : changedAt + Self.interval

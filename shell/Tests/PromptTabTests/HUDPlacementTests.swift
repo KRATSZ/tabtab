@@ -9,15 +9,16 @@ final class HUDPlacementTests: XCTestCase {
         visibleFrame: CGRect(x: 0, y: 45, width: 1440, height: 825))
 
     func testSmallWindowFitsWithoutCoveringAnotherWindow() throws {
-        let target = CGRect(x: 50, y: 100, width: 195, height: 160)
-        let appKitTarget = CGRect(x: 50, y: 640, width: 195, height: 160)
+        let target = CGRect(x: 50, y: 100, width: 195, height: 220)
+        let appKitTarget = CGRect(x: 50, y: 580, width: 195, height: 220)
         let placement = try XCTUnwrap(HUDPlacement.fit(for: target, primary: primary.frame, displays: [primary], rows: 3,
                                                        showsFooter: true, wrapsSuggestions: true))
         let frame = placement.frame
         XCTAssertTrue(appKitTarget.contains(frame))
         XCTAssertEqual(frame.width, 175)
-        XCTAssertEqual(placement.rowHeight, HUDLayout.compactRowHeight)
-        XCTAssertNil(HUDPlacement.fit(for: target.insetBy(dx: 0, dy: 30), primary: primary.frame, displays: [primary],
+        XCTAssertEqual(placement.rowHeight, HUDLayout.expandedRowHeight)
+        XCTAssertEqual(frame.height, 191)
+        XCTAssertNil(HUDPlacement.fit(for: target.insetBy(dx: 10, dy: 0), primary: primary.frame, displays: [primary],
                                        rows: 3, showsFooter: true, wrapsSuggestions: true))
     }
 
@@ -56,7 +57,8 @@ extension HUDPlacementTests {
         let highInput = CGRect(x: 300, y: 20, width: 600, height: 42)
         let flipped = try XCTUnwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
-            showsFooter: true, wrapsSuggestions: true, anchor: highInput, mainline: .init()))
+            showsFooter: true, wrapsSuggestions: true, anchor: highInput, mainline: .init(), minimumSuggestionWidth: 620))
+        XCTAssertEqual(flipped.frame.width, 620)
         XCTAssertEqual(flipped.rowHeight, HUDLayout.expandedRowHeight)
         XCTAssertEqual(flipped.frame.maxY, 830, accuracy: 0.5)
         XCTAssertEqual(flipped.frame.height, 240)
@@ -82,13 +84,16 @@ extension HUDPlacementTests {
         let placement = try XCTUnwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
             showsFooter: false, wrapsSuggestions: true, anchor: lowInput, mainline: .init()))
-        XCTAssertEqual(placement.rowHeight, HUDLayout.compactRowHeight)
+        XCTAssertEqual(placement.rowHeight, HUDLayout.expandedRowHeight)
         XCTAssertEqual(placement.frame.minY, 638)
         XCTAssertEqual(placement.mainlineMode, .hidden)
         let centeredInput = CGRect(x: 60, y: 180, width: 175, height: 35)
-        XCTAssertNil(HUDPlacement.fit(
+        let below = try XCTUnwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
             showsFooter: false, wrapsSuggestions: true, anchor: centeredInput, mainline: .init()))
+        XCTAssertEqual(below.rowHeight, HUDLayout.expandedRowHeight)
+        XCTAssertEqual(below.frame.maxY, 677)
+        XCTAssertTrue(primary.visibleFrame.contains(below.frame))
     }
 }
 
@@ -115,23 +120,23 @@ extension HUDPlacementTests {
     }
 
     func testExpandedRecapKeepsAllRowsInShortWindows() throws {
-        let target = CGRect(x: 50, y: 100, width: 195, height: 210)
-        let appKitTarget = CGRect(x: 50, y: 590, width: 195, height: 210)
+        let target = CGRect(x: 50, y: 100, width: 195, height: 260)
+        let appKitTarget = CGRect(x: 50, y: 540, width: 195, height: 260)
         func expandedHUD(for window: CGRect) throws -> HUDPlacement {
             try XCTUnwrap(HUDPlacement.fit(
                 for: window, primary: primary.frame, displays: [primary], rows: 3,
                 showsFooter: false, wrapsSuggestions: true, recapExpanded: true, mainline: .init(), chainCount: 7))
         }
 
-        let compact = try expandedHUD(for: target)
-        XCTAssertEqual(compact.rowHeight, HUDLayout.compactRowHeight)
-        XCTAssertEqual(compact.frame.height, 190)
-        XCTAssertEqual(compact.progressHeight, 64)
-        XCTAssertTrue(appKitTarget.contains(compact.frame))
+        let withinWindow = try expandedHUD(for: target)
+        XCTAssertEqual(withinWindow.rowHeight, HUDLayout.expandedRowHeight)
+        XCTAssertEqual(withinWindow.frame.height, 240)
+        XCTAssertEqual(withinWindow.progressHeight, 63)
+        XCTAssertTrue(appKitTarget.contains(withinWindow.frame))
 
         let extraRoom = try expandedHUD(for: target.insetBy(dx: 0, dy: 25))
-        XCTAssertEqual(extraRoom.frame.height, 487)
-        XCTAssertEqual(extraRoom.rowHeight, HUDLayout.compactRowHeight)
+        XCTAssertEqual(extraRoom.frame.height, 538)
+        XCTAssertEqual(extraRoom.rowHeight, HUDLayout.expandedRowHeight)
         XCTAssertTrue(primary.visibleFrame.contains(extraRoom.frame))
     }
 

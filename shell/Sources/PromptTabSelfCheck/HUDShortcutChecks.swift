@@ -2,6 +2,20 @@ import ApplicationServices
 import PromptTab
 
 struct HUDShortcutChecks {
+    func testOutsideMouseDownDismissesWithoutSwallowingTheClick() throws {
+        let bridge = makeBridge()
+        let click = try unwrap(CGEvent(mouseEventSource: nil, mouseType: .leftMouseDown,
+                                       mouseCursorPosition: .zero, mouseButton: .left))
+        var dismissals = 0
+        bridge.dismissHUD = { dismissals += 1; return true }
+        bridge.hudContainsPointer = { _ in true }
+        checkNotNil(bridge.handle(.leftMouseDown, event: click))
+        checkEqual(dismissals, 0)
+        bridge.hudContainsPointer = { _ in false }
+        checkNotNil(bridge.handle(.leftMouseDown, event: click))
+        checkEqual(dismissals, 1)
+    }
+
     func testOptionArrowsCycleVisibleSuggestions() throws {
         let bridge = makeBridge()
         var selection = HUDSuggestionSelection()
@@ -126,10 +140,12 @@ struct HUDShortcutChecks {
         checkNotNil(bridge.handle(.keyDown, event: undo))
         bridge.currentTarget = { target(secure: true) }
         checkNotNil(bridge.handle(.keyDown, event: undo))
-        bridge.currentTarget = { destination }
         bridge.isPlainKeyboardLayout = { false }
         checkNotNil(bridge.handle(.keyDown, event: undo))
-        checkEqual(calls, 1)
+        bridge.currentTarget = { destination }
+        checkNil(bridge.handle(.keyDown, event: undo))
+        checkNotNil(bridge.handle(.keyDown, event: undo))
+        checkEqual(calls, 2)
     }
 
     private func makeBridge() -> InputBridge {

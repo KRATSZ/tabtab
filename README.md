@@ -4,9 +4,16 @@ Prompt Tab 是一个 macOS 菜单栏工具。在已识别的工作区里把光�
 
 ## 快速上手
 
-1. 安装 [Bun](https://bun.com/docs/installation)，先运行一次 `make cert`（生成本机签名证书，见下节），再运行 `make app`，打开 `build/PromptTab.app`。
-2. 跟随欢迎引导，到系统设置开启辅助功能和输入监控，然后重启 Prompt Tab。保留默认 **⌥Tab 共存**，或选择 **Tab 独占**。
-3. 在受支持的 AI 应用里打开 Git 仓库，切回对话窗口即可看到建议。默认可离线使用。在 **设置 → AI 服务** 选择服务商、输入密钥并测试连接，即可启用云端简报和续写。
+在 macOS 13+ 的仓库目录运行这一行。首次构建需要 Xcode 命令行工具，可用 `xcode-select --install` 安装。
+
+```sh
+./scripts/quickstart.sh --install-bun
+```
+
+脚本在缺少 Bun 时安装 Bun，然后准备本机签名、构建并打开应用。可以加 `--dry-run` 预览步骤，或加 `--no-open` 只构建。首次签名时按 macOS 提示允许信任本机证书。
+
+1. 跟随欢迎引导，打开**辅助功能**和**输入监控**，然后重启 Prompt Tab。
+2. 在受支持的 AI 应用里打开 Git 仓库，在对话输入框按 **⌥Space** 查看建议。默认可离线使用。在 **设置 → AI 服务** 填写密钥并测试连接，即可启用云端简报和续写。
 
 | 设置与引导 | 建议 HUD |
 | --- | --- |
@@ -68,7 +75,7 @@ make app
 open build/PromptTab.app
 ```
 
-`make app` 生成本机架构、用本机证书签名的应用，可在 Finder 直接双击。默认启动包内编译好的 Bun 引擎，因此应用放在「文稿」目录时也可以直接启动。包内的 Bun 和引擎脚本供显式指定引擎入口或 Bun 的配置使用。构建时 Makefile 按 PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun` 查找 Bun，可用 `BUN=/path/to/bun` 覆盖。找不到时会提示安装 Bun 或设置 `BUN`。未显式设置 `DEVELOPER_DIR` 时，依次探测 `/Applications/Xcode.app` 和 `~/Downloads/Xcode.app`。Xcode 在别处时，将 `DEVELOPER_DIR` 指向应用包内的 `Contents/Developer`。
+`make app` 生成本机架构、用本机证书签名的应用，可在 Finder 直接双击。默认使用包内编译好的引擎，可从「文稿」目录直接启动。构建时 Makefile 按 PATH、`~/.bun/bin/bun`、`/opt/homebrew/bin/bun` 查找 Bun，可用 `BUN=/path/to/bun` 覆盖。找不到时会提示安装 Bun 或设置 `BUN`。未显式设置 `DEVELOPER_DIR` 时，依次探测 `/Applications/Xcode.app` 和 `~/Downloads/Xcode.app`。Xcode 在别处时，将 `DEVELOPER_DIR` 指向应用包内的 `Contents/Developer`。
 
 `make test` 运行 Bun 和 XCTest，包含真实跨进程 UDS 和本地 HTTP mock。工具链缺少 XCTest 时改用 `PromptTabSelfCheck` 执行功能自检。Makefile 默认将 `SWIFT_FLAGS` 设为 `--disable-sandbox`，可按环境覆盖。开发时可用 `make run` 从源码启动宿主，或用 `make engine` 启动独立引擎。独立引擎由启动它的终端管理。
 
@@ -111,7 +118,7 @@ requirement 只含证书叶子哈希，重建不会改变它。应用被移动�
 [配置示例](config.example.json) 仍可用于高级配置。原同名环境变量仍优先。手工编辑配置后重新打开应用。引擎为 `BASE_URL` 追加 `/chat/completions`。简报需要 JSON 输出，续写使用流式文本。独立启动 `make engine` 时可通过环境变量提供密钥。
 
 - `desktopBundleIDs`、`terminalBundleIDs` 是对应应用的白名单。`repositories` 补充仅从窗口名称无法定位的 Git 根目录。
-- `bunPath`、`engineEntry` 可覆盖启动配置。未设置时优先使用应用包内编译好的引擎。显式路径支持 `~`。
+- `bunPath`、`engineEntry` 可覆盖启动配置，显式路径支持 `~`。只填写 `bunPath` 时用该 Bun 运行包内的引擎脚本。只填写 `engineEntry` 时从 PATH 或常见安装位置查找本机 Bun。两项均未设置时使用包内编译好的引擎。
 
 ## 提示词库
 
@@ -169,5 +176,9 @@ Devin 和 Harness 可用 `repositories` 补充通过窗口标题匹配的 Git �
 续写用的单行环形缓冲区最多保存 512 个字符，仅驻留在内存中。回车、焦点或应用切换会清空，列表打开时 Esc 关闭本次 HUD 并保留已键入的内容。输入法启用时，可见 HUD 的 Option 快捷键和 Esc 优先由 Prompt Tab 处理，普通候选键交给输入法。密码框和 macOS 安全输入保持原有行为。续写模型收到缓存的 `compact_brief`、当前前缀和内存中同一仓库最近至多三条采纳例句，发送前再次脱敏。
 
 粘贴通过短暂替换系统剪贴板完成。宿主先备份全部条目和类型。提示词库回填会先模拟与缓冲区中触发符和查询词等长的退格，再模拟 ⌘V，约 450 毫秒后恢复剪贴板。期间检测到新复制操作时会保留后者。延迟读取剪贴板的应用可能错过回填，系统剪贴板历史工具也可能记录短暂出现的草稿。
+
+## Recent improvements
+
+- Intent reasoning with P0/P1/P2 framework。根据问题、尝试和目标生成建议，利用纠偏调整采纳权重，并在首次使用时提供可直接回填的示例。评估数据见 [32 条场景盲评](engine/eval/REPORT.md#p0-评估)。
 
 [路线图](docs/ROADMAP.md) · [人工验收](docs/MANUAL_TEST.md) · [第 2 轮用户测试](docs/USER_TEST_REPORT.md) · [性能与冒烟](docs/PERF.md) · [MIT License](LICENSE)

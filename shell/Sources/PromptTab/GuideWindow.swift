@@ -63,7 +63,7 @@ struct GuideView: View {
             SettingsCard(spacing: 0) {
                 HUDContent(brief: example, continuation: nil, library: nil, project: text("Demo Project"),
                            loading: false, pasteEnabled: true, mode: model.shortcut, numberShortcuts: model.numberShortcuts,
-                           selectedIndex: demoSelection ?? 0, rowHeight: HUDLayout.compactRowHeight, hoveringClose: false,
+                           selectedIndex: demoSelection ?? 0, rowHeight: HUDLayout.expandedRowHeight, hoveringClose: false,
                            text: text, select: { demoSelection = $0 }, dismiss: nil, usesViewHover: true)
                     .fixedSize(horizontal: false, vertical: true)
             }

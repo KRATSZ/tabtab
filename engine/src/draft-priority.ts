@@ -1,5 +1,5 @@
 import { denoise } from "./adapters";
-import { promptLimits, type BriefBody } from "./brief";
+import { distinctContinuations, promptLimits, type BriefBody } from "./brief";
 
 const hanzi = /^\p{Script=Han}/u;
 const terms = /\p{Script=Han}+|\p{Nd}+(?:[.,]\p{Nd}+)+|[\p{Script=Latin}\p{Nd}]+/gu;
@@ -82,26 +82,24 @@ function requestedFormat(text: string) {
   return formats.size === 1 ? formats.values().next().value : undefined;
 }
 
-const promptKey = (prompt: string) => fold(prompt).replace(/[\p{P}\s]/gu, "");
+function conflictsWithDraft(text: string, options: Map<string, boolean>, format: string | undefined) {
+  const candidateFormat = requestedFormat(text);
+  return Boolean(format && candidateFormat && format !== candidateFormat)
+    || [...optionChoices(text)].some(([option, included]) => options.get(option) === !included);
+}
+
+export function respectDraftConstraints(prompts: string[], draft: string) {
+  const text = fold(cleanDraft(draft));
+  const options = optionChoices(text);
+  const format = requestedFormat(text);
+  return prompts.filter(prompt => !conflictsWithDraft(fold(prompt), options, format));
+}
 
 /** Fill spare slots on a rejected upgrade. Keep all draft-derived fields and suggestions. */
 export function mergeDraftPriority(local: BriefBody, cloud: BriefBody | undefined, draft: string): BriefBody {
   if (!cloud?.next_prompts.length || local.next_prompts.length >= promptLimits.prompts) return local;
-  const draftText = fold(cleanDraft(draft));
-  const draftOptions = optionChoices(draftText);
-  const draftFormat = requestedFormat(draftText);
-  const prompts = [...local.next_prompts];
-  const seen = new Set(prompts.map(promptKey));
-  for (const prompt of cloud.next_prompts) {
-    const key = promptKey(prompt);
-    if (seen.has(key)) continue;
-    const text = fold(prompt);
-    const format = requestedFormat(text);
-    if (draftFormat && format && format !== draftFormat) continue;
-    if (Array.from(optionChoices(text)).some(([option, included]) => draftOptions.get(option) === !included)) continue;
-    prompts.push(prompt);
-    seen.add(key);
-    if (prompts.length >= promptLimits.prompts) break;
-  }
+  const additions = respectDraftConstraints(cloud.next_prompts, draft)
+    .filter(prompt => honorsDraft({ next_prompts: [prompt] }, draft));
+  const prompts = distinctContinuations([...local.next_prompts, ...additions]);
   return prompts.length === local.next_prompts.length ? local : { ...local, next_prompts: prompts };
 }

@@ -103,7 +103,7 @@ test("offline chain follows session goals and then the draft without changing su
   const drafted = localBrief([draft, session, roadmap], session);
   expectChain(drafted.chain, draft.text);
   expect(drafted.status_line).toBe("正在聊「CSV 导出乱码」");
-  expect(drafted.next_prompts[0]).toBe("先查清并处理这个问题（CSV 导出乱码）");
+  expect(drafted.next_prompts[0]).toBe("，先核对现状，再给出可以验证的处理结果");
 });
 
 test("offline chain falls back to saved steps before Git and uses Git in chronological order", () => {

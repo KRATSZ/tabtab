@@ -3,10 +3,12 @@ import Foundation
 package struct HUDSuggestionContent: Equatable {
     let statusLine: String
     let nextPrompts: [String]
+    let draftPreview: HUDSuggestionText.Continuation?
 
-    package init(_ brief: Brief) {
+    package init(_ brief: Brief, draftPreview: HUDSuggestionText.Continuation? = nil) {
         statusLine = brief.statusLine
         nextPrompts = brief.nextPrompts
+        self.draftPreview = draftPreview
     }
 }
 
@@ -33,6 +35,24 @@ package struct HUDSuggestionSelection {
 /// brackets is what the user reads first, the bracketed part is the precise instruction they confirm.
 /// Unbalanced or nested brackets are returned verbatim so no text can ever be lost.
 package enum HUDSuggestionText {
+    package struct Continuation: Equatable {
+        package let draftTail: String
+        private let draftEnding: String
+
+        package init?(draft: String) {
+            let visibleDraft = draft.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+            guard !visibleDraft.isEmpty else { return nil }
+            let tail = visibleDraft.suffix(10)
+            draftEnding = String(draft.suffix(1))
+            let ellipsis = tail.startIndex == visibleDraft.startIndex ? "" : "…"
+            draftTail = ellipsis + tail + (draft.last?.isWhitespace == true ? " " : "")
+        }
+
+        package func displayedSuffix(_ suggestion: String) -> String {
+            DraftSeparator.beforeSuggestion(after: draftEnding, suggestion: suggestion, terminal: false).rawValue + suggestion
+        }
+    }
+
     package struct Parts: Equatable {
         package let headline: String
         package let detail: String?
@@ -192,7 +212,9 @@ package enum HUDLayout {
     static let headerHeight = closeSize
     static let recapWidth: CGFloat = 51
     static let recapHeight: CGFloat = 58
+    static let suggestionFontSize: CGFloat = 14
     package static let compactRowHeight: CGFloat = 21
+    // Two lines of 14-point suggestion text, including the font's line spacing.
     package static let expandedRowHeight: CGFloat = 38
 
     static let undoHeight: CGFloat = 24
@@ -245,6 +267,11 @@ package enum HUDLayout {
         }
     }
 
+    static let suggestionStatusHeight: CGFloat = 15
+    static let choiceTitleHeight: CGFloat = 44
+
+    static func suggestionStatusSpace(shown: Bool) -> CGFloat { shown ? suggestionStatusHeight + spacing : 0 }
+
     static func undoSpace(shown: Bool) -> CGFloat { shown ? undoHeight + spacing : 0 }
 
     static func shortcutWidth(for mode: ShortcutMode) -> CGFloat { mode == .coexist ? 37 : 30 }
@@ -255,7 +282,7 @@ package enum HUDLayout {
     package static func hit(
         at point: CGPoint, size: CGSize, suggestions: Int, rowHeight: CGFloat,
         showsRecap: Bool = false, recapExpanded: Bool = false, shortcutWidth: CGFloat? = nil, showsUndo: Bool = false,
-        progressHeight: CGFloat? = nil
+        progressHeight: CGFloat? = nil, showsSuggestionStatus: Bool = false, choiceTitle: Bool = false
     ) -> Hit? {
         let y = size.height - point.y
         let right = size.width - horizontalInset
@@ -271,6 +298,8 @@ package enum HUDLayout {
             + (progressHeight.map(progressSpace) ?? recapSpace(expanded: recapExpanded))
         if showsUndo, (afterProgress..<(afterProgress + undoHeight)).contains(y) { return .undo }
         let firstRow = afterProgress + undoSpace(shown: showsUndo)
+            + suggestionStatusSpace(shown: showsSuggestionStatus)
+            + (choiceTitle ? choiceTitleHeight + spacing : 0)
         for index in 0..<min(3, max(0, suggestions)) {
             let top = firstRow + CGFloat(index) * (rowHeight + spacing)
             if (top..<(top + rowHeight)).contains(y) { return .suggestion(index) }
@@ -303,7 +332,8 @@ package struct HUDPlacement {
     package static func fit(
         for target: CGRect, primary: CGRect, displays: [Display], rows: Int,
         showsFooter: Bool, wrapsSuggestions: Bool, anchor: CGRect? = nil, recapExpanded: Bool = false,
-        showsUndo: Bool = false, mainline: HUDLayout.MainlineMetrics? = nil, chainCount: Int = 0
+        showsUndo: Bool = false, mainline: HUDLayout.MainlineMetrics? = nil, chainCount: Int = 0,
+        minimumSuggestionWidth: CGFloat = 0, showsSuggestionStatus: Bool = false, choiceTitle: Bool = false
     ) -> Self? {
         // AX and AppKit both use points. Only the origin and vertical direction differ.
         let window = CGRect(x: target.minX, y: primary.maxY - target.maxY, width: target.width, height: target.height)
@@ -312,18 +342,19 @@ package struct HUDPlacement {
         }) else { return nil }
         let usable = screen.visibleFrame.intersection(window)
         guard !usable.isNull else { return nil }
-        // The HUD sits over the AI input, so prefer the input's own width.
+        // Prefer the input width and make room for long suggestions when the window allows it.
         let anchorRect = anchor.map {
             CGRect(x: $0.minX, y: primary.maxY - $0.maxY, width: $0.width, height: $0.height)
         }
         let available = usable.width - 20
-        let preferred = anchorRect.map { min(max(320, $0.width), 640) } ?? 640
+        let preferred = anchorRect.map { min(max(320, $0.width, minimumSuggestionWidth), 640) } ?? 640
         let width = min(preferred, available)
         guard width >= 160 else { return nil }
         let fixedHeight = 2 * HUDLayout.verticalInset + HUDLayout.headerHeight + (showsFooter ? 20 : 1)
             + HUDLayout.undoSpace(shown: showsUndo)
-        let rowHeights = wrapsSuggestions ? [HUDLayout.expandedRowHeight, HUDLayout.compactRowHeight]
-            : [HUDLayout.compactRowHeight]
+            + HUDLayout.suggestionStatusSpace(shown: showsSuggestionStatus)
+            + (choiceTitle ? HUDLayout.choiceTitleHeight + HUDLayout.spacing : 0)
+        let rowHeight = wrapsSuggestions ? HUDLayout.expandedRowHeight : HUDLayout.compactRowHeight
         func availableHeight(in bounds: CGRect) -> CGFloat {
             let height = bounds.height - 20
             guard let anchorRect else { return height }
@@ -352,8 +383,7 @@ package struct HUDPlacement {
             return Self(frame: CGRect(x: x, y: y, width: width, height: height), rowHeight: rowHeight,
                         mainlineMode: mode, progressHeight: progressHeight)
         }
-        func tryFit(rowHeight: CGFloat, mode: HUDMainline.Mode, ideal: CGFloat, minimum: CGFloat,
-                    in bounds: CGRect) -> Self? {
+        func tryFit(mode: HUDMainline.Mode, ideal: CGFloat, minimum: CGFloat, in bounds: CGRect) -> Self? {
             let base = fixedHeight + CGFloat(rows) * (rowHeight + HUDLayout.spacing)
             let maxHeight = availableHeight(in: bounds)
             let progress = min(ideal, maxHeight - base - HUDLayout.spacing)
@@ -365,29 +395,18 @@ package struct HUDPlacement {
         if recapExpanded {
             let ideal = mainline?.recapHeight(width: width, chainCount: chainCount) ?? HUDLayout.recapHeight
             let minimum = mainline?.recapMinimum ?? ideal
-            for rowHeight in rowHeights {
-                if let placement = tryFit(rowHeight: rowHeight, mode: .hidden, ideal: ideal, minimum: ideal, in: usable) {
-                    return placement
-                }
-            }
             // Scroll the recap before expanding outside the target window. Keep suggestions visible.
-            if let placement = tryFit(rowHeight: HUDLayout.compactRowHeight, mode: .hidden, ideal: ideal, minimum: minimum,
-                                      in: usable) {
-                return placement
-            }
-            return tryFit(rowHeight: HUDLayout.compactRowHeight, mode: .hidden, ideal: ideal, minimum: minimum,
-                          in: screen.visibleFrame)
+            return tryFit(mode: .hidden, ideal: ideal, minimum: minimum, in: usable)
+                ?? tryFit(mode: .hidden, ideal: ideal, minimum: minimum, in: screen.visibleFrame)
         }
         let modes: [HUDMainline.Mode] = mainline == nil ? [.hidden] : [.three, .two, .hidden]
         for mode in modes where mainline?.fits(mode, width: width) != false {
             let height = mainline?.height(for: mode) ?? 0
-            for rowHeight in rowHeights {
-                if let placement = tryFit(rowHeight: rowHeight, mode: mode, ideal: height, minimum: height, in: usable) {
-                    return placement
-                }
+            if let placement = tryFit(mode: mode, ideal: height, minimum: height, in: usable) {
+                return placement
             }
         }
-        return nil
+        return wrapsSuggestions ? tryFit(mode: .hidden, ideal: 0, minimum: 0, in: screen.visibleFrame) : nil
     }
 
     private static func area(_ rect: CGRect) -> CGFloat { rect.isNull ? 0 : rect.width * rect.height }

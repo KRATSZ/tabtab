@@ -43,6 +43,29 @@ package struct AppText {
     }
 }
 
+enum SuggestionCopy {
+    static let append = "Append after draft"
+    static let updating = "Updating…"
+}
+
+package enum IntentCopy {
+    package static let starters = [
+        "Help me write a unit test",
+        "Check why Chinese text is garbled in the export",
+        "Run the tests first and fix the failures",
+    ]
+    package static let starterTitle = "Pick a starter prompt"
+    package static let verify = "Confirm your intent"
+    package static let accessibility = "Accessibility permission is needed"
+    package static let openAccessibility = "Open Accessibility Settings"
+    package static let waitingForAccessibility = "Waiting for Accessibility permission…"
+    package static let settingsFailed = "Couldn’t open System Settings."
+    package static let phraseTitle = "Suggested phrases"
+    package static let phraseQuestion = "You say this often. Save it?"
+    package static let phraseSimilarity = "Similarity %@"
+    package static let phraseCount = "Used %@ times"
+}
+
 struct StatusMenuCopy {
     let text: AppText
     let engineStatus: SuggestionStatus

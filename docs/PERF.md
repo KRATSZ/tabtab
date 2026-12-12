@@ -12,3 +12,16 @@
 `make test` 会运行 `EngineIntegrationTests.testHealthContextContinuationLibraryFeedbackAndCachedLatency` 并输出该次的缓存命中 p95。CPU 与 RSS 采样期间没有发送 RPC。监视实际仓库时，Git、会话和提示词库扫描的成本取决于目录规模和更新频率。
 
 `open` 启动签名应用后，确认宿主和包内 Bun 子进程存活，`health` 响应正常，socket 与 SQLite 的权限均为 `0600`。无 key 时，测试仓库获得本地简报，续写为空。向 Bun 发送 `SIGKILL` 后，宿主约 0.34 秒内拉起新进程并恢复 `health`。向宿主发送 `SIGKILL`，以及重新启动后发送系统退出请求，两种情况下宿主、子进程和 socket 均消失。HUD、实际键盘拦截、授权引导和粘贴需要按 [MANUAL_TEST.md](MANUAL_TEST.md) 验收。
+
+## 2026-12-07 应用包瘦身
+
+在 Apple Silicon、macOS 26.3.1、Bun 1.4.5 上，用 `du -sh build/PromptTab.app` 测得原包 **173M**，重新构建后 **89M**。按 `du -sk` 计算，从 176,708 KiB 降到 90,124 KiB，减少 49.0%。应用默认直接启动 `PromptTabEngine`，只配置 `bunPath` 时仍可使用约 208 KiB 的包内引擎脚本。
+
+| 验收 | 实测结果 |
+| --- | --- |
+| `make test` | 退出码 0。Bun 190 项通过。当前工具链无 XCTest，`PromptTabSelfCheck` 119 项通过。 |
+| `make app` 和 `codesign --verify --deep --strict build/PromptTab.app` | 两项均退出 0，使用本机签名证书。 |
+| 引擎进程冒烟 | 编译引擎及 `bunPath`、`engineEntry` 覆盖方式均通过。实测健康检查、提示词库、流式续写、取消和退出清理。 |
+| `scripts/quickstart.sh` | 语法检查、`--dry-run` 和 `--no-open` 均通过。缺少 Bun 的提示和按需安装流程通过模拟测试。 |
+
+生产源码（`engine/src` 和 `shell/Sources` 中的 TS、Swift、C 和头文件）从 14,317 行、665,190 字节降到 14,304 行、664,574 字节，测试源码为 7,605 行、399,587 字节。

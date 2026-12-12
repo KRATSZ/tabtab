@@ -10,13 +10,37 @@ package struct DraftSnapshot {
         self.selection = selection
     }
 
-    init?(focus: AXUIElement) {
+    init?(target: ActiveTarget) {
         // A bounded, exact AX value is needed. The short preview used for context is lossy.
-        guard let selection = AXRead.selectedRange(focus),
-            let text = Self.readText(focus), AXRead.selectedRange(focus) == selection
+        guard target.terminalSession == nil, let focus = target.focus, let selection = AXRead.selectedRange(focus),
+            let text = Self.readText(focus)
         else { return nil }
-        self.init(text: text, selection: selection)
+        let editable = Self.editableText(text, selection: selection, bundle: target.appBundle,
+                                         hasEmptyParagraph: Self.hasEmptyParagraph(focus))
+        guard AXRead.selectedRange(focus) == selection else { return nil }
+        self.init(text: editable, selection: selection)
     }
+
+    package static func editableText(
+        _ text: String, selection: NSRange, bundle: String, hasEmptyParagraph: @autoclosure () -> Bool
+    ) -> String {
+        // Harness exposes a lone empty contenteditable paragraph as one newline at caret zero.
+        guard bundle == TargetPolicy.deepSeekHarness, text == "\n", selection == NSRange(location: 0, length: 0),
+            hasEmptyParagraph() else { return text }
+        return ""
+    }
+
+    private static func hasEmptyParagraph(_ focus: AXUIElement) -> Bool {
+        guard let children: [AXUIElement] = AXRead.attribute(focus, kAXChildrenAttribute), children.count == 1,
+            AXRead.attribute(children[0], kAXRoleAttribute) == kAXGroupRole else { return false }
+        var count = 0
+        return AXUIElementGetAttributeValueCount(children[0], kAXChildrenAttribute as CFString, &count) == .success
+            && count == 0
+    }
+
+    func matchesText(_ other: String) -> Bool { text.utf16.elementsEqual(other.utf16) }
+
+    var endCaret: NSRange { NSRange(location: text.utf16.count, length: 0) }
 
     private static func readText(_ element: AXUIElement) -> String? {
         let limit = 16_384
@@ -30,10 +54,15 @@ package struct DraftSnapshot {
 }
 
 package struct SuggestionUndo {
-    private let expected: String
+    package static let offerDuration: TimeInterval = 8
+
+    package static func isRecent(offeredAt: TimeInterval, now: TimeInterval) -> Bool {
+        now >= offeredAt && now - offeredAt < offerDuration
+    }
+
+    let expected: String
     package let range: NSRange
     let inserted: String
-
     package init?(before: DraftSnapshot, inserted: String) {
         let caret = before.selection
         guard caret.length == 0, !inserted.isEmpty,

@@ -24,7 +24,8 @@ struct HUDAnchorChecks {
         let highInput = CGRect(x: 300, y: 20, width: 600, height: 42)
         let placement = try unwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
-            showsFooter: true, wrapsSuggestions: true, anchor: highInput, mainline: .init()))
+            showsFooter: true, wrapsSuggestions: true, anchor: highInput, mainline: .init(), minimumSuggestionWidth: 620))
+        checkEqual(placement.frame.width, 620)
         checkEqual(placement.rowHeight, HUDLayout.expandedRowHeight)
         checkEqual(placement.frame.maxY, 830)
         checkEqual(placement.frame.height, 240)
@@ -46,12 +47,15 @@ struct HUDAnchorChecks {
         let placement = try unwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
             showsFooter: false, wrapsSuggestions: true, anchor: lowInput, mainline: .init()))
-        checkEqual(placement.rowHeight, HUDLayout.compactRowHeight)
+        checkEqual(placement.rowHeight, HUDLayout.expandedRowHeight)
         checkEqual(placement.frame.minY, 638)
         checkEqual(placement.mainlineMode, .hidden)
         let centeredInput = CGRect(x: 60, y: 180, width: 175, height: 35)
-        checkNil(HUDPlacement.fit(
+        let below = try unwrap(HUDPlacement.fit(
             for: window, primary: primary.frame, displays: [primary], rows: 3,
             showsFooter: false, wrapsSuggestions: true, anchor: centeredInput, mainline: .init()))
+        checkEqual(below.rowHeight, HUDLayout.expandedRowHeight)
+        checkEqual(below.frame.maxY, 677)
+        checkTrue(primary.visibleFrame.contains(below.frame))
     }
 }

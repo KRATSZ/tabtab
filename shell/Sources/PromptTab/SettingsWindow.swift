@@ -3,7 +3,7 @@ import ServiceManagement
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, applications, service, projects, permissions, about
+    case general, applications, service, projects, phrases, permissions, about
     var id: Self { self }
 
     var title: String {
@@ -12,6 +12,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .applications: return "Applications"
         case .service: return "AI Service"
         case .projects: return "Projects"
+        case .phrases: return "Common Phrases"
         case .permissions: return "Permissions"
         case .about: return "About"
         }
@@ -23,6 +24,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .applications: return "square.grid.2x2"
         case .service: return "sparkles"
         case .projects: return "folder"
+        case .phrases: return "text.quote"
         case .permissions: return "lock.shield"
         case .about: return "info.circle"
         }
@@ -40,6 +42,7 @@ final class SettingsWindows {
     func showSettings(_ page: SettingsPage = .general) {
         model.refreshPlatform()
         let window = settings ?? makeWindow(title: "Settings", size: .init(width: 724, height: 572))
+        if !window.isVisible { model.phrasesOpening += 1 }
         if settings == nil || page != .general {
             setContent(SettingsView(model: model, page: page), in: window)
         } else if !window.isVisible, !model.mainlinePath.isEmpty {
@@ -144,6 +147,7 @@ struct SettingsView: View {
         case .applications: applications
         case .service: service
         case .projects: projects
+        case .phrases: PhraseSettingsView(model: model)
         case .permissions: PermissionRows(model: model)
         case .about: about
         }

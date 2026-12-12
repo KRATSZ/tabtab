@@ -5,6 +5,13 @@ import XCTest
 @testable import PromptTab
 
 final class DesktopDraftTests: XCTestCase {
+    func testAdjustKeepsLongSuggestionsAfterRemovingOverlap() {
+        let draft = "检查导出流程"
+        let long = String(repeating: "核对文件字段和编码能否正确导出，", count: 6) + "并保留最后一句。"
+        XCTAssertEqual(DesktopDraft.adjust(["导出流程，" + long, draft + "，" + long], for: draft), ["，" + long])
+        XCTAssertEqual(DesktopDraft.adjust(["，" + long], for: draft + "。"), [long])
+    }
+
     private let pid: pid_t = getpid() + 1
 
     private struct Node {
@@ -40,8 +47,11 @@ final class DesktopDraftTests: XCTestCase {
             }, children: { index, limit in Array(nodes[index].children.prefix(limit)) })
     }
 
-    func testDshAndDevinReadFocusedAXValueWithNewlines() {
-        for (bundle, role) in [(TargetPolicy.deepSeekHarness, "AXTextArea"), (TargetPolicy.devin, "AXTextField")] {
+    func testSupportedDesktopComposersReadFocusedAXValueWithNewlines() {
+        for (bundle, role) in [
+            (TargetPolicy.deepSeekHarness, "AXTextArea"), (TargetPolicy.devin, "AXTextField"),
+            ("com.todesktop.230313mzl4w4u92", "AXTextArea"),
+        ] {
             let nodes = [Node(role: role, value: "  第一行\r\n\r\n第二行\n第 3 行", focused: true, children: [1]),
                          Node(role: "AXStaticText", value: "可见的一行")]
             XCTAssertEqual(read(nodes, in: target(bundle: bundle), frontmostPID: pid), "  第一行\n\n第二行\n第 3 行")
@@ -91,21 +101,24 @@ final class DesktopDraftTests: XCTestCase {
     }
 
     func testDebouncedChangesBypassPollAndRefreshOnce() throws {
+        XCTAssertFalse(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abcdefghik"))
+        XCTAssertTrue(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abc"))
+        XCTAssertTrue(DesktopDraft.hasSignificantChange(from: "abcdefghij", to: "abc1234567"))
         var draft = DraftPolling()
         var context = ContextPolling()
         let beforePoll = Date.distantPast.addingTimeInterval(-1)
         let first = try XCTUnwrap(draft.beginRead())
         XCTAssertTrue(draft.finishRead(first, text: "第一行\n第二行", at: 10))
         let beforeDeadline = try XCTUnwrap(draft.beginRead())
-        XCTAssertTrue(draft.finishRead(beforeDeadline, text: "第一行\n第二行", at: 10.59))
+        XCTAssertTrue(draft.finishRead(beforeDeadline, text: "第一行\n第二行", at: 12.99))
         XCTAssertNil(context.beginFetch(draft: draft.value, draftOnly: false, now: beforePoll))
         let atDeadline = try XCTUnwrap(draft.beginRead())
-        XCTAssertTrue(draft.finishRead(atDeadline, text: "第一行\n第二行", at: 10.6))
+        XCTAssertTrue(draft.finishRead(atDeadline, text: "第一行\n第二行", at: 13))
         XCTAssertEqual(context.beginFetch(draft: draft.value, draftOnly: true, now: beforePoll), .draftChanged)
         XCTAssertNil(context.beginFetch(draft: draft.value, draftOnly: true))
         context.finishFetch()
         let unchanged = try XCTUnwrap(draft.beginRead())
-        XCTAssertTrue(draft.finishRead(unchanged, text: "第一行\n第二行", at: 11))
+        XCTAssertTrue(draft.finishRead(unchanged, text: "第一行\n第二行", at: 14))
         XCTAssertNil(context.beginFetch(draft: draft.value, draftOnly: true))
     }
 
@@ -119,7 +132,7 @@ final class DesktopDraftTests: XCTestCase {
             let initial = try XCTUnwrap(draft.beginRead())
             XCTAssertTrue(draft.finishRead(initial, text: "Old draft", at: 1))
             let confirm = try XCTUnwrap(draft.beginRead())
-            XCTAssertTrue(draft.finishRead(confirm, text: "Old draft", at: 1.7))
+            XCTAssertTrue(draft.finishRead(confirm, text: "Old draft", at: 4))
             XCTAssertEqual(context.beginFetch(draft: draft.value, draftOnly: true), .draftChanged)
             context.finishFetch()
             let late = try XCTUnwrap(draft.beginRead())
@@ -127,7 +140,7 @@ final class DesktopDraftTests: XCTestCase {
             context.switchTarget(hasTarget: true)
             draft.reset()
             XCTAssertNil(draft.value)
-            XCTAssertFalse(draft.finishRead(late, text: "Old draft", at: 2))
+            XCTAssertFalse(draft.finishRead(late, text: "Old draft", at: 5))
             XCTAssertNil(context.beginFetch(draft: draft.value, draftOnly: true))
             XCTAssertEqual(context.beginFetch(draft: "Old draft", draftOnly: true), .draftChanged)
         }

@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prompt Tab 常用语界面示意</title>
+<style>
+  :root { color-scheme: light; font-family: system-ui, sans-serif; color: #182331; background: #f1f4f6; }
+  body { max-width: 900px; margin: 2rem auto; padding: 0 1.1rem 2rem; font-size: 19px; line-height: 1.55; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: 2rem; margin-bottom: .25rem; }
+  h2 { font-size: 1.45rem; margin: 1.65rem 0 .65rem; }
+  figure { margin: 0; }
+  figcaption, .muted { color: #465466; }
+  figcaption { margin-top: .5rem; }
+  .window { display: grid; grid-template-columns: 150px minmax(0,1fr); overflow: hidden; }
+  .window, .dialog { background: #fff; border: 1px solid #aebac7; border-radius: 15px; box-shadow: 0 3px 14px #17293a12; }
+  nav { background: #e8edf1; padding: 1rem .65rem; }
+  nav ul { margin: .6rem 0 0; padding: 0; list-style: none; }
+  nav li { padding: .2rem .45rem; }
+  nav li[aria-current] { color: #073a77; background: #d0e4fb; border-radius: 7px; font-weight: 700; }
+  .content, .dialog { padding: 1.15rem; }
+  .content > * + *, .dialog > * + * { margin-top: .75rem; }
+  .card { border: 1px solid #c7d2dd; border-radius: 10px; padding: .8rem; }
+  .candidate { background: #edf5ff; border-color: #a8c5e7; }
+  .candidate p, .card p { margin-top: .4rem; }
+  .row { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: .55rem; }
+  .actions { display: flex; flex-wrap: wrap; gap: .45rem; }
+  .button { display: inline-block; padding: .25rem .58rem; border: 1px solid #aab6c3; background: #fff; border-radius: 6px; }
+  .candidate .actions { margin-top: .65rem; }
+  .primary { background: #1456a2; border-color: #1456a2; color: #fff; }
+  .danger { color: #8e2020; }
+  .badge { display: inline-block; background: #eaf0f5; border-radius: 10px; padding: 0 .45rem; font-size: .79em; }
+  .dialogs { display: grid; grid-template-columns: 3fr 2fr; align-items: start; gap: .8rem; }
+  .field { padding: .35rem .55rem; border: 1px solid #aab6c3; border-radius: 5px; margin-top: .2rem; }
+  .textbox { min-height: 4.5rem; }
+  .dialog .actions { justify-content: end; }
+  @media (max-width: 660px) {
+    .window, .dialogs { grid-template-columns: minmax(0, 1fr); }
+    nav ul { display: flex; flex-wrap: wrap; }
+  }
+</style>
+
+<h1>Prompt Tab · 常用语</h1>
+<p>在输入框里打 <strong>/</strong> 加关键词即可调出。</p>
+
+<h2>设置页</h2>
+<figure>
+  <div class="window">
+    <nav aria-label="设置页签">
+      <strong>Prompt Tab</strong>
+      <ul><li>通用</li><li>应用</li><li>AI 服务</li><li>项目</li><li aria-current="page">❞ 常用语</li><li>权限</li><li>关于</li></ul>
+    </nav>
+    <div class="content">
+      <h3>常用语</h3>
+      <div class="card candidate">
+        <strong>你经常这样说，要收藏吗？</strong>
+        <p>先跑失败用例，把完整报错和原因贴出来。</p>
+        <div class="actions"><span class="button primary">收藏</span><span class="button">不要</span></div>
+      </div>
+      <div class="row">
+        <p class="muted">在输入框里打 / 加关键词即可调出</p>
+        <span class="button">新增常用语</span>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div><strong>发布前检查</strong> <span class="badge">自己加的</span></div>
+          <div class="actions"><span class="button">编辑</span><span class="button">删除</span></div>
+        </div>
+        <p class="muted">先检查现有测试是否全绿。<br>再告诉我剩余的发布风险。</p>
+      </div>
+      <div class="card">
+        <div class="row">
+          <div><strong>先给方案</strong> <span class="badge">预置</span></div>
+          <div class="actions"><span class="button">编辑</span><span class="button">删除</span></div>
+        </div>
+        <p class="muted">先给方案，确认后再动手改代码。</p>
+      </div>
+    </div>
+  </div>
+  <figcaption>收藏后会进入列表，来源显示「自动发现」。点「不要」会收起这张卡片，累计两次后停止推荐。</figcaption>
+</figure>
+
+<h2>编辑和删除</h2>
+<figure>
+  <div class="dialogs">
+    <div class="dialog">
+      <h3>编辑常用语</h3>
+      <div>名称<div class="field">发布前检查</div></div>
+      <div>正文<div class="field textbox">先检查现有测试是否全绿。<br>再告诉我剩余的发布风险。</div></div>
+      <p class="muted">名称最多 80 字，正文最多 1,000 字。</p>
+      <div class="actions"><span class="button">取消</span><span class="button primary">保存</span></div>
+    </div>
+    <div class="dialog">
+      <h3>删除这条常用语？</h3>
+      <p>发布前检查</p>
+      <div class="actions"><span class="button">取消</span><span class="button danger">删除</span></div>
+    </div>
+  </div>
+  <figcaption>新增使用同一个表单，打开时名称和正文留空。</figcaption>
+</figure>
+
+<h2>续做记录</h2>
+<p>常用语设置、六个 RPC、预置、v4 自动发现和生成建议的措辞参考已实现。候选按最近使用的项目读取。SQLite 的新表只存项目哈希、时间、字符对指纹和次数，候选原文来自该项目现有的 20 条脱敏样本。这里的界面是示意图。</p>
+<p>验收结果为引擎 245 项通过、Swift 自检 133 项通过，发布构建成功。本机的 XCTest 入口不可用，<code>make test</code> 自动运行自检。</p>
+</html>

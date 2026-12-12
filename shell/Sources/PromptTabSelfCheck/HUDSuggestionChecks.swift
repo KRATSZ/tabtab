@@ -18,6 +18,18 @@ struct HUDSuggestionContentChecks {
 /// Mirrors `HUDSuggestionTextTests`: the row renders a headline plus a bracketed detail,
 /// while the inserted draft keeps the complete original sentence.
 struct HUDSuggestionTextChecks {
+    func testContinuationShowsDraftTailAndKeepsInsertionSeparate() {
+        let draft = "请先说明背景\n重点核对表格导出流程"
+        let suffix = "补一条覆盖中文与空值的测试"
+        let preview = HUDSuggestionText.Continuation(draft: draft)
+        checkEqual(preview?.draftTail, "…重点核对表格导出流程")
+        checkEqual(preview?.displayedSuffix(suffix), "，" + suffix)
+        checkEqual(preview?.displayedSuffix("，" + suffix), "，" + suffix)
+        checkEqual(HUDSuggestionText.Continuation(draft: "先验证。")?.displayedSuffix(suffix), suffix)
+        checkEqual(HUDSuggestionText.Continuation(draft: "先验证\n")?.draftTail, "先验证 ")
+        checkNil(HUDSuggestionText.Continuation(draft: "\n "))
+    }
+
     func testFullWidthBracketsBecomeTheDetail() {
         checkEqual(
             HUDSuggestionText.split("检查导出流程并列出边界情况（只列边界，不改代码）"),

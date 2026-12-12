@@ -35,16 +35,6 @@ struct CodexComposerChecks {
         checkEqual(flags[10], false)
     }
 
-    func testSummonWaitsForFocusAndCancelsOnFrontmostChange() {
-        let retry = CodexSummonRetry(pid: 42, startedAt: 10)
-        checkEqual(retry.decision(frontmostPID: 42, hasFocus: false, now: 10), .retry)
-        checkEqual(retry.decision(frontmostPID: 42, hasFocus: false, now: 11.99), .retry)
-        checkEqual(retry.decision(frontmostPID: 42, hasFocus: true, now: 11.8), .reveal)
-        checkEqual(retry.decision(frontmostPID: 42, hasFocus: false, now: 12), .timeout)
-        checkEqual(retry.decision(frontmostPID: 43, hasFocus: true, now: 11), .cancel)
-        checkEqual(retry.decision(frontmostPID: nil, hasFocus: false, now: 12), .cancel)
-    }
-
     func testDraftPrefersValueAndFallsBackToOrderedStaticText() {
         let hint = "怎么开始？"
         let values = [3: "第一行", 4: hint, 5: "第二行", 6: "另一个占位符", 8: "段落占位符"]
@@ -87,25 +77,25 @@ struct CodexComposerChecks {
     func testDebounceWaitsForTheLatestAXValueAndReportsClearOnce() {
         var draft = DesktopDraftDebounce()
         draft.observe("", at: 0)
-        draft.observe("", at: 0.7)
+        draft.observe("", at: 3)
         checkEqual(draft.value, "")
         checkNil(draft.deadline)
 
-        draft.observe("测", at: 1.0)
-        draft.observe("测试", at: 1.5)
-        draft.observe("测试", at: 1.9)
+        draft.observe("测", at: 4)
+        draft.observe("测试", at: 4.5)
+        draft.observe("测试", at: 5)
         checkEqual(draft.value, "")
-        checkEqual(draft.deadline, 2.1)
-        draft.observe("测试", at: 2.11)
-        draft.observe("测试", at: 2.5)
+        checkEqual(draft.deadline, 7.5)
+        draft.observe("测试", at: 7.51)
+        draft.observe("测试", at: 8.0)
         checkEqual(draft.value, "测试")
         checkNil(draft.deadline)
 
-        draft.observe("测试多", at: 3)
-        draft.observe("测试", at: 3.1)
+        draft.observe("测试多", at: 9)
+        draft.observe("测试", at: 9.1)
         checkNil(draft.deadline)
-        draft.observe("", at: 4)
-        draft.observe("", at: 4.61)
+        draft.observe("", at: 10)
+        draft.observe("", at: 13.01)
         checkEqual(draft.value, "")
         checkNil(draft.deadline)
     }

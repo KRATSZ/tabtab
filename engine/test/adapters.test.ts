@@ -3,14 +3,47 @@ import { afterEach, expect, test } from "bun:test";
 import { link, mkdir, mkdtemp, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { ClaudeCodeAdapter, CodexAdapter, GitAdapter, ProgressAdapter, RoadmapAdapter } from "../src/adapters";
+import { ClaudeCodeAdapter, CodexAdapter, extractIntentTriad, GitAdapter, lastTurnChunk, ProgressAdapter, recentChangesLimit, RoadmapAdapter } from "../src/adapters";
 import { SecretScrubber } from "../src/scrubber";
 
 const fixtures = join(import.meta.dir, "fixtures");
 const home = join(fixtures, "home");
 const repo = "/prompt-tab-fixture/repo";
+test.each([
+  ["user: 导出 CSV 时会报错 EACCES。", { problem: "导出 CSV 时会报错 EACCES" }],
+  ["user: 我试过改了 export.ts，也跑了 bun test。", { action: "我试过改了 export.ts，也跑了 bun test" }],
+  ["user: 我想确认原因。先验证含中文的导出。", { goal: "先验证含中文的导出" }],
+  ["user: 中文导出乱码，已经改了 export.ts，我想验证修复效果。\nassistant: 我也试过重装。",
+    { problem: "中文导出乱码", action: "已经改了 export.ts", goal: "我想验证修复效果" }],
+  ["user: 没有报错。\nassistant: 构建失败。", {}],
+])("extracts triad from %s", (transcript, expected) => {
+  expect(extractIntentTriad(transcript)).toEqual(expected);
+});
 let scratch: string | undefined;
 afterEach(async () => { if (scratch) await rm(scratch, { recursive: true, force: true }); scratch = undefined; });
+
+test.each([
+  ["ending question", "已经查到原因。**要我直接改吗？**", ["要我直接改吗？"]],
+  ["numbered options", "可以选这两种\n1. 先回滚\n2. 先补测试", ["1. 先回滚", "2. 先补测试"]],
+  ["lettered and named options", "- **A：**保留旧界面\n- **方案二**：合并页面", ["A：保留旧界面", "方案二：合并页面"]],
+  ["pending confirmation", "首轮已完成。\n待你确认发布范围。", ["待你确认发布范围。"]],
+  ["failed test", "预览已打开。\n测试失败：重连后收到两次事件。", ["测试失败：重连后收到两次事件。"]],
+  ["plain report", "更新已经完成。\n测试 0 失败，预览可打开。", []],
+])("last_turn extracts %s", (_label, reply, points) => {
+  const chunk = lastTurnChunk(reply, new SecretScrubber());
+  const pending = points.length ? "\n\n等你回应的点\n" + points.map(point => "- " + point).join("\n") : "";
+  expect(chunk).toEqual({ id: "last_turn", text: "AI 最后说的\n" + reply + pending });
+});
+
+test("last_turn scrubs the original reply before taking the tail and extracting response points", () => {
+  const secret = "fixture-local-credential";
+  const reply = "开头".repeat(400) + "\nPASSWORD=example-credential\n要用 " + secret + " 重试吗？";
+  const text = lastTurnChunk(reply, new SecretScrubber(secret))!.text;
+  expect(text).toEndWith("[REDACTED]\n要用 [REDACTED] 重试吗？\n\n等你回应的点\n- 要用 [REDACTED] 重试吗？");
+  expect(text).not.toContain(secret);
+  expect(text).not.toContain("example-credential");
+  expect(text.split("\n\n等你回应的点")[0].slice("AI 最后说的\n".length).length).toBeLessThanOrEqual(600);
+});
 
 test("Claude parses only recent user and assistant text from fake home", async () => {
   const adapter = new ClaudeCodeAdapter(home, 2);
@@ -25,6 +58,29 @@ test("Claude skips other desktop apps and still reads the transcript from a term
   expect(await adapter.collect(repo, { appBundle: "com.apple.Terminal" })).toEqual({
     id: "claude", text: "assistant: Ready to continue\nuser: Finish the tests",
   });
+});
+
+test("Claude exports user turns only for a title or key match in the current repository", async () => {
+  const home = scratch = await mkdtemp(join(import.meta.dir, ".fixture-"));
+  const root = join(home, "repo");
+  const adapter = new ClaudeCodeAdapter(home, 1);
+  const [dir] = adapter.watchPaths(root);
+  await mkdir(dir, { recursive: true });
+  const id = "481586ac-cee0-4918-afd5-82afaaf43d94";
+  const put = async (name: string, date: number, turns: [string, string][]) => {
+    const path = join(dir, name + ".jsonl");
+    await writeFile(path, turns.map(([role, content]) => JSON.stringify({ cwd: root, type: role, message: { role, content } })).join("\n"));
+    await utimes(path, date, date);
+  };
+  await put(id, 1000, [["user", "核对保存失败时的错误提示"], ["assistant", "已经做了初步检查"]]);
+  await put("newer", 2000, [["user", "检查重复通知"]]);
+  const appBundle = "com.anthropic.claude";
+  expect(await adapter.collect(root, { appBundle, sessionTitle: "核对保存失败" })).toMatchObject({
+    activeThreadId: id, threadMatch: "loose", userTurns: ["核对保存失败时的错误提示"],
+    text: "assistant: 已经做了初步检查",
+  });
+  expect((await adapter.collect(root, { appBundle, sessionKey: `window|${id}` })).threadMatch).toBe("key");
+  expect(await adapter.collect(root, { appBundle, sessionTitle: "别的窗口" })).toEqual({ id: "claude", text: "user: 检查重复通知" });
 });
 
 test("Codex matches cwd within the repo and skips malformed and unrelated rows", async () => {
@@ -100,6 +156,45 @@ test("Git includes branch, porcelain and staged diff but excludes .env paths", a
   expect(text).toMatch(/work\.txt\s+\|\s+1/);
   expect(text).not.toContain(".env");
   expect(text.endsWith("recent commits:\n")).toBe(true);
+});
+
+test("Git recent changes summarize staged and unstaged edits, scrub secrets and cap work by file and line", async () => {
+  scratch = await mkdtemp(join(import.meta.dir, ".fixture-"));
+  const root = scratch;
+  const git = (...args: string[]) => {
+    const run = Bun.spawnSync(["git", "-C", root, ...args]);
+    if (run.exitCode) throw new Error(run.stderr.toString());
+  };
+  git("init", "-b", "fixture");
+  const files = ["old.ts", "small.ts", "long.ts", "many.ts", "focus.ts"];
+  const skipped = ["package-lock.json", "generated/output.ts", ".env.local", "blob.bin", "huge.ts"];
+  await mkdir(join(root, "generated"));
+  await Promise.all([...files, ...skipped].map(name => writeFile(join(root, name),
+    name === "blob.bin" ? Buffer.from([0, 0, 1]) : name === "huge.ts" ? "x".repeat(130 * 1024) : "const base = false;\n")));
+  // Stage a baseline in an unborn repository. The staged file introduced below has no working-tree diff.
+  git("add", ".");
+  await writeFile(join(root, "focus.ts"), "\nimport staged from 'omitted';\n}\nconst stagedRequest = 'fixture-key-fragment';\n");
+  git("add", "focus.ts");
+  await writeFile(join(root, "focus.ts"), "\nimport current from 'omitted';\n};\nconst worktreeRequest = true;\nPASSWORD=example-hidden-value\n");
+  await writeFile(join(root, "many.ts"), Array.from({ length: 20 }, (_, i) => `const change${i} = true;`).join("\n"));
+  await writeFile(join(root, "long.ts"), "long line " + "🚦".repeat(400) + "\n");
+  await writeFile(join(root, "small.ts"), "const smallSection = true;\n");
+  await writeFile(join(root, "old.ts"), "const oldest = true;\n");
+  await writeFile(join(root, "huge.ts"), "const shrunken = true;\n");
+  await writeFile(join(root, "blob.bin"), Buffer.from([0, 2, 3]));
+  await Promise.all([...files, ...skipped].map((name, index) => utimes(join(root, name), 1000 + index, 1000 + index)));
+
+  const chunk = await new GitAdapter(new SecretScrubber("fixture-key-fragment")).recentChanges(root);
+  expect(chunk.id).toBe("recent_changes");
+  const sections = chunk.text.split("\n\n");
+  expect(sections.map(section => section.split("\n")[0])).toEqual(["focus.ts", "many.ts", "long.ts", "small.ts"]);
+  expect(sections[0]).toContain("stagedRequest = '[REDACTED]'");
+  expect(sections[0]).toContain("worktreeRequest = true");
+  expect(sections[0]).not.toMatch(/example-hidden-value|fixture-key-fragment|import |^[-+] \}[;]?$/mu);
+  expect(sections[1].split("\n").slice(1)).toHaveLength(12);
+  expect(sections[2]).toEndWith("…");
+  expect(chunk.text.isWellFormed()).toBe(true);
+  expect(chunk.text.length).toBeLessThanOrEqual(recentChangesLimit);
 });
 
 test("Git includes only the five latest scrubbed commit subjects in a clean repository", async () => {
@@ -235,6 +330,30 @@ async function codexSession(home: string, name: string, cwd: string, prompt: str
   return path;
 }
 
+test("a matched Codex log keeps five user-led exchanges and a 600-character answer tail when there is no draft", async () => {
+  const home = scratch = await mkdtemp(join(import.meta.dir, ".fixture-"));
+  const root = join(home, "repo");
+  const id = "481586ac-cee0-4918-afd5-82afaaf43d94";
+  const path = await codexSession(home, "rollout-last-turn-" + id, root, "开头的旧请求");
+  const rows = Array.from({ length: 7 }, (_, i) => [
+    rollout("user", `第 ${i + 1} 轮请求`),
+    rollout("assistant", i === 6 ? "头".repeat(300) + "尾".repeat(570) + "\n先复查吗？" : `第 ${i + 1} 轮回复`),
+  ]).flat();
+  await writeFile(path, jsonl(sessionMeta(root), ...rows));
+  const adapter = new CodexAdapter(home, 2);
+  const sessionKey = `window|${id}`;
+  const noDraft = await adapter.collect(root, { sessionKey, draftText: "  \n" });
+  expect(noDraft.recentDialogue?.match(/^user: /gmu)).toHaveLength(5);
+  expect(noDraft.recentDialogue).toStartWith("user: 第 3 轮请求");
+  expect(noDraft.recentDialogue).toEndWith("先复查吗？");
+  expect(noDraft.lastAssistant).toHaveLength(600);
+  expect(noDraft.lastAssistant).toEndWith("先复查吗？");
+  const withDraft = await adapter.collect(root, { sessionKey, draftText: "准备调整校验" });
+  expect(withDraft.text).toEqual(noDraft.text);
+  expect(withDraft.lastAssistant).toBeUndefined();
+  expect(withDraft.recentDialogue).toBeUndefined();
+});
+
 type IndexedFixture = {
   id: string; cwd: string; path: string | null; recency: number; title?: string; name?: string;
   archived?: boolean; source?: string; parent?: string;
@@ -278,7 +397,8 @@ test.each(["indexed", "legacy"])("Codex recovers recent messages from a large %s
   const result = await new CodexAdapter(home).collect(root, {
     appBundle: "com.openai.codex", sessionTitle: "Compare Freehand and Pi",
   });
-  expect(result.threadMatch).toBe(format === "indexed" ? "exact" : undefined);
+  expect(result.threadMatch).toBe(format === "indexed" ? "exact" : "loose");
+  expect(result.userTurns).toEqual(["Compare Freehand and Pi", "Check Pi against Freehand on our project"]);
   expect(result.text).toBe([
     "user: Compare Freehand and Pi",
     "assistant: I started checking Freehand and Pi",
