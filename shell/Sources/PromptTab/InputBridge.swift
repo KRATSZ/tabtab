@@ -95,13 +95,17 @@ package final class InputBridge {
     var numberShortcuts = true
     package var suggestionCount: (() -> Int)?
     package var selectedSuggestionIndex: (() -> Int?)?
+    var pageSuggestion: ((Int) -> Bool)?
     package var moveSuggestionSelection: ((Int) -> Bool)?
     package var applySuggestion: ((Int) -> Bool)?
+    package var quickAccept: (() -> Bool)?
     package var dismissHUD: (() -> Bool)?
     package var undoSuggestion: (() -> Bool)?
     var draftInteraction: (() -> Void)?
     var draftSubmit: (() -> Void)?
     private var swallowingUndoRepeat = false
+    private var swallowingQuickAcceptRepeat = false
+    private var quickAcceptRepeatTarget: ActiveTarget?
     package var hudContainsPointer: ((CGPoint) -> Bool)?
     var suggestionChanged: (() -> Void)?
     package private(set) var suffix: String?
@@ -160,7 +164,7 @@ package final class InputBridge {
             return
         }
 
-        let events: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let events: [CGEventType] = [.keyDown, .keyUp, .leftMouseDown, .rightMouseDown, .otherMouseDown]
         let mask = events.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
         let context = Unmanaged.passRetained(TapContext(self))
         guard
@@ -247,8 +251,23 @@ package final class InputBridge {
         buffer.reset()
         self.startsAtBoundary = startsAtBoundary
         adoptedDraft = nil
+        clearQuickAcceptRepeat()
         invalidateSuggestion()
         setLibrary(nil)
+    }
+
+    private func clearQuickAcceptRepeat() {
+        swallowingQuickAcceptRepeat = false
+        quickAcceptRepeatTarget = nil
+    }
+
+    private func armQuickAcceptRepeat(target: ActiveTarget?) {
+        guard let target, target.acceptsPaste, !target.secureInput else {
+            clearQuickAcceptRepeat()
+            return
+        }
+        swallowingQuickAcceptRepeat = true
+        quickAcceptRepeatTarget = target
     }
 
     private func setLibrary(_ value: LibraryList?) {
@@ -455,7 +474,14 @@ package final class InputBridge {
             draftInteraction?()
             return event
         }
+        if type == .keyUp {
+            if event.getIntegerValueField(.keyboardEventKeycode) == 48 {
+                clearQuickAcceptRepeat()
+            }
+            return event
+        }
         guard type == .keyDown else {
+            clearQuickAcceptRepeat()
             if hudContainsPointer?(event.location) == true { return event }
             _ = dismissHUD?()
             clear(startsAtBoundary: false)
@@ -480,6 +506,22 @@ package final class InputBridge {
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         let repeating = event.getIntegerValueField(.keyboardEventAutorepeat) != 0
         let plainLayout = isPlainKeyboardLayout()
+        if repeating {
+            // Modifier keys can be released before a still-held Tab starts
+            // repeating. The physical keycode, not the current chord, owns
+            // this repeat window.
+            if swallowingQuickAcceptRepeat, code == 48,
+               let expected = quickAcceptRepeatTarget,
+               let current = currentTarget?(), current.acceptsPaste, !current.secureInput,
+               current.sameDestination(as: expected) {
+                return true
+            }
+            clearQuickAcceptRepeat()
+        } else {
+            // A normal key starts a new physical sequence. Do not let a
+            // successful quick accept affect a later press.
+            clearQuickAcceptRepeat()
+        }
         let option = flags == .maskAlternate
         let undoChord = option && code == 6
         if !undoChord || !repeating { swallowingUndoRepeat = false }
@@ -487,11 +529,23 @@ package final class InputBridge {
         let tabShortcut = code == 48 && flags == (mode == .coexist ? .maskAlternate : [])
         let optionNumber = option && (18...20).contains(code)
         let optionTab = option && code == 48
+        // Advisor quick accept is considered before the general layout gate,
+        // but an exclusive bare Tab is eligible only on a plain layout. An
+        // explicit ⌥Tab remains an opt-in shortcut under an input method.
+        if (optionTab || (tabShortcut && plainLayout)), !repeating {
+            let target = currentTarget?()
+            if target?.acceptsPaste == true, target?.secureInput == false,
+               quickAccept?() == true {
+                armQuickAcceptRepeat(target: target)
+                return true
+            }
+        }
+        let optionPage = (flags == .maskAlternate || flags == [.maskAlternate, .maskSecondaryFn]) && (code == 116 || code == 121)
         let optionArrow = option && (123...126).contains(code)
         let verticalArrow = code == 125 || code == 126
         // The session tap sees physical keys before the focused app interprets them through its input method.
         // Only HUD shortcuts may use this path while an input method owns text composition.
-        guard plainLayout || escape || undoChord || optionNumber
+        guard plainLayout || escape || undoChord || optionNumber || optionPage
                 || (optionTab && tabShortcut) || (optionArrow && verticalArrow) else {
             clear(startsAtBoundary: false)
             return false
@@ -501,6 +555,7 @@ package final class InputBridge {
         guard let target, !target.secureInput else { return false }
         if escape, !repeating, libraryVisible?() != true, dismissHUD?() == true { return true }
         guard target.acceptsPaste else { return false }
+        if optionPage { return hudVisibleForTarget(target) && pageSuggestion?(code == 116 ? -1 : 1) == true }
         if undoChord {
             if !repeating, hudVisibleForTarget(target), undoSuggestion?() == true {
                 swallowingUndoRepeat = true

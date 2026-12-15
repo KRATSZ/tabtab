@@ -80,6 +80,7 @@ final class ClipboardTests: XCTestCase {
             schedule: { _ in XCTFail("Unexpected scheduled restore") })
         XCTAssertFalse(injector.insert("Run\n", into: 42))
         XCTAssertFalse(injector.insert("Escape\u{1B}", into: 42))
+        XCTAssertFalse(injector.insert("\u{0301}", into: 42))
         XCTAssertFalse(injector.insert("Continue", into: 42, validate: { false }))
         XCTAssertEqual(board.changeCount, 0)
         board.readable = false

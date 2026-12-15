@@ -10,6 +10,12 @@ struct SuggestionUndoChecks {
         checkEqual(DraftSnapshot.editableText("\n", selection: end, bundle: dsh, hasEmptyParagraph: true), "\n")
         checkEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: dsh, hasEmptyParagraph: false), "\n")
         checkEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: TargetPolicy.codex,
+                                         hasEmptyParagraph: true), "")
+        checkEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: TargetPolicy.codex,
+                                         hasEmptyParagraph: false), "\n")
+        checkEqual(DraftSnapshot.editableText("\n", selection: end, bundle: TargetPolicy.codex,
+                                         hasEmptyParagraph: true), "\n")
+        checkEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: "other",
                                          hasEmptyParagraph: true), "\n")
         checkEqual(DraftSnapshot.editableText("one\ntwo", selection: zero, bundle: dsh, hasEmptyParagraph: true), "one\ntwo")
     }

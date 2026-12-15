@@ -62,6 +62,71 @@ test("preserves ordinary compound identifiers, paths, code and common hexadecima
   expect(scrubber.scrub(code)).toBe(code);
 });
 
+test("redacts sensitive header assignments and keeps the following sentence", () => {
+  const source = [
+    "authorization=Bearer fixture-auth-one, Bearer fixture-auth-two; cookie=session=fixture-cookie-one; theme=fixture-cookie-two; set-cookie=sid=fixture-set-one; Path=/; HttpOnly.",
+    "浏览器权限仍需核对。",
+  ].join("\n");
+  const clean = scrubber.scrub(source);
+  for (const secret of ["fixture-auth-one", "fixture-auth-two", "fixture-cookie-one", "fixture-cookie-two", "fixture-set-one"]) {
+    expect(clean).not.toContain(secret);
+  }
+  expect(clean).toContain("authorization=[REDACTED]");
+  expect(clean).toContain("浏览器权限仍需核对。");
+});
+
+test("redacts every value in adjacent request headers", () => {
+  const source = [
+    "Authorization: Bearer fixture-header-one, Bearer fixture-header-two",
+    "Cookie: session=fixture-cookie-one; theme=fixture-cookie-two",
+    "Set-Cookie: sid=fixture-set-one; Path=/; HttpOnly",
+    "下一句仍然说明浏览器权限问题。",
+  ].join("\n");
+  const clean = scrubber.scrub(source);
+  for (const secret of ["fixture-header-one", "fixture-header-two", "fixture-cookie-one", "fixture-cookie-two", "fixture-set-one"]) {
+    expect(clean).not.toContain(secret);
+  }
+  expect(clean).toContain("下一句仍然说明浏览器权限问题。");
+});
+
+test("redacts quoted single-header values and punctuation inside a value", () => {
+  const source = "Authorization: 'abc123' Cookie: session=fixture-cookie!part?tail。下一句保留。";
+  const clean = scrubber.scrub(source);
+  expect(clean).not.toContain("abc123");
+  expect(clean).not.toContain("fixture-cookie!part?tail");
+  expect(clean).toContain("下一句保留。");
+});
+
+test("redacts all synthetic Digest fields in one authorization header", () => {
+  const source = "Authorization: Digest username=fixture-user, realm=fixture-realm, nonce=fixture-nonce\n下一句保留。";
+  const clean = scrubber.scrub(source);
+  for (const field of ["fixture-user", "fixture-realm", "fixture-nonce"]) expect(clean).not.toContain(field);
+  expect(clean).toContain("下一句保留。");
+});
+
+test("redacts authorization, cookie, and set-cookie values in JSON", () => {
+  const source = JSON.stringify({
+    authorization: "fixture-json-auth",
+    cookie: "session=fixture-json-cookie; theme=dark",
+    "set-cookie": ["sid=fixture-json-set", "pref=dark"],
+    note: "保留这句浏览器权限说明",
+  });
+  const clean = scrubber.scrub(source);
+  for (const secret of ["fixture-json-auth", "fixture-json-cookie", "fixture-json-set"]) {
+    expect(clean).not.toContain(secret);
+  }
+  expect(clean).toContain("保留这句浏览器权限说明");
+});
+
+test("keeps ordinary authorization and browser-cookie discussion", () => {
+  const source = "请检查浏览器 Cookie 是否被禁用；授权头缺失不是密码，权限说明仍需保留。";
+  expect(scrubber.scrub(source)).toBe(source);
+  expect(scrubber.scrub("Authorization: missing。Cookie: disabled。Set-Cookie: response header。"))
+    .toBe("Authorization: missing。Cookie: disabled。Set-Cookie: response header。");
+  expect(scrubber.scrub("Cookie: what? Browser 仍在说明权限问题。"))
+    .toBe("Cookie: what? Browser 仍在说明权限问题。");
+});
+
 test("redaction is idempotent for deterministic token and digest samples", () => {
   let state = 7;
   const generate = (alphabet: string, length: number) => Array.from({ length }, () => {

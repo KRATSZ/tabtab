@@ -19,6 +19,14 @@ final class SummonPresentationTests: XCTestCase {
         XCTAssertEqual(suggestions.prompts, ["Early"])
         suggestions.append(["Early", "Second", "Third"])
         XCTAssertEqual(suggestions.prompts, ["Early", "Second", "Third"])
+        suggestions.append(["续写"], application: .init(mode: .continue, generatedFrom: "帮我看一下表格导出"))
+        XCTAssertEqual(suggestions.prompts, ["续写"])
+        suggestions.append(["改写"], application: .init(mode: .continue, generatedFrom: "帮我看一下表格导出。"))
+        XCTAssertEqual(suggestions.prompts, ["续写"])
+        suggestions.append(["写通知"], application: .init(mode: .continue, generatedFrom: "准备开会"))
+        XCTAssertEqual(suggestions.prompts, ["写通知"])
+        suggestions.append(["空框"], application: .init(mode: .append, generatedFrom: ""))
+        XCTAssertEqual(suggestions.prompts, ["空框"])
     }
 
     func testSummonShowsAuthorizationNoticeForSecurityAgentOrSecureInput() {

@@ -189,6 +189,7 @@ package final class ActiveTargetDetector {
         let updated: TimeInterval
         let title: String?
         let lastSynchronousRefresh: TimeInterval?
+        let storeSignature: String?
         let values: [DesktopWorkspace]
     }
     private var desktopWorkspaces: [String: WorkspaceCacheEntry] = [:]
@@ -210,6 +211,13 @@ package final class ActiveTargetDetector {
 
     package convenience init(workspaceHome: URL, workspaceClock: @escaping () -> TimeInterval) {
         self.init(config: ShellConfig(), workspaceHome: workspaceHome, workspaceClock: workspaceClock)
+    }
+
+    package convenience init(configuredRepos: [String], workspaceHome: URL,
+                              workspaceClock: @escaping () -> TimeInterval) {
+        var config = ShellConfig()
+        config.repositories = configuredRepos
+        self.init(config: config, workspaceHome: workspaceHome, workspaceClock: workspaceClock)
     }
 
     private static func policy(_ config: ShellConfig) -> TargetPolicy {
@@ -566,25 +574,43 @@ package final class ActiveTargetDetector {
     private func cachedDesktopWorkspaces(for bundle: String, title: String? = nil) -> [DesktopWorkspace]? {
         let cached = desktopWorkspaces[bundle]
         let now = workspaceClock()
-        if let title, title != cached?.title, now - (cached?.lastSynchronousRefresh ?? -.infinity) >= 1 {
+        let signature = bundle == TargetPolicy.codex
+            ? DesktopWorkspaces.codexStoreSignature(home: workspaceHome)
+            : nil
+        let storeChanged = signature != cached?.storeSignature
+        if let title, (title != cached?.title || storeChanged),
+           (storeChanged || now - (cached?.lastSynchronousRefresh ?? -.infinity) >= 1) {
             let values = DesktopWorkspaces.read(bundle: bundle, home: workspaceHome)
             desktopWorkspaces[bundle] = WorkspaceCacheEntry(
-                updated: workspaceClock(), title: title, lastSynchronousRefresh: now, values: values)
+                updated: workspaceClock(), title: title, lastSynchronousRefresh: now,
+                storeSignature: signature, values: values)
             return values
         }
         if (cached == nil || now - (cached?.updated ?? 0) > 5), loadingWorkspaces.insert(bundle).inserted {
             let home = workspaceHome
+            let expectedSignature = signature
             DispatchQueue.global(qos: .utility).async {
                 let values = DesktopWorkspaces.read(bundle: bundle, home: home)
+                let completedSignature = bundle == TargetPolicy.codex
+                    ? DesktopWorkspaces.codexStoreSignature(home: home)
+                    : nil
                 DispatchQueue.main.async { [weak self] in
                     guard let self else { return }
                     self.loadingWorkspaces.remove(bundle)
                     // A synchronous refresh for a different title can finish while this read is in flight.
-                    guard self.desktopWorkspaces[bundle]?.lastSynchronousRefresh == cached?.lastSynchronousRefresh
+                    let cacheStillMatches: Bool
+                    if let cached {
+                        cacheStillMatches = self.desktopWorkspaces[bundle]?.lastSynchronousRefresh == cached.lastSynchronousRefresh
+                            && self.desktopWorkspaces[bundle]?.storeSignature == expectedSignature
+                    } else {
+                        cacheStillMatches = self.desktopWorkspaces[bundle] == nil
+                    }
+                    guard cacheStillMatches, completedSignature == expectedSignature
                     else { return }
                     self.desktopWorkspaces[bundle] = WorkspaceCacheEntry(
                         updated: self.workspaceClock(), title: cached?.title,
-                        lastSynchronousRefresh: cached?.lastSynchronousRefresh, values: values)
+                        lastSynchronousRefresh: cached?.lastSynchronousRefresh,
+                        storeSignature: expectedSignature, values: values)
                 }
             }
         }
@@ -596,6 +622,15 @@ package final class ActiveTargetDetector {
     ) -> (repo: String, repositorySource: RepositorySource)? {
         if DesktopInputPolicy.requiresChatFocus(bundle) {
             if let direct = DesktopWorkspaces.directRepo(document: document, title: title, bundle: bundle) {
+                if bundle == TargetPolicy.codex {
+                    // A document path proves the project, not the conversation.
+                    // Keep project-only context when the title is missing,
+                    // ambiguous, or belongs to another project.
+                    let sessions = cachedDesktopWorkspaces(for: bundle, title: title) ?? []
+                    let source: RepositorySource = DesktopWorkspaces.matchingRepo(
+                        title: title, candidates: sessions, bundle: bundle) == direct ? .window : .sessionUnlocated
+                    return (direct, source)
+                }
                 return (direct, .window)
             }
             if bundle == TargetPolicy.codex {
@@ -603,12 +638,11 @@ package final class ActiveTargetDetector {
                 if let match = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions, bundle: bundle) {
                     return (match, .window)
                 }
-                if DesktopWorkspaces.sessionTitle(windowTitle: title, bundle: bundle) != nil,
-                    let match = DesktopWorkspaces.matchingRepo(
-                        title: title, candidates: DesktopWorkspaces.configured(configuredRepos)) {
-                    return (match, .window)
-                }
-                return sessions.first.map { ($0.repo, .sessionUnlocated) }
+                // A recent workspace is not evidence for the current Codex
+                // conversation.  Returning it here mixes projects when the
+                // title is new, empty, or stale.  Let the caller fail closed;
+                // an explicit project choice remains available from the menu.
+                return nil
             }
             guard let sessions = cachedDesktopWorkspaces(for: bundle, title: title) else { return nil }
             let configured = DesktopWorkspaces.configured(configuredRepos)

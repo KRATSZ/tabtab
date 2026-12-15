@@ -12,6 +12,12 @@ final class SuggestionUndoTests: XCTestCase {
         XCTAssertEqual(DraftSnapshot.editableText("\n", selection: end, bundle: dsh, hasEmptyParagraph: true), "\n")
         XCTAssertEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: dsh, hasEmptyParagraph: false), "\n")
         XCTAssertEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: TargetPolicy.codex,
+                                         hasEmptyParagraph: true), "")
+        XCTAssertEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: TargetPolicy.codex,
+                                         hasEmptyParagraph: false), "\n")
+        XCTAssertEqual(DraftSnapshot.editableText("\n", selection: end, bundle: TargetPolicy.codex,
+                                         hasEmptyParagraph: true), "\n")
+        XCTAssertEqual(DraftSnapshot.editableText("\n", selection: zero, bundle: "other",
                                          hasEmptyParagraph: true), "\n")
         XCTAssertEqual(DraftSnapshot.editableText("one\ntwo", selection: zero, bundle: dsh, hasEmptyParagraph: true), "one\ntwo")
     }

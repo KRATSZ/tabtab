@@ -149,7 +149,9 @@ package struct ContextPolling {
         updating = !ready && brief != nil
         if ready || streamed {
             applyMode = result.brief?.applyMode ?? .append
-            if let draft, result.brief?.draftId == SuggestionApplyMode.draftID(draft) {
+            if applyMode == .append {
+                generatedFrom = draft
+            } else if let draft, result.brief?.draftId == SuggestionApplyMode.draftID(draft) {
                 generatedFrom = draft
             } else {
                 generatedFrom = nil

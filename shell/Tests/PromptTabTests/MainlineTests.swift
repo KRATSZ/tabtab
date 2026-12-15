@@ -4,6 +4,22 @@ import XCTest
 @testable import PromptTab
 
 final class MainlineTests: XCTestCase {
+    func testFixedRouteKeepsParallelBranchesAndOriginal() {
+        let original = "  MetaBioFab\n   │\n  布局设计 · 运营 · 评测\n ┌──┴──┐\n虚拟实验室    真实实验室\n三维设备  ↔  物理设备\n"
+        var map = ProjectMap(original: original)
+        let stages = map.outline()
+        XCTAssertEqual(stages, ["MetaBioFab", "布局设计 · 运营 · 评测", "虚拟实验室 · 真实实验室", "三维设备 ↔ 物理设备"])
+        XCTAssertEqual(map.locate(in: stages, signals: ["核对物理设备"]), stages.last)
+        XCTAssertNil(map.locate(in: stages, signals: ["不相关的任务"]))
+        XCTAssertNil(map.locate(in: stages, signals: ["布局设计与物理设备"]))
+        map.pinned = stages[1]
+        XCTAssertEqual(map.locate(in: stages, signals: ["真实实验室"]), stages[1])
+        map.pinned = nil
+        XCTAssertEqual(map.locate(in: stages, signals: ["真实实验室"]), stages[2])
+        XCTAssertEqual(map.original, original)
+        XCTAssertEqual(ProjectMap(original: "1. 调研 → 2. 设计 -> 开发").outline(), ["调研", "设计", "开发"])
+    }
+
     func testMissingMalformedAndAmbiguousChainsKeepTheBrief() throws {
         let inputs: [Any?] = [
             nil, NSNull(), "not an array",

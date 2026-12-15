@@ -520,6 +520,100 @@ test("Codex ranks indexed matches and falls back only to an eligible thread in t
   expect((await adapter.collect(join(home, "unrelated"), { sessionTitle: "草稿窗口标题" })).text).toBe("");
 });
 
+test("Codex advisor mode requires an exact identity and exposes only local peer excerpts", async () => {
+  const home = scratch = await mkdtemp(join(import.meta.dir, ".fixture-"));
+  const root = join(home, "repo");
+  const current = "481586ac-cee0-4918-afd5-82afaaf43d94";
+  const peer = "581586ac-cee0-4918-afd5-82afaaf43d94";
+  const duplicate = "681586ac-cee0-4918-afd5-82afaaf43d94";
+  const currentPath = await codexSession(home, `rollout-current-${current}`, root, "当前对话的目标");
+  const peerPath = await codexSession(home, `rollout-peer-${peer}`, root, "其他对话的重要结论");
+  const duplicatePath = await codexSession(home, `rollout-duplicate-${duplicate}`, root, "重复标题的对话");
+  await writeCodexIndex(home, [
+    { id: current, cwd: root, path: currentPath, recency: 3, title: "当前项目参谋" },
+    { id: "alias", cwd: root, path: currentPath, recency: 4, title: "同一条记录的别名" },
+    { id: peer, cwd: root, path: peerPath, recency: 2, title: "重复标题" },
+    { id: duplicate, cwd: root, path: duplicatePath, recency: 1, title: "重复标题" },
+    { id: "archived", cwd: root, path: peerPath, recency: 9, title: "归档结论", archived: true },
+    { id: "delegated", cwd: root, path: peerPath, recency: 8, title: "委派结论", source: "subagent" },
+  ]);
+  const adapter = new CodexAdapter(home);
+  const matched = await adapter.collect(root, {
+    advisor: true, appBundle: "com.openai.codex", sessionKey: `window|${current}`, sessionTitle: "完全不同的标题",
+  });
+  expect(matched).toMatchObject({ activeThreadId: current, threadMatch: "key" });
+  expect(matched.text).toContain("当前对话的目标");
+  expect(matched.peerDialogues?.length).toBeGreaterThanOrEqual(1);
+  expect(matched.peerDialogues?.length).toBeLessThanOrEqual(3);
+  expect(matched.peerDialogues?.[0]).toContain("其他对话的重要结论");
+  expect(matched.peerDialogues?.[0]).not.toContain("归档结论");
+  const watch = JSON.parse(await adapter.watchStamp(join(home, ".codex/sessions"), root, {
+    advisor: true, appBundle: "com.openai.codex", sessionKey: `window|${current}`,
+  }));
+  expect(watch.length).toBeGreaterThanOrEqual(2);
+
+  // A missing UUID is a hard miss, even when the window also exposes a valid title.
+  expect(await adapter.collect(root, {
+    advisor: true, appBundle: "com.openai.codex", sessionKey: "window|781586ac-cee0-4918-afd5-82afaaf43d94",
+    sessionTitle: "当前项目参谋",
+  })).toEqual({ id: "codex", text: "" });
+  // No identity never falls back to the newest project thread.
+  expect(await adapter.collect(root, { advisor: true, appBundle: "com.openai.codex" }))
+    .toEqual({ id: "codex", text: "" });
+  expect(await adapter.watchStamp(join(home, ".codex/sessions"), root, {
+    advisor: true, appBundle: "com.openai.codex",
+  })).toBe("[]");
+
+  // Complete titles must be unique. A duplicate is treated as unknown.
+  const duplicateTitle = await adapter.collect(root, { advisor: true, sessionTitle: "重复标题" });
+  expect(duplicateTitle).toEqual({ id: "codex", text: "" });
+});
+
+test("Codex advisor title matching preserves symbols and fails closed on an incomplete index schema", async () => {
+  const home = scratch = await mkdtemp(join(import.meta.dir, ".fixture-"));
+  const root = join(home, "repo");
+  const plus = "781586ac-cee0-4918-afd5-82afaaf43d94";
+  const plain = "881586ac-cee0-4918-afd5-82afaaf43d94";
+  const plusPath = await codexSession(home, `rollout-plus-${plus}`, root, "A 加号对话");
+  const plainPath = await codexSession(home, `rollout-plain-${plain}`, root, "AB 对话");
+  await writeCodexIndex(home, [
+    { id: plus, cwd: root, path: plusPath, recency: 2, title: "A+B1" },
+    { id: plain, cwd: root, path: plainPath, recency: 1, title: "AB1" },
+  ]);
+  const adapter = new CodexAdapter(home);
+  expect(await adapter.collect(root, { advisor: true, sessionTitle: "A+B1" }))
+    .toMatchObject({ activeThreadId: plus, threadMatch: "exact" });
+
+  const incompleteHome = await mkdtemp(join(import.meta.dir, ".fixture-"));
+  const incompleteRoot = join(incompleteHome, "repo");
+  const incompletePath = await codexSession(incompleteHome, `rollout-incomplete-${plus}`, incompleteRoot, "不完整索引");
+  await mkdir(join(incompleteHome, ".codex"), { recursive: true });
+  const db = new Database(join(incompleteHome, ".codex/state_5.sqlite"));
+  try {
+    db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, cwd TEXT, rollout_path TEXT, recency_at INTEGER, title TEXT, name TEXT)");
+    db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?)").run(plus, incompleteRoot, incompletePath, 1, "不完整索引", null);
+  } finally { db.close(); }
+  expect(await new CodexAdapter(incompleteHome).collect(incompleteRoot, {
+    advisor: true, sessionKey: `window|${plus}`, sessionTitle: "不完整索引",
+  })).toEqual({ id: "codex", text: "" });
+  await rm(incompleteHome, { recursive: true, force: true });
+});
+
+test("Codex advisor rejects a legacy UUID whose session metadata marks it as a subagent object", async () => {
+  const home = scratch = await mkdtemp(join(import.meta.dir, ".fixture-"));
+  const root = join(home, "repo");
+  const id = "981586ac-cee0-4918-afd5-82afaaf43d94";
+  const path = join(home, ".codex/sessions/2026/01/02", `rollout-subagent-${id}.jsonl`);
+  await mkdir(dirname(path), { recursive: true });
+  await writeFile(path, jsonl(
+    { type: "session_meta", payload: { cwd: root, source: { subagent: { review: {} } } } },
+    rollout("user", "不应读入的委派对话"), rollout("assistant", "委派回复"),
+  ));
+  expect(await new CodexAdapter(home).collect(root, {
+    advisor: true, appBundle: "com.openai.codex", sessionKey: `window|${id}`,
+  })).toEqual({ id: "codex", text: "" });
+});
+
 test("Codex title probes reach a user message beyond 8 KiB of injected instructions", async () => {
   const home = scratch = await mkdtemp(join(import.meta.dir, ".fixture-"));
   const root = join(home, "repo");

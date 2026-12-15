@@ -175,3 +175,43 @@ test("Precompute publishes and remembers chains through cloud success, invalid c
     await rm(repo, { recursive: true, force: true });
   }
 });
+
+test("fixed stages use a valid AI selection without uploading the diagram or moving a pinned stage", async () => {
+  const repo = await mkdtemp(join(tmpdir(), "pt-map-"));
+  const store = new MainlineStore(join(repo, "mainlines.json"));
+  const steps = ["规划", "接入数据", "验证"];
+  const original = "  仅在本机保存的原图\n └─ 对照";
+  store.set(repo, steps, { original });
+  let sent = "";
+  let position = 2;
+  const fetcher = (async (_url, init) => {
+    sent = String(init?.body);
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ ...unchanged, stage_index: position }) } }] });
+  }) as typeof fetch;
+  const compute = new Precompute([{ id: session.id, collect: async () => session, watchPaths: () => [] }],
+    { BASE_URL: "https://example.test/v1/", API_KEY: "key" }, 5, 0, fetcher, undefined, store);
+  async function refresh() {
+    compute.refresh(repo);
+    for (let i = 0; i < 100; i++) {
+      const result = compute.get(repo);
+      if (result.state === "ready") return result.brief;
+      await Bun.sleep(5);
+    }
+    throw new Error("No result");
+  }
+  try {
+    expect((await refresh()).chain).toEqual([node(steps[1], "current")]);
+    expect(sent).toContain("[fixed_stages]");
+    expect(sent).not.toContain("仅在本机保存的原图");
+    position = 42;
+    expect((await refresh()).chain).not.toEqual([node(steps[1], "current")]);
+    store.set(repo, steps, { original, pinned: steps[0] });
+    await refresh();
+    expect(sent).not.toContain("[fixed_stages]");
+    expect(store.get(repo).map).toEqual({ original, pinned: steps[0] });
+    expect(store.get(repo).steps).toEqual(steps);
+  } finally {
+    compute.close();
+    await rm(repo, { recursive: true, force: true });
+  }
+});

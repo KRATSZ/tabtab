@@ -169,6 +169,13 @@ package struct SettingsStore: @unchecked Sendable {
         nonmutating set { defaults.set(newValue, forKey: "PromptTab.largeMainlineText") }
     }
 
+    /// When enabled, the advisor may send a small, scrubbed portfolio context
+    /// with its normal cloud request. The default stays off for old installs.
+    var portfolioAdvisorEnabled: Bool {
+        get { defaults.bool(forKey: "PromptTab.portfolioAdvisorEnabled") }
+        nonmutating set { defaults.set(newValue, forKey: "PromptTab.portfolioAdvisorEnabled") }
+    }
+
     func document() throws -> [String: Any] {
         guard ShellConfig.hasSafeConfigPath(file) else { throw SettingsFailure.config }
         do {

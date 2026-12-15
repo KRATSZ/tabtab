@@ -78,6 +78,7 @@ struct ClipboardChecks {
             schedule: { _ in recordFailure("Unexpected scheduled restore") })
         checkFalse(injector.insert("Run\n", into: 42))
         checkFalse(injector.insert("Escape\u{1B}", into: 42))
+        checkFalse(injector.insert("\u{0301}", into: 42))
         checkFalse(injector.insert("Continue", into: 42, validate: { false }))
         checkEqual(board.changeCount, 0)
         board.readable = false

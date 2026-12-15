@@ -60,6 +60,99 @@ struct HUDShortcutChecks {
         checkEqual(applied, [0, 2, 0])
     }
 
+    func testQuickAcceptRespectsInputMethodsAndOwnsOnlyItsPhysicalRepeat() throws {
+        let bridge = makeBridge()
+        let destination = target()
+        var accepts = 0
+        var shouldAccept = true
+        bridge.currentTarget = { destination }
+        bridge.updateTarget(destination)
+        bridge.mode = .exclusive
+        bridge.quickAccept = {
+            accepts += 1
+            return shouldAccept
+        }
+
+        let bare = try event(48, flags: [])
+        let bareRepeat = try event(48, flags: [], repeating: true)
+        let option = try event(48)
+        let optionRepeat = try event(48, repeating: true)
+        let optionShift = try event(48, flags: [.maskAlternate, .maskShift])
+
+        // A successful plain-layout Tab is consumed once and for the same
+        // physical hold only. A new normal key ends that repeat window.
+        bridge.isPlainKeyboardLayout = { true }
+        checkNil(bridge.handle(.keyDown, event: bare))
+        checkEqual(accepts, 1)
+        checkNil(bridge.handle(.keyDown, event: bareRepeat))
+        checkNotNil(bridge.handle(.keyDown, event: try event(53, flags: [])))
+        checkNotNil(bridge.handle(.keyDown, event: bareRepeat))
+
+        // Releasing the key also ends the window; a repeat that was never
+        // preceded by a successful quick accept must pass through.
+        checkNil(bridge.handle(.keyDown, event: bare))
+        checkNotNil(bridge.handle(.keyUp, event: bare))
+        checkNotNil(bridge.handle(.keyDown, event: bareRepeat))
+        shouldAccept = false
+        checkNotNil(bridge.handle(.keyDown, event: bare))
+        checkNotNil(bridge.handle(.keyDown, event: bareRepeat))
+        bridge.currentTarget = { target(secure: true) }
+        shouldAccept = true
+        checkNotNil(bridge.handle(.keyDown, event: bare))
+        checkEqual(accepts, 3)
+        bridge.currentTarget = { destination }
+
+        // In a non-plain layout, exclusive bare Tab belongs to the input
+        // method. Explicit ⌥Tab remains an opt-in shortcut.
+        shouldAccept = true
+        bridge.reset()
+        bridge.isPlainKeyboardLayout = { false }
+        accepts = 0
+        checkNotNil(bridge.handle(.keyDown, event: bare))
+        checkEqual(accepts, 0)
+        checkNotNil(bridge.handle(.keyDown, event: bareRepeat))
+        checkNil(bridge.handle(.keyDown, event: option))
+        checkEqual(accepts, 1)
+        checkNil(bridge.handle(.keyDown, event: optionRepeat))
+        checkNotNil(bridge.handle(.keyDown, event: optionShift))
+        checkEqual(accepts, 1)
+
+        // Coexistence keeps bare Tab available while retaining ⌥Tab under
+        // the same input method.
+        bridge.reset()
+        bridge.mode = .coexist
+        checkNotNil(bridge.handle(.keyDown, event: bare))
+        checkNil(bridge.handle(.keyDown, event: option))
+        checkEqual(accepts, 2)
+        checkNil(bridge.handle(.keyDown, event: optionRepeat))
+        // Releasing Option while Tab is still held does not turn the same
+        // physical hold into an unowned bare-Tab repeat.
+        checkNotNil(bridge.handle(.keyUp, event: try event(58, flags: .maskAlternate)))
+        checkNil(bridge.handle(.keyDown, event: bareRepeat))
+        checkNotNil(bridge.handle(.keyUp, event: bare))
+
+        // A modifier combination that never quick-accepted remains a normal
+        // key, including its own autorepeat.
+        bridge.reset()
+        bridge.mode = .exclusive
+        checkNotNil(bridge.handle(.keyDown, event: optionShift))
+        checkNotNil(bridge.handle(.keyDown, event: try event(48, flags: [.maskAlternate, .maskShift], repeating: true)))
+
+        // A target change and an explicit reset (the pause path) both end a
+        // pending repeat without granting a new input permission.
+        bridge.mode = .exclusive
+        bridge.isPlainKeyboardLayout = { true }
+        bridge.reset()
+        checkNil(bridge.handle(.keyDown, event: bare))
+        bridge.currentTarget = { nil }
+        checkNotNil(bridge.handle(.keyDown, event: bareRepeat))
+        bridge.currentTarget = { destination }
+        bridge.reset()
+        checkNil(bridge.handle(.keyDown, event: bare))
+        bridge.reset()
+        checkNotNil(bridge.handle(.keyDown, event: bareRepeat))
+    }
+
     func testInputMethodShortcutsAndSecureTarget() throws {
         let bridge = makeBridge()
         var applied: [Int] = []
@@ -161,9 +254,10 @@ struct HUDShortcutChecks {
                             acceptsPaste: !secure, secureInput: secure, terminalSession: nil)
     }
 
-    private func event(_ code: CGKeyCode, flags: CGEventFlags = .maskAlternate) throws -> CGEvent {
+    private func event(_ code: CGKeyCode, flags: CGEventFlags = .maskAlternate, repeating: Bool = false) throws -> CGEvent {
         let event = try unwrap(CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true))
         event.flags = flags
+        event.setIntegerValueField(.keyboardEventAutorepeat, value: repeating ? 1 : 0)
         return event
     }
 }

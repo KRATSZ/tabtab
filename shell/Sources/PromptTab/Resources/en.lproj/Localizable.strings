@@ -56,6 +56,9 @@
 "API key" = "API key";
 "Enter your API key" = "Enter your API key";
 "Your API key is stored in macOS Keychain." = "Your API key is stored in macOS Keychain.";
+"Use cross-conversation advisor" = "Let cloud judgments reference other chats";
+"When enabled, the advisor sends a small scrubbed selection of older decisions with the current request. Original conversations stay on your Mac." = "The app already references related Codex and DeepSeek Harness records locally. When enabled, it sends a small scrubbed excerpt to the selected model.";
+"Add an API key above to use cross-conversation advice. It stays off until you turn it on." = "The app already references related Codex and DeepSeek Harness records locally. Add an API key to enable sending a small scrubbed excerpt to the selected model.";
 "Test Connection" = "Test Connection";
 "Testing both models…" = "Testing both models…";
 "Using local suggestions. No internet needed." = "Using local suggestions. No internet needed.";
@@ -166,7 +169,7 @@
 "Add step" = "Add step";
 "Save mainline" = "Save mainline";
 "Enter a name on one line for each step, or delete the empty step." = "Enter a name on one line for each step, or delete the empty step.";
-"Larger mainline text in suggestions" = "Larger mainline text in suggestions";
+"Larger mainline text in suggestions" = "Larger suggestions and project stages";
 "Loading project mainline…" = "Loading project mainline…";
 "Saving project mainline…" = "Saving project mainline…";
 "The project mainline is temporarily unavailable." = "The project mainline is temporarily unavailable.";
@@ -286,3 +289,17 @@
 "Used %@ times" = "Used %@ times";
 
 "Prompt Tab is paused. Resume it from the menu bar." = "Prompt Tab is paused. Resume it from the menu bar.";
+
+"Original roadmap" = "Original roadmap";
+"Paste text or a diagram. Extract steps to replace the list below. The original stays on this Mac." = "Paste text or a diagram. Extract steps to replace the list below. The original stays on this Mac. Automatic location shares stage names with the enabled AI service.";
+"Extract steps" = "Extract steps";
+"Current stage" = "Current stage";
+"Automatic from conversation" = "Automatic from conversation";
+"Pinned stage" = "Pinned stage";
+"Not located" = "Not located";
+"Stage unclear · Open recap" = "Stage unclear · Open recap";
+"Stages" = "Stages";
+"Use 1–12 named steps. The original is unchanged." = "Use 1–12 named steps. The original is unchanged.";
+"Check the steps below, then save." = "Check the steps below, then save.";
+"The diagram is too long. Shorten it to 16,384 characters." = "The diagram is too long. Shorten it to 16,384 characters.";
+"Fill with %@ · Review before sending · Scroll long text" = "Fill with %@ · Review before sending · Scroll long text";

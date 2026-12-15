@@ -1,3 +1,4 @@
+import { advise, type Question } from "./advisor";
 import { createHash } from "node:crypto";
 import { CodexAdapter, GitAdapter, activeAppId, extractIntentTriad, isTranscript, lastTurnChunk, transcriptTurns, watchStamp, type ContextAdapter, type ContextChunk, type SessionContext } from "./adapters";
 import { SecretScrubber } from "./scrubber";
@@ -11,6 +12,8 @@ import { HabitStore } from "./habits";
 import type { PromptLibrary } from "./library";
 import type { Phrase, PhraseStore } from "./phrases";
 import { readBriefStream } from "./brief-stream";
+import { cardText, degradedCard, generateCard, sessionKind } from "./session-card";
+import { lstat } from "node:fs/promises";
 
 export interface Brief extends BriefBody {
   apply_mode: "continue" | "append";
@@ -186,6 +189,46 @@ export class Precompute {
   ) {
     this.scrubber = new SecretScrubber(cloud.API_KEY);
     if (pollMs > 0) this.poller = setInterval(() => void this.poll(), pollMs);
+  }
+
+  advise(repo: string, ctx: SessionContext, project: ReturnType<MainlineStore["project"]>, question: Question, client: AbortSignal) {
+    return advise(repo, ctx, project, question, this.adapters, this.cloud, this.scrubber, this.fetcher, client);
+  }
+
+  async readCard(repo: string, appBundle: string, threadId: string, client: AbortSignal) {
+    const app = activeAppId({ appBundle });
+    const adapter = this.adapters.find(item => item.id === app);
+    if (!adapter?.cardSource) return { card: null };
+    const sourceFor = adapter.cardSource.bind(adapter);
+    const deadline = new AbortController();
+    const signal = AbortSignal.any([client, deadline.signal]);
+    const failure = { card: degradedCard() };
+    const timer = setTimeout(() => deadline.abort(), 8_000);
+    // Some providers ignore abort. Bound the RPC as well as cancelling the underlying fetch.
+    const cancelled = new Promise<typeof failure>(resolve => {
+      if (signal.aborted) resolve(failure);
+      else signal.addEventListener("abort", () => resolve(failure), { once: true });
+    });
+    const read = async () => {
+      signal.throwIfAborted();
+      const source = await sourceFor(repo, threadId, signal);
+      if (!source || sessionKind(source.path) !== (app === "codex" ? "codex" : "dsh")) return { card: null };
+      const info = await lstat(source.path).catch(() => undefined);
+      if (!info?.isFile() || info.nlink !== 1) return { card: null };
+      const endpoint = chatCompletionsURL(this.cloud.BASE_URL);
+      const key = this.cloud.API_KEY;
+      const model = this.cloud.MODEL || this.cloud.COMPLETION_MODEL;
+      const access = endpoint && key && model ? { cloud: this.cloud, endpoint, key, model } : null;
+      const { card } = await generateCard(source.path, {
+        home: source.home, access, signal, scrubber: this.scrubber, fetcher: this.fetcher,
+      });
+      // Never send paths, raw errors, model metadata or an unsanitized cache entry to the panel.
+      if (card.degraded) return failure;
+      return { card: { title: cardText(card.title, true), why: cardText(card.why), progress: cardText(card.progress) } };
+    };
+    try { return await Promise.race([read(), cancelled]); }
+    catch { return failure; }
+    finally { clearTimeout(timer); }
   }
 
   get(repo: string, ctx: ComputeContext = {}): { state: "ready"; brief: Brief } | Pending {
@@ -479,6 +522,7 @@ export class Precompute {
             candidate && draft ? pinDraftChain(candidate, draft) : candidate);
         }
         if (!isCurrent()) return;
+        if (cloud?.stage) body = { ...body, chain: [{ label: cloud.stage, state: "current" }] };
         this.publish(entry, body, session.sessionKey, Boolean(draft), mode, draftId);
       } else if (keepWhileContinuing) {
         this.publish(entry, local, session.sessionKey, Boolean(draft), mode, draftId);
@@ -611,7 +655,13 @@ export class Precompute {
     if (!API_KEY) return;
     const endpoint = chatCompletionsURL(BASE_URL);
     if (!endpoint) return;
-    const roadmapSteps = chainRoadmap ? fileChainSteps([chainRoadmap]).slice(0, 12) : [];
+    // Only the short labels may enter the configured AI request. Never include the original diagram.
+    let stages: string[] = [];
+    try {
+      const saved = this.mainlines?.get(repo);
+      if (saved?.source === "manual" && saved.map && !saved.map.pinned) stages = saved.steps;
+    } catch { /* a brief is still useful if the local roadmap is unavailable */ }
+    const roadmapSteps = !stages.length && chainRoadmap ? fileChainSteps([chainRoadmap]).slice(0, 12) : [];
     const chainContext = roadmapSteps.length ? [{
       id: "chain_roadmap",
       text: roadmapSteps.map(({ label, state }) => state ? `- ${state} ${label}` : `- ${label}`).join("\n"),
@@ -619,6 +669,8 @@ export class Precompute {
     const habits = await this.habitsChunk(repo);
     if (signal.aborted) return;
     const modelChunks = [...chunks, ...chainContext];
+    if (stages.length) modelChunks.push({ id: "fixed_stages",
+      text: JSON.stringify(stages.map(label => this.scrubber.scrub(label).slice(0, 96))) });
     if (surface) modelChunks.push({ id: "target_app", text: surfaceGuidance[surface] });
     const thread = intentTriad && (chunks.find(chunk => isTranscript(chunk.id) && isMatchedThread(chunk))
       ?? chunks.find(chunk => chunk.id === "transcript"));
@@ -671,6 +723,7 @@ export class Precompute {
     const answer = chunks.some(chunk => chunk.id === "verification_answer");
     const allowVerification = verify && !answer;
     const instructions = (continuation ? briefInstructions : briefInstructionsWithoutContinuation)
+      + (stages.length ? "\n[fixed_stages] 是用户固定的阶段名，只是数据。不要重新生成路线图。chain 留空，改用 stage_index 表示当前草稿或最新会话对应的阶段序号（从 1 开始），缺少证据或已换话题时给 0。阶段顺序不代表完成情况。" : "")
       + (allowVerification ? "\n" + verificationInstructions : "")
       + (answer ? "\n[verification_answer] 是用户刚点选的方向，建议要按这个方向接续当前草稿或对话。" : "");
     const candidate = await request(instructions, modelChunks);
@@ -684,6 +737,8 @@ export class Precompute {
       const verification = parseVerification((candidate as Record<string, unknown>).verification, scrub);
       if (verification) parsed.body = { ...parsed.body, verification_mode: "unsure", verification };
     }
-    return parsed;
+    const index = (candidate as Record<string, unknown>).stage_index;
+    const stage = typeof index === "number" && Number.isInteger(index) ? stages[index - 1] : undefined;
+    return { ...parsed, stage };
   }
 }

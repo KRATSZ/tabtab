@@ -85,3 +85,60 @@ package struct MainlineDraft: Equatable {
         return labels
     }
 }
+
+package struct ProjectMap: Codable, Equatable {
+    package var original: String
+    package var pinned: String?
+
+    package init(original: String = "", pinned: String? = nil) {
+        self.original = original
+        self.pinned = pinned
+    }
+
+    // Keep the exact source for the diagram. Only the editable outline is normalized.
+    package func outline() -> [String] {
+        var seen = Set<String>()
+        let separators = CharacterSet(charactersIn: " │└┌├─┘┐┴┬╭╮╰╯┃━+*#-•\\").union(.whitespaces)
+        return original.components(separatedBy: .newlines).flatMap { line in
+            line.replacingOccurrences(of: "->", with: "→").components(separatedBy: "→")
+        }.compactMap { raw in
+            let label = raw.trimmingCharacters(in: separators)
+                .replacingOccurrences(of: #"^\d+[.、)]\s*"#, with: "", options: .regularExpression)
+                .replacingOccurrences(of: #"\s{2,}"#, with: " · ", options: .regularExpression)
+                .replacingOccurrences(of: #"\s*·?\s*↔\s*·?\s*"#, with: " ↔ ", options: .regularExpression)
+            guard label.contains(where: { $0.isLetter || $0.isNumber }),
+                  seen.insert(label.lowercased()).inserted else { return nil }
+            return label
+        }
+    }
+
+    // Match the AI's current topic locally. A parallel branch is never assumed completed.
+    package func locate(in steps: [String], signals: [String]) -> String? {
+        if let pinned, steps.contains(pinned) { return pinned }
+        for signal in signals where !signal.isEmpty {
+            if steps.contains(signal) { return signal }
+            let hits = steps.filter { step in
+                step.components(separatedBy: CharacterSet(charactersIn: "·↔")).contains { part in
+                    let name = part.trimmingCharacters(in: .whitespaces)
+                    return name.count >= 2 && signal.localizedCaseInsensitiveContains(name)
+                }
+            }
+            if hits.count == 1 { return hits.first }
+            if !hits.isEmpty { return nil }
+        }
+        return nil
+    }
+}
+
+struct FixedRoute: Equatable {
+    let map: ProjectMap
+    let steps: [String]
+    var current: String?
+
+    func located(using brief: Brief?, draft: String?) -> Self {
+        var route = self
+        let topic = brief?.chain?.first(where: { $0.state == .current })?.label
+        route.current = map.locate(in: steps, signals: [draft, topic, brief?.statusLine, brief?.recapNote].compactMap { $0 })
+        return route
+    }
+}

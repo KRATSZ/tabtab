@@ -104,20 +104,22 @@ final class DesktopWorkspacesTests: XCTestCase {
             execute(writer, """
                 INSERT INTO threads (name, cwd, updated_at) VALUES
                     ('  Publish Report  ', '\(first.path)', 1),
-                    ('Review— ＨＵＤ! layout', '\(secondPath)/.', 2),
+                    ('Review HUD', '\(secondPath)/.', 2),
                     ('Shared Title', '\(first.path)', 3),
                     ('Shared Title', '\(secondPath)', 4),
                     ('', '\(secondPath)', 5),
                     (NULL, '\(secondPath)', 6);
                 """)
             let workspaces = DesktopWorkspaces.read(bundle: "com.openai.chat", home: home)
-            XCTAssertEqual(workspaces.count, 5)
+            XCTAssertEqual(workspaces.count, 6)
+            XCTAssertEqual(workspaces.filter { $0.sessionTitles.isEmpty }.count, 2)
             XCTAssertEqual(workspaces.last?.sessionTitles, ["Publish Report"])
             XCTAssertEqual(workspaces.last?.names, ["alpha"])
             XCTAssertEqual(DesktopWorkspaces.matchingRepo(title: "Publish Report", candidates: workspaces,
                                                           bundle: "com.openai.chat"), first.path)
             XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "Shared Title", candidates: workspaces, bundle: bundle))
             XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "Shared-Title", candidates: workspaces, bundle: bundle))
+            XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "Review", candidates: workspaces, bundle: bundle))
             XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "Beta", candidates: workspaces, bundle: bundle))
             XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "Codex", candidates: workspaces, bundle: bundle))
             let result = detector.desktopRepo(document: nil, title: "publish report — Codex", bundle: bundle)
@@ -125,9 +127,14 @@ final class DesktopWorkspacesTests: XCTestCase {
             XCTAssertEqual(result?.repositorySource, .window)
             XCTAssertEqual(detector.desktopRepo(document: nil, title: "Review HUD - Codex", bundle: bundle)?.repo,
                            secondPath)
-            XCTAssertEqual(detector.desktopRepo(document: nil, title: "Settings Project — Codex", bundle: bundle)?.repo,
-                           configuredOnly.path)
-            XCTAssertEqual(detector.desktopRepo(document: nil, title: configured.path, bundle: bundle)?.repo,
+            XCTAssertEqual(detector.desktopRepo(document: nil, title: "Review— ＨＵＤ! - Codex", bundle: bundle)?.repo,
+                           secondPath)
+            XCTAssertNil(detector.desktopRepo(document: nil, title: "Settings Project — Codex", bundle: bundle))
+            let explicit = detector.desktopRepo(document: configuredOnly.absoluteString,
+                                                title: "Settings Project — Codex", bundle: bundle)
+            XCTAssertEqual(explicit?.repo, configuredOnly.path)
+            XCTAssertEqual(explicit?.repositorySource, .sessionUnlocated)
+            XCTAssertEqual(detector.desktopRepo(document: configured.path, title: configured.path, bundle: bundle)?.repo,
                            configured.path)
         }
     }
@@ -144,15 +151,15 @@ final class DesktopWorkspacesTests: XCTestCase {
             let workspaces = DesktopWorkspaces.read(bundle: bundle, home: home)
             XCTAssertEqual(workspaces.map(\.sessionTitles), [["Fix parser tests"], ["Fix parser"]])
             XCTAssertEqual(workspaces.map(\.names), [["shared"], ["shared"]])
-            for title in ["Fix parser", "Fix parser tests", "Fix-parser"] {
-                XCTAssertEqual(DesktopWorkspaces.matchingRepo(title: title, candidates: workspaces, bundle: bundle),
-                               project.path)
-            }
+            XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "Fix parser", candidates: workspaces, bundle: bundle))
+            XCTAssertEqual(DesktopWorkspaces.matchingRepo(title: "Fix parser tests", candidates: workspaces, bundle: bundle),
+                           project.path)
+            XCTAssertNil(DesktopWorkspaces.matchingRepo(title: "Fix-parser", candidates: workspaces, bundle: bundle))
         }
     }
 
     @MainActor
-    func testCodexUnknownSessionFallsBackToLatestWorkspace() throws {
+    func testCodexUnknownSessionFailsClosedInsteadOfUsingLatestWorkspace() throws {
         let older = try repo("projects/older")
         let latest = try repo("projects/latest")
         try withNamedCodexThreads { writer in
@@ -163,8 +170,7 @@ final class DesktopWorkspacesTests: XCTestCase {
                 """)
             let detector = ActiveTargetDetector(config: ShellConfig(), workspaceHome: home)
             let result = detector.desktopRepo(document: nil, title: "Unknown session", bundle: TargetPolicy.codex)
-            XCTAssertEqual(result?.repo, latest.path)
-            XCTAssertEqual(result?.repositorySource, .sessionUnlocated)
+            XCTAssertNil(result)
         }
     }
 
@@ -178,7 +184,8 @@ final class DesktopWorkspacesTests: XCTestCase {
         XCTAssertEqual(target("Project").projectLabel(AppText(language: "en")), "project")
         XCTAssertEqual(target("Review").projectLabel(AppText(language: "en")), "Review · project")
         let unresolved = target("Review", source: .sessionUnlocated)
-        XCTAssertNil(unresolved.contextSessionKey)
+        XCTAssertTrue(unresolved.contextSessionKey?.hasPrefix(TargetPolicy.codex + "|unresolved-") == true)
+        XCTAssertNil(AdvisorSession.forTarget(unresolved)?.identity)
         XCTAssertTrue(SessionSwitch.isSwitch(from: unresolved, to: target("Review")))
         XCTAssertEqual(unresolved.projectLabel(AppText(language: "en")), "Session not identified · project")
         XCTAssertEqual(unresolved.projectLabel(AppText(language: "zh-Hans")), "未定位到会话 · project")
@@ -197,16 +204,74 @@ final class DesktopWorkspacesTests: XCTestCase {
             XCTAssertEqual(detector.desktopRepo(document: nil, title: "Original", bundle: bundle)?.repo, first.path)
             execute(writer, "INSERT INTO threads (name, cwd, updated_at) VALUES ('New session', '\(second.path)', 2)")
             time += 0.5
-            let throttled = detector.desktopRepo(document: nil, title: "New session", bundle: bundle)
-            XCTAssertEqual(throttled?.repo, first.path)
-            XCTAssertEqual(throttled?.repositorySource, .sessionUnlocated)
+            let refreshedImmediately = detector.desktopRepo(document: nil, title: "New session", bundle: bundle)
+            XCTAssertEqual(refreshedImmediately?.repo, second.path)
+            XCTAssertEqual(refreshedImmediately?.repositorySource, .window)
             time += 0.5
             let refreshed = detector.desktopRepo(document: nil, title: "New session", bundle: bundle)
             XCTAssertEqual(refreshed?.repo, second.path)
             XCTAssertEqual(refreshed?.repositorySource, .window)
             execute(writer, "UPDATE threads SET cwd = '\(first.path)' WHERE name = 'New session'")
             time += 1
-            XCTAssertEqual(detector.desktopRepo(document: nil, title: "New session", bundle: bundle)?.repo, second.path)
+            // The SQLite/WAL signature invalidates a cached match even with an unchanged window title.
+            XCTAssertEqual(detector.desktopRepo(document: nil, title: "New session", bundle: bundle)?.repo, first.path)
+        }
+    }
+
+    @MainActor
+    func testCodexSameTitleRefreshesWhenTheSessionIndexMovesToAnotherProject() throws {
+        let first = try repo("projects/first")
+        let second = try repo("projects/second")
+        let bundle = TargetPolicy.codex
+        let detector = ActiveTargetDetector(workspaceHome: home, workspaceClock: { 10 })
+        try withNamedCodexThreads { writer in
+            execute(writer, "INSERT INTO threads (name, cwd, updated_at) VALUES ('Review', '\(first.path)', 1)")
+            XCTAssertEqual(detector.desktopRepo(document: nil, title: "Review", bundle: bundle)?.repo, first.path)
+            execute(writer, "UPDATE threads SET cwd = '\(second.path)', updated_at = 2 WHERE name = 'Review'")
+            XCTAssertEqual(detector.desktopRepo(document: nil, title: "Review", bundle: bundle)?.repo, second.path)
+        }
+    }
+
+    func testDirectRepoAcceptsAnExplicitPlainDirectoryWithoutGit() throws {
+        let plain = home.appendingPathComponent("projects/plain", isDirectory: true)
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        XCTAssertEqual(
+            DesktopWorkspaces.directRepo(document: plain.absoluteString, title: "Codex", bundle: TargetPolicy.codex),
+            plain.resolvingSymlinksInPath().standardizedFileURL.path)
+    }
+
+    @MainActor
+    func testCodexConfiguredFolderCannotOverrideAmbiguousSessionTitle() throws {
+        let first = try repo("projects/first")
+        let second = try repo("projects/second")
+        let configured = home.appendingPathComponent("configured/Shared Title", isDirectory: true)
+        try FileManager.default.createDirectory(at: second, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: configured, withIntermediateDirectories: true)
+        var config = ShellConfig()
+        config.repositories = [configured.path]
+        let detector = ActiveTargetDetector(config: config, workspaceHome: home, workspaceClock: { 10 })
+        try withNamedCodexThreads { writer in
+            execute(writer, """
+                INSERT INTO threads (name, cwd, updated_at) VALUES
+                    ('Shared Title', '\(first.path)', 3), ('Shared Title', '\(second.path)', 4);
+                """)
+            XCTAssertNil(detector.desktopRepo(document: nil, title: "Shared Title — Codex", bundle: TargetPolicy.codex))
+            XCTAssertEqual(detector.desktopRepo(document: configured.absoluteString,
+                                                title: "Shared Title — Codex", bundle: TargetPolicy.codex)?.repo,
+                           configured.path)
+        }
+    }
+
+    @MainActor
+    func testCodexDuplicateSessionTitleInOneProjectFailsClosed() throws {
+        let first = try repo("projects/first")
+        let detector = ActiveTargetDetector(workspaceHome: home, workspaceClock: { 10 })
+        try withNamedCodexThreads { writer in
+            execute(writer, """
+                INSERT INTO threads (name, cwd, updated_at) VALUES
+                    ('Repeated title', '\(first.path)', 3), ('Repeated title', '\(first.path)', 4);
+                """)
+            XCTAssertNil(detector.desktopRepo(document: nil, title: "Repeated title — Codex", bundle: TargetPolicy.codex))
         }
     }
 

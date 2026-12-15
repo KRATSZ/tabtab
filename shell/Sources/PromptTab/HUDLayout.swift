@@ -47,7 +47,7 @@ package enum HUDSuggestionText {
             let visibleDraft = draft.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             guard !visibleDraft.isEmpty else { return nil }
             let tail = visibleDraft.suffix(10)
-            draftEnding = String(draft.suffix(1))
+            draftEnding = String(draft.suffix(4))
             let ellipsis = tail.startIndex == visibleDraft.startIndex ? "" : "…"
             draftTail = ellipsis + tail + (draft.last?.isWhitespace == true ? " " : "")
         }
@@ -112,19 +112,6 @@ package enum HUDSuggestionText {
         let cleaned = headline.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         guard !cleaned.isEmpty else { return Parts(headline: trimmed, detail: detail) }
         return Parts(headline: cleaned, detail: detail)
-    }
-
-    /// Fold only at the end of a clause. The row still owns the full text for paste and inspection.
-    package static func folded(_ value: String, draftTail: String = "", fits: (String) -> Bool) -> String {
-        if fits(draftTail + value) { return value }
-        let breaks: Set<Character> = ["，", ",", "。", "；", ";", "！", "？", "!", "?"]
-        for index in value.indices.reversed() where breaks.contains(value[index]) && index != value.startIndex {
-            let prefix = String(value[..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
-            guard prefix.count >= 4 else { break }
-            let candidate = prefix + "…"
-            if fits(draftTail + candidate) { return candidate }
-        }
-        return "…"
     }
 
     private static func opener(for character: Character) -> Character? {
@@ -230,12 +217,11 @@ package enum HUDLayout {
     static let recapWidth: CGFloat = 51
     static let recapHeight: CGFloat = 58
     static let suggestionFontSize: CGFloat = 14
+    static let largeRowHeight: CGFloat = 76
     package static let compactRowHeight: CGFloat = 21
     // Two lines of 14-point suggestion text, including the font's line spacing.
     package static let expandedRowHeight: CGFloat = 38
-    package static let suggestionLineLimit = 3
     static let suggestionRowHeight: CGFloat = 56
-    static let suggestionRowChrome: CGFloat = 72
 
     static let undoHeight: CGFloat = 24
     package enum Hit: Equatable { case suggestion(Int), dismiss, toggleRecap, undo }
@@ -379,7 +365,7 @@ package struct HUDPlacement {
             + HUDLayout.undoSpace(shown: showsUndo)
             + HUDLayout.suggestionStatusSpace(shown: showsSuggestionStatus)
             + (choiceTitle ? HUDLayout.choiceTitleHeight + HUDLayout.spacing : 0)
-        let rowHeight = stableSuggestions ? HUDLayout.suggestionRowHeight
+        let rowHeight = stableSuggestions ? ((mainline?.fontSize ?? 13) >= 18 ? HUDLayout.largeRowHeight : HUDLayout.suggestionRowHeight)
             : (wrapsSuggestions ? HUDLayout.expandedRowHeight : HUDLayout.compactRowHeight)
         func availableHeight(in bounds: CGRect) -> CGFloat {
             let height = bounds.height - 20

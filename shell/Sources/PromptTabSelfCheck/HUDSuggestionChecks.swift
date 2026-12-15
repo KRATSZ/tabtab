@@ -19,6 +19,8 @@ struct HUDSuggestionContentChecks {
 /// while the inserted draft keeps the complete original sentence.
 struct HUDSuggestionTextChecks {
     func testContinuationShowsDraftTailAndKeepsInsertionSeparate() {
+        checkEqual(HUDSuggestionText.Continuation(draft: "帮我检查是否")?.displayedSuffix("有遗漏"), "有遗漏")
+        checkEqual(HUDSuggestionText.Continuation(draft: "你能不能")?.displayedSuffix("讲清楚"), "讲清楚")
         let draft = "请先说明背景\n重点核对表格导出流程"
         let suffix = "补一条覆盖中文与空值的测试"
         let preview = HUDSuggestionText.Continuation(draft: draft)

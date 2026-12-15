@@ -6,6 +6,7 @@ package struct DesktopWorkspace: Sendable {
     package let repo: String
     let names: Set<String>
     package internal(set) var sessionTitles: Set<String> = []
+    package internal(set) var ambiguousSessionTitles: Set<String> = []
 }
 
 package enum DesktopWorkspaces {
@@ -16,16 +17,36 @@ package enum DesktopWorkspaces {
         "/private/etc", "/private/tmp", "/private/var", "/private/var/folders", "/private/var/tmp",
     ]
 
-    static func directRepo(document: String?, title: String, bundle: String? = nil) -> String? {
+    package static func directRepo(document: String?, title: String, bundle: String? = nil) -> String? {
         let titles = isHarnessSessionWindow(title, bundle: bundle) ? [] : [title] + titleParts(title)
+        let broad = broadPaths(home: nil)
         for value in [document].compactMap({ $0 }) + titles {
             guard let path = localPath(value.trimmingCharacters(in: .whitespacesAndNewlines)),
-                FileManager.default.fileExists(atPath: path),
-                let repo = ActiveTargetDetector.repoRoot(path)
+                let repo = normalizedRepo(path, broad: broad)
             else { continue }
             return repo
         }
         return nil
+    }
+
+    /// A cheap change marker for the Codex session index.  The desktop detector
+    /// uses it to refresh a same-titled thread immediately after Codex writes the
+    /// SQLite database or its WAL.  A title alone cannot distinguish two projects
+    /// that happen to use the same conversation name.
+    package static func codexStoreSignature(home: URL) -> String? {
+        let state = home.resolvingSymlinksInPath().standardizedFileURL
+            .appendingPathComponent(".codex/state_5.sqlite")
+        // Do not include `-shm`: opening the database can update its shared
+        // memory bookkeeping without changing the thread index itself.
+        let paths = [state, URL(fileURLWithPath: state.path + "-wal")]
+        var values: [String] = []
+        for path in paths {
+            guard let resource = try? path.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  resource.fileSize != nil || resource.contentModificationDate != nil else { continue }
+            let modified = resource.contentModificationDate?.timeIntervalSinceReferenceDate ?? -.infinity
+            values.append(path.path + "=" + String(resource.fileSize ?? -1) + "@" + String(format: "%.9f", modified))
+        }
+        return values.isEmpty ? nil : values.joined(separator: "|")
     }
 
     package static func matchingRepo(title: String, candidates: [DesktopWorkspace], bundle: String? = nil) -> String? {
@@ -35,20 +56,20 @@ package enum DesktopWorkspaces {
             matches = candidates.filter { $0.sessionTitles.contains(session) }
         } else if let bundle, isCodexBundle(bundle) {
             guard let session = sessionTitle(windowTitle: title, bundle: bundle) else { return nil }
-            let name = normalizedName(session)
-            let exact = candidates.filter { $0.sessionTitles.contains { normalizedName($0) == name } }
-            if !exact.isEmpty {
-                matches = exact
-            } else {
-                let title = normalizedTitle(session)
-                guard !title.isEmpty else { return nil }
-                matches = candidates.filter { workspace in
-                    workspace.sessionTitles.contains { session in
-                        let candidate = normalizedTitle(session)
-                        return !candidate.isEmpty && (title.contains(candidate) || candidate.contains(title))
-                    }
-                }
+            // Codex titles are the conversation identity.  Strip only the
+            // punctuation/spacing that the window chrome can change, then
+            // require the complete normalized title.  Substring matching
+            // would turn a short title such as “首页” into “首页改版”.
+            let normalizedSession = normalizedTitle(session)
+            guard !normalizedSession.isEmpty else { return nil }
+            let titled = candidates.filter { workspace in
+                workspace.sessionTitles.contains { normalizedTitle($0) == normalizedSession }
             }
+            // Any ambiguous record poisons the title globally.  Do not let a
+            // second unique project survive after an ambiguous match in the
+            // first project (A+A+B must still fail closed).
+            guard titled.allSatisfy({ !$0.ambiguousSessionTitles.contains(normalizedSession) }) else { return nil }
+            matches = titled
         } else {
             let names = Set(([title] + titleParts(title)).map(normalizedName))
             matches = candidates.filter { !$0.names.isDisjoint(with: names) }
@@ -233,15 +254,24 @@ package enum DesktopWorkspaces {
 
         let broad = broadPaths(home: home)
         var workspaces: [DesktopWorkspace] = []
-        var seenTitles: [String: Set<String>] = [:]
+        var sessionTitleIndexes: [String: Int] = [:]
         while sqlite3_step(statement) == SQLITE_ROW {
             guard let path = columnText(statement, 0), let repo = normalizedRepo(path, broad: broad) else { continue }
             let directory = URL(fileURLWithPath: path, isDirectory: true)
             let title = columnText(statement, 1)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            guard seenTitles[repo, default: []].insert(title).inserted else { continue }
+            let normalized = title.isEmpty ? "" : normalizedTitle(title)
+            let titleKey = normalized.isEmpty ? nil : repo + "\u{1F}" + normalized
+            if let titleKey, let index = sessionTitleIndexes[titleKey] {
+                // Two interactive threads in one project can share a title.
+                // Keep the workspace record for diagnostics, but mark that
+                // title ambiguous so it cannot select one thread's memory.
+                workspaces[index].ambiguousSessionTitles.insert(normalized)
+                continue
+            }
             var value = workspace(repo: repo, path: directory.standardizedFileURL.path)
             if !title.isEmpty { value.sessionTitles.insert(title) }
             workspaces.append(value)
+            if let titleKey { sessionTitleIndexes[titleKey] = workspaces.count - 1 }
         }
         return workspaces
     }

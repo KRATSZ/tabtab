@@ -42,10 +42,10 @@ export const promptLimits = {
 } as const;
 
 const draftContinuationInstructions = [
-  "[draft] 有内容时，每条 next_prompts 只写接在草稿末尾的补充。草稿会逐字保留，绝不能重复、复述或改写已写出的部分。先判断草稿最后半句缺什么，直接补完它，再明确一个交付要求。草稿末尾需要断句时，可先写逗号或句号再用动作开头；半句话未结束时先接完那个成分。",
-  "补充正文 40–80 字，草稿不计，优先写 68–78 字。发送前逐条粗数补充的字数，过短时优先说清已有的范围、用途或验收条件。补充必须能和原草稿连读。例如草稿只索取现有产物，就补用途和要看的内容，不要求从头制作或附加新任务。",
+  "[draft] 有内容时，每条 next_prompts 只写接在草稿末尾的补充。草稿会逐字保留，绝不能重复、复述或改写已写出的部分。先判断草稿最后半句缺什么，直接补完它。仅在用户已有明确要求时补交付形式。草稿末尾需要断句时，可先写逗号或句号再用动作开头；半句话未结束时先接完那个成分。",
+  "补充正文自然收尾，草稿不计，不设最低字数。能用半句说清就停，不为了字数增加任务。补充必须能和原草稿连读。只索取现有产物时，不要求从头制作或附加新任务。",
   "第一条最直接地补完草稿当前要做的事。第二条围绕同一个目标，换一个用户可能选择的做法或交付重点。第三条只在有证据支持另一种请求时给。每条独立可选，不能只给同一句加几个字；有依据时给 2–3 条。",
-  "草稿「帮我看下表格导出」可补为「，先用同一张含中文、空值和逗号的表复现乱码，找出是读取、转码还是写文件时出了问题，修好后把导出文件和这三种字段的逐项检查结果一起给我看」。",
+  "草稿「帮我看下表格导出」可补为「，先看看导出的内容和原表哪里不一致」。",
 ].join("\n");
 
 export const briefInstructionsWithoutContinuation = [
@@ -63,10 +63,10 @@ export const briefInstructionsWithoutContinuation = [
   "出现 [未定位] 标记时，标记片段只能作为同仓库的背景参考。缺少能够表明当前意图的草稿、可见文字和已定位会话时，status_line 和 next_prompts 根据 Git、项目进度、待办和 roadmap 写仓库整体状态和下一步，禁止把标记片段写成当前会话的目标或进展。",
   "status_line 用一句 12–28 个汉字的大白话，说清当前聊到哪一步、卡在哪或刚做完什么，单行显示。不要堆文件路径、英文类名、函数名和命令，用户不需要工程黑话。",
   "recap_note 用 1–3 句简短大白话，最多约 120 个汉字。按原本要干什么、已经做了什么、现在到哪一步或下一步卡在哪来写，方便用户接着做决定。只写能确认的进展，缺少证据时可以留空。不要堆路径、命令、类名和字段名。",
-  `无草稿时，next_prompts 给 2–${promptLimits.prompts} 条可直接发送的完整请求，每条一句，50–90 字，优先写 70–80 字。整条最多 ${promptLimits.total} 个汉字，首个分句最多 ${promptLimits.main} 个汉字，后面的补充最多 ${promptLimits.anchor} 个汉字。每条以动词开头，点明动作、当前具体对象和一个明确的交付形式，例如列成表格，或给出可运行代码和修改的文件。发送前逐条粗数字数，过短时用已知用途、范围或核查点补足，不靠增加任务凑字。使用用户当前语言。多条分别对应可能的不同决定或做法，禁止换词复述。没有技术场景提示时，使用对象的通俗名称。`,
-  "整句的长度和具体程度示例「看一下这份值班安排有没有连续夜班的情况，按人列出涉及的日期和班次，再说明在总人数不变的前提下怎样调整能留足休息时间，给我一份调整后的排班表」。",
+  `无草稿时，next_prompts 给 1–${promptLimits.prompts} 条可直接发送的完整请求。首条紧接最新一句，说清动作和对象就停，不设最低字数。整条最多 ${promptLimits.total} 个汉字，首个分句最多 ${promptLimits.main} 个汉字，后面的补充最多 ${promptLimits.anchor} 个汉字。只有用户需要时再明确交付形式。使用用户当前语言。多条必须对应不同决定，禁止换词复述。`,
+  "切换话题后忽略旧任务。已交付时先帮助查看或核对结果；失败时先定位阻塞；助手提问时直接回应。只给有证据的选项，不替用户批准上线、删除或付费。线索不足时可请用户选方向。示例：助手说表格已导出，可建议「把导出的表格给我看看」。",
   "禁止回答腔、客套、纯评价、寒暄、纯问句、纯名词短语和空泛套话，例如「好的」「下面是」「我来」「谢谢」「继续」「确保一切正常」。",
-  "已完成并提到文件、视频或报告时，考虑直接索取能打开的现有产物，尤其是用户之前说过想先看成品时。进度未明时请求说明当前做到哪一步和剩下什么。助手报告尝试无效时，考虑找其他办法或请它调研，而非重复已做过的步骤。证据弱时至少给一条最稳妥的具体请求，不硬凑条数。",
+  "已完成并提到文件、视频或报告时，考虑直接索取能打开的现有产物，尤其是用户之前说过想先看成品时。进度未明时请求说明当前做到哪一步和剩下什么。助手报告尝试无效时，考虑找其他办法或请它调研，而非重复已做过的步骤。没有可靠线索时不要编造新任务。",
   `compact_brief 控制在 80 个汉字以内（含标识符和标点最多 ${promptLimits.compactBytes} 个 UTF-8 字节），用完整短句保留精确技术锚点，供输入续写使用；上下文给出具体测试命令时，保留完整命令。`,
   "chain 是项目主线的阶段列表，从早到晚，标出用户现在处在哪一步。给 5–7 个节点，证据不足按实际给。每个 label 最多 10 个汉字，不用文件路径、驼峰标识符或标点。只标一个 current，之前都为 done，之后都为 next。草稿存在时，优先用 [draft] 提炼 current 的 label。项目阶段参考路线图和进度，[chain_roadmap] 只用于 chain。不要编造已经完成的阶段。",
   'chain 格式示例：[{"label":"确定导出格式","state":"done"},{"label":"接通导出流程","state":"done"},{"label":"修复 CSV 导出乱码","state":"current"},{"label":"验证不同表格","state":"next"},{"label":"更新使用说明","state":"next"}]',
@@ -412,7 +412,9 @@ function cleanContinuations(values: unknown[], draft: string, preserveTechnical:
 
 /** Join the same way the desktop composer does, preserving the draft verbatim. */
 export function joinDraftContinuation(draft: string, suffix: string) {
-  const separator = draft && !/[\p{P}\s]$/u.test(draft) && !leadingPunctuation.test(suffix) ? "，" : "";
+  const incomplete = /(?:帮我|请把|先把|能否|能不能|为什么|是否|如何|怎么|有没有|请先|我想|我想要|需要|请你)$/u;
+  const separator = draft && !/[\p{P}\s]$/u.test(draft) && !leadingPunctuation.test(suffix)
+    && !incomplete.test(draft) ? "，" : "";
   return draft + separator + suffix;
 }
 
@@ -506,7 +508,7 @@ const promptAnchor = (text: string) => text.replace(/[(（]/gu, "［").replace(/
 const requestLead = /^(?:(?:麻烦|请问|请(?![求假客帖])|你觉得|你(?![的们])|帮我|给我|想问|能不能|可不可以|可以|优先|先|再|把)[\s，,：:]*)+/u;
 const runTests = /^(?:跑|运行|执行|重跑)\s*(?:一遍|一下|一轮)?\s*((?:现有|全部|所有)?(?:回归|单元|集成)?\s*测试)/u;
 // Used only to extract an action from a raw conversation turn for the offline brief.
-const startsAction = /^(跑|测|改|修|补|写|看|查|核对|确认|验证|处理|整理|更新|拆|删|搬|迁|重写|优化|收尾|提交|发布|复盘|实现|补上|补齐|对齐|梳理|排查|定位|换|接|连|调|装|部署|生成|导出|检查|动手|推进|继续|同步|清理|重构|补全|完善|统一|拆分|合并|注释|接入|接上|跟进|落实|加|增加|新增|按|过一遍|跑一遍|对一遍|走一遍|比较|评估|解释)/u;
+const startsAction = /^(准备|起草|拟定|跑|测|改|修|补|写|看|查|核对|确认|验证|处理|整理|更新|拆|删|搬|迁|重写|优化|收尾|提交|发布|复盘|实现|补上|补齐|对齐|梳理|排查|定位|换|接|连|调|装|部署|生成|导出|检查|动手|推进|继续|同步|清理|重构|补全|完善|统一|拆分|合并|注释|接入|接上|跟进|落实|加|增加|新增|按|过一遍|跑一遍|对一遍|走一遍|比较|评估|解释)/u;
 const researchLead = /^(?:调研|研究|评估|了解|看看|看一下)(?:一下|下)?(?:看看|看一下)?\s*/u;
 const comparisonLead = /^(?:对比|比较)(?:一下|下)?\s*/u;
 const assessmentTail = /(?:靠不靠谱|靠谱(?:实用)?|好不好用|怎么样|好用|实用|有用|可行|值得(?:用|试|接入)|适合(?:我们)?(?:的)?项目)(?:[吗呢么吧])?$/u;
@@ -524,7 +526,8 @@ const requestActions = [
 
 const clauseBreak = /[，,。；;！？!?\n]+|\.(?=\s|$)|(?:然后|接着|最后|顺便|顺手|并且|并)(?=先|补|跑|加|修|写|检查|验证|列出)/u;
 const testAddition = /^(?:补|写|新增).*测试/u;
-const requestClauses = (text: string) => text.trim().replace(requestLead, "").split(clauseBreak)
+const topicSwitch = /^(?:换个话题|换一个话题|换个问题|说点别的|另一个问题|先不说这个)[，,。:：\s]+/u;
+const requestClauses = (text: string) => text.trim().replace(topicSwitch, "").replace(requestLead, "").split(clauseBreak)
   .map(part => part.trim()).filter(Boolean);
 const vagueAnchor = /^(?:这个|那个|这些|那些|这里|那里|这块|这一步|这件事|这两个|两者|以上|当前|现在|接下来|这样(?:做)?|那个问题|这个问题|问题|功能|测试|文档|项目|一下|看看|\[REDACTED\])$/u;
 const namedScope = /^(?:\p{Script=Han}{1,8}\s+[A-Za-z0-9][\w.-]*|[A-Za-z][\w.-]*)$/u;
@@ -740,18 +743,41 @@ function localRecap(project: ProjectContext, conversation: ConversationContext) 
 
 const fallbackContinuation = "，先核对现状，再给出可以验证的处理结果";
 
+// Respond to the last confirmed outcome before asking for the original task again.
+function outcomePrompt(reply: string) {
+  if (/[?？]$/u.test(reply.trim())) return;
+  const last = reply.trim().split(/[。！？\n]+/u).filter(Boolean).at(-1)?.trim() ?? "";
+  if (!last || /(?:如果|假如|计划|准备|尚未|还没|并未|没有|预计|将会|[?？])/u.test(last)) return;
+  if (/(?:0|零)\s*(?:个|项|次)?失败|(?:失败|报错).*(?:已修复|已解决|已通过|已恢复|为零)/u.test(last)) return;
+  if (/(?:测试|构建|编译|导出|安装).{0,8}(?:失败|报错|未通过|没通过)/u.test(last)) {
+    return "先定位刚才失败的原因，告诉我卡在哪一步";
+  }
+  if (/(?:失败|报错|未通过|没通过|无法)/u.test(last)) return;
+  const artifact = last.match(/(?:表格|报告|文档|视频|样例|图片|文件)/u)?.[0];
+  if (artifact && /(?:已(?:经)?(?:生成|导出|完成|写好|做好)|(?:导出|生成|制作)完成)/u.test(last)) {
+    return `把刚才的${artifact}给我看看`;
+  }
+}
+
 function localPrompts(project: ProjectContext, conversation: ConversationContext, matchedThread?: ContextChunk) {
   const { changed, tasks, planNext, progress, commit } = project;
   const { draft, viewport, request, replyIsCurrent, lastReply } = conversation;
   const primaryPrompt = request && requestPrompt(request);
   if (draft) {
+    const ending = /(?:有没有|是否)$/u.test(draft) ? "遗漏的地方，按重要程度列出来"
+      : /(?:为什么)$/u.test(draft) ? "会出现这个情况，先讲原因"
+      : /(?:如何|怎么)$/u.test(draft) ? "处理这个问题，先说第一步"
+      : /(?:帮我|能否|能不能|请先|请你)$/u.test(draft) ? "梳理一下刚才的问题，指出还缺哪些信息"
+      : undefined;
+    if (ending) return { primaryPrompt, prompts: [ending] };
     const prompts = [testsRequested(draft)
       ? "，把失败用例和对应报错单独列出来"
       : fallbackContinuation];
     return { primaryPrompt, prompts };
   }
   const requestsTests = request && testsRequested(request);
-  const candidates = primaryPrompt ? [primaryPrompt] : [];
+  const outcome = replyIsCurrent && lastReply && !viewport ? outcomePrompt(lastReply) : undefined;
+  const candidates = outcome ? [outcome] : primaryPrompt ? [primaryPrompt] : [];
   if (changed && !requestsTests) candidates.push(`检查刚改的几个文件并跑测试（涉及 ${changed} 个改动文件）`);
   const nextStep = replyIsCurrent && lastReply ? replyPrompt(lastReply) : undefined;
   if (nextStep && !isRepeatedStep(primaryPrompt, nextStep)) candidates.push(nextStep);
@@ -770,7 +796,7 @@ function localPrompts(project: ProjectContext, conversation: ConversationContext
   }
   // Direct requests and reply follow-ups can stand alone. Project suggestions need a concrete scope.
   const prompts = normalizePrompts(candidates.filter(candidate => {
-    if (candidate === primaryPrompt || candidate === nextStep) return true;
+    if (candidate === outcome || candidate === primaryPrompt || candidate === nextStep) return true;
     const bracket = candidate.match(trailingAnchor);
     if (!bracket) return false;
     const anchor = stripEdges(bracket[1]);

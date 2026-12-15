@@ -1,4 +1,5 @@
-import Foundation
+import AppKit
+import SwiftUI
 import XCTest
 
 @testable import PromptTab
@@ -18,16 +19,40 @@ final class HUDSuggestionContentTests: XCTestCase {
 }
 
 final class HUDSuggestionTextTests: XCTestCase {
-    func testLongSuggestionFoldsOnlyAtAClauseBoundary() {
-        let prompt = "排查导出时中文表头出错的环节，保留原来的字段顺序与空值表示，交付复现步骤和回归结果"
-        XCTAssertEqual(HUDSuggestionText.folded(prompt) { $0.count <= 80 }, prompt)
-        XCTAssertEqual(HUDSuggestionText.folded(prompt, draftTail: "…导出") { $0.count <= 32 },
-                       "排查导出时中文表头出错的环节…")
-        XCTAssertEqual(HUDSuggestionText.folded(prompt) { $0.count <= 5 }, "…")
-        XCTAssertEqual(HUDLayout.suggestionLineLimit, 3)
+    @MainActor
+    func testLongSuggestionRemainsReadableAtBothSizes() throws {
+        _ = NSApplication.shared
+        func reader(_ view: NSView) -> SuggestionReader.Reader? {
+            if let row = view as? SuggestionReader.Reader { return row }
+            return view.subviews.compactMap(reader).first
+        }
+        let text = String(repeating: "核对这次导出的中文、空值和标点，", count: 6) + "需要保留最后一列。"
+        for width: CGFloat in [210, 620] {
+            for size: CGFloat in [14, 18] {
+                let height = size == 14 ? HUDLayout.suggestionRowHeight : HUDLayout.largeRowHeight
+                let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: width, height: height),
+                                      styleMask: .borderless, backing: .buffered, defer: false)
+                let view = NSHostingView(rootView: SuggestionReader(index: 0, prompt: text, preview: nil, size: size)
+                    .frame(width: width, height: height))
+                window.contentView = view
+                view.layoutSubtreeIfNeeded()
+                let row = try XCTUnwrap(reader(view))
+                row.layoutSubtreeIfNeeded()
+                XCTAssertEqual(row.body.string, text)
+                let font = row.body.textStorage?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont
+                XCTAssertEqual(font?.pointSize, size)
+                if width == 210 { XCTAssertGreaterThan(row.body.frame.height, height) }
+                for _ in 0..<24 { _ = SuggestionReader.page(in: view, index: 0, direction: 1) }
+                XCTAssertGreaterThanOrEqual(row.contentView.bounds.maxY + 2, row.body.frame.height)
+                for _ in 0..<24 { _ = SuggestionReader.page(in: view, index: 0, direction: -1) }
+                XCTAssertEqual(row.contentView.bounds.minY, 0)
+            }
+        }
     }
 
     func testContinuationShowsDraftTailAndKeepsInsertionSeparate() throws {
+        XCTAssertEqual(HUDSuggestionText.Continuation(draft: "帮我检查是否")?.displayedSuffix("有遗漏"), "有遗漏")
+        XCTAssertEqual(HUDSuggestionText.Continuation(draft: "你能不能")?.displayedSuffix("讲清楚"), "讲清楚")
         let draft = "请先说明背景\n重点核对表格导出流程"
         let suffix = "补一条覆盖中文与空值的测试"
         let preview = try XCTUnwrap(HUDSuggestionText.Continuation(draft: draft))

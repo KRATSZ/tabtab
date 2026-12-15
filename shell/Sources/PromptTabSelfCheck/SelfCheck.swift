@@ -1,9 +1,72 @@
 import Darwin
+import PromptTab
 
 @main
 enum PromptTabSelfCheck {
     @MainActor
     static func main() {
+        run("AdvisorTests.testSessionCardDisplay") { checkTrue(AdvisorRegression.sessionCardDisplay()) }
+        run("AdvisorTests.testSessionCardIsolation") { checkTrue(AdvisorRegression.sessionCardIsolation()) }
+        run("AdvisorTests.testMatchedThreadAtoBtoARestoresOnlyA",
+            AdvisorChecks().testMatchedThreadAtoBtoARestoresOnlyA)
+        run("AdvisorTests.testSameNameDifferentThreadDoesNotRestore",
+            AdvisorChecks().testSameNameDifferentThreadDoesNotRestore)
+        run("AdvisorTests.testUnmatchedThreadCanContinueInWindowButNeverAcrossReopen",
+            AdvisorChecks().testUnmatchedThreadCanContinueInWindowButNeverAcrossReopen)
+        run("AdvisorTests.testPurePunctuationCannotBeSuggested",
+            AdvisorChecks().testPurePunctuationCannotBeSuggested)
+        run("AdvisorTests.testSuggestionSafetySeparatesCopyFromFill",
+            AdvisorChecks().testSuggestionSafetySeparatesCopyFromFill)
+        run("AdvisorTests.testPreparingAnotherThreadInvalidatesOldTurn",
+            AdvisorChecks().testPreparingAnotherThreadInvalidatesOldTurn)
+        run("AdvisorTests.testSameNameRoundTripRestoresByThreadId",
+            AdvisorChecks().testSameNameRoundTripRestoresByThreadId)
+        run("AdvisorTests.testSuspendedJudgmentRestoresReplyWithoutOldSummary",
+            AdvisorChecks().testSuspendedJudgmentRestoresReplyWithoutOldSummary)
+        run("AdvisorTests.testCloudJudgmentRestoresOneDecision",
+            AdvisorChecks().testCloudJudgmentRestoresOneDecision)
+        run("AdvisorTests.testChangedEvidenceDoesNotRestoreStaleReply",
+            AdvisorChecks().testChangedEvidenceDoesNotRestoreStaleReply)
+        run("AdvisorTests.testStaleExchangesStayOutOfNewHistory",
+            AdvisorChecks().testStaleExchangesStayOutOfNewHistory)
+        run("AdvisorTests.testCurrentQuestionWinsOverCachedJudgment",
+            AdvisorChecks().testCurrentQuestionWinsOverCachedJudgment)
+        run("AdvisorTests.testAdvisorRequestCarriesDraftFlagOnly",
+            AdvisorChecks().testAdvisorRequestCarriesDraftFlagOnly)
+        run("AdvisorTests.testAdvisorRequestPortfolioIsExplicit",
+            AdvisorChecks().testAdvisorRequestPortfolioIsExplicit)
+        run("AdvisorTests.testManualSwitchRestoresAfterProjectBrief",
+            AdvisorChecks().testManualSwitchRestoresAfterProjectBrief)
+        run("AdvisorTests.testStaleFillOffersAreRejected",
+            AdvisorChecks().testStaleFillOffersAreRejected)
+        run("AdvisorTests.testFillCoordinatorGuardsStartAndText",
+            AdvisorChecks().testFillCoordinatorGuardsStartAndText)
+        run("AdvisorTests.testFillCoordinatorGuardsReadback",
+            AdvisorChecks().testFillCoordinatorGuardsReadback)
+        run("AdvisorTests.testCodexUnmatchedIsCopyOnly",
+            AdvisorChecks().testCodexUnmatchedIsCopyOnly)
+        run("AdvisorTests.testSummaryHidesGenericReasonButKeepsConcreteHold",
+            AdvisorChecks().testSummaryHidesGenericReasonButKeepsConcreteHold)
+        run("AdvisorTests.testThreadFingerprintGuardsRestoration",
+            AdvisorChecks().testThreadFingerprintGuardsRestoration)
+        run("AdvisorTests.testAdvisorReportDecodesThreadFingerprint",
+            AdvisorChecks().testAdvisorReportDecodesThreadFingerprint)
+        run("AdvisorTests.testAdvisorReportDecodesPortfolioFingerprint",
+            AdvisorChecks().testAdvisorReportDecodesPortfolioFingerprint)
+        run("AdvisorTests.testSameThreadIdAcrossHostsDoesNotRestore",
+            AdvisorChecks().testSameThreadIdAcrossHostsDoesNotRestore)
+        run("AdvisorTests.testDeepSeekFingerprintGuardsRestoration",
+            AdvisorChecks().testDeepSeekFingerprintGuardsRestoration)
+        run("AdvisorTests.testChangedPortfolioFingerprintDropsOldJudgmentAndHistory",
+            AdvisorChecks().testChangedPortfolioFingerprintDropsOldJudgmentAndHistory)
+        run("AdvisorTests.testSamePortfolioFingerprintReusesJudgment",
+            AdvisorChecks().testSamePortfolioFingerprintReusesJudgment)
+        run("AdvisorTests.testPortfolioHistoryStaysLocalWhenDisabled",
+            AdvisorChecks().testPortfolioHistoryStaysLocalWhenDisabled)
+        run("AdvisorTests.testPortfolioAnswerWithoutBasisDoesNotRestoreWhenDisabled",
+            AdvisorChecks().testPortfolioAnswerWithoutBasisDoesNotRestoreWhenDisabled)
+        run("AdvisorTests.testQuickAcceptPastesSuggestionOnce",
+            AdvisorChecks().testQuickAcceptPastesSuggestionOnce)
         run(
             "ClipboardTests.testRestoresAllItemsAndTypesAfterPaste",
             ClipboardChecks().testRestoresAllItemsAndTypesAfterPaste)
@@ -145,14 +208,29 @@ enum PromptTabSelfCheck {
             "DesktopWorkspacesTests.testCodexResolvesMultipleSessionsInTheSameRepository",
             ActiveTargetSessionChecks().testCodexResolvesMultipleSessionsInTheSameRepository)
         run(
-            "DesktopWorkspacesTests.testCodexUnknownSessionFallsBackToLatestWorkspace",
-            ActiveTargetSessionChecks().testCodexUnknownSessionFallsBackToLatestWorkspace)
+            "DesktopWorkspacesTests.testCodexUnknownSessionFailsClosedInsteadOfUsingLatestWorkspace",
+            ActiveTargetSessionChecks().testCodexUnknownSessionFailsClosedInsteadOfUsingLatestWorkspace)
         run(
             "DesktopWorkspacesTests.testCodexHUDProjectLabelDoesNotRepeatRepositoryName",
             ActiveTargetSessionChecks().testCodexHUDProjectLabelDoesNotRepeatRepositoryName)
         run(
             "DesktopWorkspacesTests.testCodexTitleChangeRefreshesCacheWithoutWaitingForBackgroundPoll",
             ActiveTargetSessionChecks().testCodexTitleChangeRefreshesCacheWithoutWaitingForBackgroundPoll)
+        run(
+            "DesktopWorkspacesTests.testCodexSameTitleRefreshesWhenTheSessionIndexMovesToAnotherProject",
+            ActiveTargetSessionChecks().testCodexSameTitleRefreshesWhenTheSessionIndexMovesToAnotherProject)
+        run(
+            "DesktopWorkspacesTests.testExplicitPlainDirectoryDoesNotRequireGit",
+            ActiveTargetSessionChecks().testExplicitPlainDirectoryDoesNotRequireGit)
+        run(
+            "DesktopWorkspacesTests.testCodexConfiguredFolderCannotOverrideAmbiguousSessionTitle",
+            ActiveTargetSessionChecks().testCodexConfiguredFolderCannotOverrideAmbiguousSessionTitle)
+        run(
+            "DesktopWorkspacesTests.testCodexDuplicateSessionTitleInOneProjectFailsClosed",
+            ActiveTargetSessionChecks().testCodexDuplicateSessionTitleInOneProjectFailsClosed)
+        run(
+            "AdvisorTests.testAdvisorSessionDropsUnlocatedConversationHints",
+            ActiveTargetSessionChecks().testAdvisorSessionDropsUnlocatedConversationHints)
         run("DesktopWorkspacesTests.testHarnessMapsSessionTitlesToDirectoriesWithoutGit",
             HarnessWorkspaceChecks().testHarnessMapsSessionTitlesToDirectoriesWithoutGit)
         run("DesktopWorkspacesTests.testHarnessKeepsTwoTitlesInOneWorkspaceOnTheSameRepository",
@@ -260,6 +338,8 @@ enum PromptTabSelfCheck {
             HUDShortcutChecks().testOptionArrowsCycleVisibleSuggestions)
         run("HUDShortcutChecks.testOptionTabPrefersHighlightedSuggestion",
             HUDShortcutChecks().testOptionTabPrefersHighlightedSuggestion)
+        run("HUDShortcutChecks.testQuickAcceptRespectsInputMethodsAndOwnsOnlyItsPhysicalRepeat",
+            HUDShortcutChecks().testQuickAcceptRespectsInputMethodsAndOwnsOnlyItsPhysicalRepeat)
         run("HUDShortcutChecks.testInputMethodShortcutsAndSecureTarget",
             HUDShortcutChecks().testInputMethodShortcutsAndSecureTarget)
         run("HUDShortcutChecks.testEmptyHUDOwnsOnlyTheCurrentTargetsOptionChords",
@@ -325,6 +405,7 @@ enum PromptTabSelfCheck {
             SettingsKeychainChecks().testStoppingDropsPendingCredentialWorkWithoutWaiting)
         run("SettingsKeychainTests.testKeychainStatusCopyExistsInAllThreeLanguages",
             SettingsKeychainChecks().testKeychainStatusCopyExistsInAllThreeLanguages)
+        run("MainlineTests.testFixedRouteKeepsParallelBranchesAndOriginal", MainlineChecks().testFixedRouteKeepsParallelBranchesAndOriginal)
         run("MainlineTests.testMissingMalformedAndAmbiguousChainsKeepTheBrief", MainlineChecks().testMissingMalformedAndAmbiguousChainsKeepTheBrief)
         run("MainlineTests.testInvalidItemsAreSkippedAndOversizedChainsKeepCurrent", MainlineChecks().testInvalidItemsAreSkippedAndOversizedChainsKeepCurrent)
         run("MainlineTests.testWindowShowsOnlyTheNeighborsThatExist", MainlineChecks().testWindowShowsOnlyTheNeighborsThatExist)

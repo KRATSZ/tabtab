@@ -5,6 +5,7 @@ struct GuideView: View {
     @State private var step: Int
     @State private var configureService = false
     @State private var demoSelection: Int?
+    @Environment(\.colorScheme) private var colorScheme
     let finish: (Bool) -> Void
     var text: AppText { model.text }
 
@@ -17,7 +18,8 @@ struct GuideView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Label("Prompt Tab", systemImage: "text.bubble.fill").font(.headline).foregroundStyle(Color.accentColor)
+                Label("Prompt Tab", systemImage: "text.bubble.fill")
+                    .font(.headline).foregroundStyle(PromptTabColors.accent(for: colorScheme))
                 Spacer()
                 Text(text.format("Step %@ of 3", String(step + 1))).font(.callout).foregroundStyle(.secondary)
             }

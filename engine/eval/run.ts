@@ -36,7 +36,7 @@ export type EvalResult = {
   timestamp: string; baseline: string; generationModel: string; judgeModel: string; repeats: number;
   cases: EvalCase[]; runs: ScoredRun[];
   round?: number; change?: string; draftMode?: "continue";
-  phase?: "P0" | "final" | "continuation-fix" | "long-suggestions"; elapsedMs?: number;
+  phase?: "P0" | "final" | "continuation-fix" | "long-suggestions" | "composer"; elapsedMs?: number;
   example?: { caseId: string; repeat: number; userMessage: string };
 };
 type CloudRunner = {
@@ -172,7 +172,7 @@ async function main() {
   if (!key) throw new Error("缺少 API_KEY 环境变量");
   const cases = await Bun.file(join(import.meta.dir, "cases.json")).json() as EvalCase[];
   const requestedPhase = process.env.EVAL_PHASE;
-  if (requestedPhase === "long-suggestions") {
+  if (requestedPhase === "long-suggestions" || requestedPhase === "composer") {
     // Same source conversations and gold replies. Replay non-implementation tasks in the chat composer.
     const chatTasks = new Set(["03", "18", "21", "23", "24", "25", "26"]);
     for (const item of cases) item.surface = chatTasks.has(item.id) ? "chat" : "coding";
@@ -194,7 +194,7 @@ async function main() {
   const round = Number(process.env.EVAL_ROUND ?? 1);
   if (![1, 2, 3].includes(round)) throw new Error("EVAL_ROUND 必须为 1、2 或 3");
   const change = process.env.EVAL_CHANGE ?? "按当前引擎及提示词评估";
-  const phase = requestedPhase === "P0" || requestedPhase === "final" || requestedPhase === "long-suggestions"
+  const phase = requestedPhase === "P0" || requestedPhase === "final" || requestedPhase === "long-suggestions" || requestedPhase === "composer"
     ? requestedPhase : "continuation-fix";
   const result: EvalResult = { timestamp, baseline, generationModel, judgeModel, repeats, cases, runs: [], round, change: redact(change), draftMode: "continue", phase };
   const base = "/tmp/prompttab-baseline";

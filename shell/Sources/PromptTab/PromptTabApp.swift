@@ -34,6 +34,151 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var engine: EngineClient
     private let settings: SettingsModel?
     private let windows: SettingsWindows?
+    private var advisor: AdvisorWindow?
+
+    @objc private func showAdvisor() {
+        if let target = detector.current(), DesktopDraft.isTarget(target) {
+            summonHUD()
+        } else {
+            // A missing or non-chat target is not permission to reopen the
+            // most recent project.  Open only the explicit project picker so
+            // the user can choose a project without inheriting another chat.
+            openAdvisor(for: nil, autoSelectProject: false,
+                        notice: "我还没认出当前对话。请选择项目，或再试一次。")
+        }
+    }
+
+    private func openAdvisor(for target: ActiveTarget?, autoSelectProject: Bool = true, notice: String = "") {
+        if advisor == nil { advisor = AdvisorWindow(settings: settings) }
+        guard let advisor else { return }
+        hud.hide(immediately: true)
+        summonWatchdogWork.cancel()
+        advisor.state.onFill = { [weak self, weak advisor] selection in
+            guard let self, let advisor, let offer = advisor.captureOffer(selection) else { return }
+            self.acceptAdvisor(offer, advisor: advisor)
+        }
+        advisor.state.onDismiss = { [weak self] in self?.closeAdvisor() }
+        advisor.state.onContextCheck = target == nil ? nil : { [weak self, weak advisor] in
+            guard let self, let advisor else { return false }
+            return self.validateAdvisorContext(advisor)
+        }
+        // Without a live target there is no trustworthy conversation identity.
+        // The caller may show an explicit project picker, but never attach a
+        // temporary discussion to a guessed recent project.
+        let session = AdvisorSession.forTarget(target)
+        advisor.show(engine: engine, session: session, target: target,
+                     autoSelectProject: autoSelectProject, notice: notice)
+    }
+
+    /// Read the target app directly while the advisor owns the keyboard. The
+    /// frontmost app may be Prompt Tab during a brief focus change, so using
+    /// only `detector.current()` here would mistake that loss of focus for a
+    /// conversation switch. A missing live identity is unsafe for sending.
+    private func validateAdvisorContext(_ advisor: AdvisorWindow) -> Bool {
+        guard let expected = advisor.destination,
+              let app = NSRunningApplication(processIdentifier: expected.pid),
+              let current = detector.current(in: app) else {
+            advisor.state.invalidateContext(message: "还没确认当前对话，稍后再试。",
+                                             stopRequest: !advisor.state.saving)
+            return false
+        }
+        guard current.sameSwitch(as: expected) else {
+            let wasVisible = advisor.visible
+            updateTarget(current, reason: .focusNotification)
+            if wasVisible && !advisor.visible {
+                summonNotice.show("当前对话已切换，请重新唤出参谋。", near: current.frame)
+            }
+            advisor.state.invalidateContext(stopRequest: !advisor.state.saving)
+            return false
+        }
+        advisor.state.markContextVerified()
+        return true
+    }
+
+    private func closeAdvisor() {
+        guard let advisor, advisor.visible else { return }
+        if advisor.attached { dismissedTarget = target }
+        hudRevealed = false
+        advisor.hide()
+    }
+
+    // Mouse and keyboard use the same immutable offer and original Codex destination.
+    private func acceptAdvisor(_ captured: AdvisorWindow.FillOffer? = nil, advisor expectedAdvisor: AdvisorWindow? = nil) {
+        guard let advisor, (expectedAdvisor == nil || advisor === expectedAdvisor),
+              let offer = captured ?? advisor.captureOffer() else { return }
+        let state = advisor.state
+        let target = offer.target
+        let before = offer.baseline
+        let valid = { [weak self] in
+            guard let self, !self.paused, !self.terminating, self.permissionStatus.allGranted,
+                  let fresh = self.detector.current(), fresh.acceptsPaste, !fresh.secureInput,
+                  fresh.sameDestination(as: target), let current = DraftSnapshot(target: fresh) else { return false }
+            return current.selection == before.selection && current.matchesText(before.text)
+        }
+        let attempt = AdvisorFillCoordinator()
+        let value = attempt.insertionText(
+            suggestion: offer.suggestion,
+            appendingDecision: offer.appendingDecision,
+            baselineText: before.text)
+        var insertionToken: UUID?
+        _ = attempt.start(
+            isCurrent: advisor.isCurrent(offer),
+            isInserting: state.inserting,
+            cursorAtEnd: before.selection == before.endCaret,
+            validate: valid,
+            activate: {
+                insertionToken = advisor.beginInsertion()
+                state.insertionIssue = ""
+            },
+            value: value,
+            insert: { [weak self] value, validate in
+                guard let self else { return false }
+                return self.injector.insert(value, into: target.pid, validate: validate)
+            },
+            schedule: { callback in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) {
+                    Task { @MainActor in callback() }
+                }
+            },
+            observe: { [weak self, weak advisor] in
+                guard let self, let advisor,
+                      advisor.state.inserting,
+                      let token = insertionToken,
+                      advisor.insertionIsCurrent(token),
+                      advisor.destination?.sameDestination(as: target) == true
+                else { return .stale }
+                guard let fresh = self.detector.current(),
+                      fresh.sameDestination(as: target),
+                      let after = DraftSnapshot(target: fresh)
+                else { return .pending }
+                return after.matchesText(before.text + value) ? .matched : .pending
+            },
+            setInserting: { state.inserting = $0 },
+            confirm: { [weak self, weak advisor] in
+                guard let self, let advisor, self.advisor === advisor else { return }
+                self.closeAdvisor()
+                self.input.reset()
+                self.draft.capture(before.text + value)
+                self.context.requestFreshDraft(before.text + value)
+            },
+            fail: { state.insertionIssue = $0 })
+    }
+
+    private func updateAdvisor(_ advisor: AdvisorWindow, for target: ActiveTarget) {
+        let prefix = advisor.baseline?.text ?? ""
+        let application = context.suggestionApplication
+        var options: [String] = []
+        if application.generatedFrom == prefix || (prefix.isEmpty && application.generatedFrom == nil) {
+            let suggestions = context.presenting(draft: prefix)?.nextPrompts ?? []
+            if application.mode != .replace {
+                options = advisor.state.hasPrefix ? DesktopDraft.adjust(suggestions, for: prefix) : suggestions
+            }
+        }
+        if advisor.state.hasPrefix, let suffix = input.continuation(for: target), !suffix.isEmpty,
+           draft.latest == prefix { options.insert(suffix, at: 0) }
+        advisor.update(target, options: options)
+    }
+
     private let retirements = DispatchGroup()
     private var engineGeneration = 0
     private let engineReload = DeferredAction()
@@ -167,10 +312,21 @@ final class AppController: NSObject, NSApplicationDelegate {
             return self.hud.isVisible && fresh.sameDestination(as: target)
         }
         input.selectedSuggestionIndex = { [weak self] in self?.hud.selectedSuggestionIndex }
+        input.pageSuggestion = { [weak self] in self?.hud.pageSuggestion(by: $0) ?? false }
         input.moveSuggestionSelection = { [weak self] step in self?.hud.moveSelection(by: step) ?? false }
         input.applySuggestion = { [weak self] index in self?.applySuggestion(index) ?? false }
         input.dismissHUD = { [weak self] in self?.dismissHUD() ?? false }
-        input.hudContainsPointer = { [weak self] point in self?.hud.containsPointer(point) ?? false }
+        input.hudContainsPointer = { [weak self] point in
+            self?.advisor?.contains(point) == true || self?.hud.containsPointer(point) == true
+        }
+        input.quickAccept = { [weak self] in
+            guard let self, let advisor = self.advisor, let offer = advisor.captureOffer() else { return false }
+            DispatchQueue.main.async { [weak self, weak advisor] in
+                guard let self, let advisor else { return }
+                self.acceptAdvisor(offer, advisor: advisor)
+            }
+            return true
+        }
     }
 
     private func bindSettings() {
@@ -193,9 +349,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             guard let self, !self.reloading else { completion(.failure(RPCProblem.unavailable)); return }
             self.engine.request("mainline.get", repo: path, as: MainlineResult.self, completion: completion)
         }
-        settings?.setMainline = { [weak self] path, steps, completion in
+        settings?.setMainline = { [weak self] path, steps, map, completion in
             guard let self, !self.reloading else { completion(.failure(RPCProblem.unavailable)); return }
-            self.engine.request("mainline.set", params: .init(repoPath: path, steps: steps),
+            self.engine.request("mainline.set", params: .init(repoPath: path, steps: steps, map: map),
                                 as: MainlineSaveResult.self, completion: completion)
         }
         settings?.requestPhrases = { [weak self] request, completion in
@@ -365,7 +521,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private enum UpdateReason { case periodic, focusNotification, activation, summon, summonRetry }
 
     private var overlayCanPreserveForeground: Bool {
-        (hud.isVisible || summonNotice.isVisible) && NSApp.keyWindow?.canBecomeKey != true
+        (advisor?.attached == true || hud.isVisible || summonNotice.isVisible) && NSApp.keyWindow?.canBecomeKey != true
     }
 
     private func foregroundApplication(_ frontmost: NSRunningApplication?, summoning: Bool = false) -> NSRunningApplication? {
@@ -386,11 +542,21 @@ final class AppController: NSObject, NSApplicationDelegate {
         let enabled = !paused && permissionStatus.allGranted && !reloading
         if !enabled {
             hudRevealed = false
+            advisor?.hide()
             lastElectronCheck = -.infinity
         }
         input.setListening(enabled)
         updateStatusItem()
         let frontmost = NSWorkspace.shared.frontmostApplication
+        if let advisor, advisor.interacting, enabled, !IsSecureEventInputEnabled(),
+           frontmost?.processIdentifier == advisor.destination?.pid || frontmost?.processIdentifier == getpid() {
+            // Keep protecting the active composer from a transient focus loss,
+            // but still verify the target app's own focused window. Without
+            // this check an in-progress chat could remain bound to an older
+            // same-project thread indefinitely.
+            _ = validateAdvisorContext(advisor)
+            return
+        }
         let foreground = foregroundApplication(frontmost, summoning: reason == .summon || summonRetry != nil)
         let overlayFocused = frontmost?.processIdentifier == getpid() && foreground?.processIdentifier != getpid()
             && overlayCanPreserveForeground
@@ -506,6 +672,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 || current.map { !$0.sameSwitch(as: dismissedTarget) } == true) {
             self.dismissedTarget = nil
         }
+        if advisor?.attached == true && (destinationChanged || sessionChanged) { advisor?.hide() }
         if presentation.hideForSwitch { hideHUD(immediately: true) }
         if sessionChanged {
             context.switchTarget(hasTarget: current != nil)
@@ -535,7 +702,11 @@ final class AppController: NSObject, NSApplicationDelegate {
                 showSummonFailure(failure, foreground: foregroundApplication(NSWorkspace.shared.frontmostApplication, summoning: true))
             } else if let current {
                 summonNotice.hide()
-                startSummonWatchdog(near: current.frame)
+                if DesktopDraft.isTarget(current) {
+                    openAdvisor(for: current)
+                } else {
+                    startSummonWatchdog(near: current.frame)
+                }
             }
         }
         render()
@@ -659,6 +830,12 @@ final class AppController: NSObject, NSApplicationDelegate {
             switch response {
             case .success(let status):
                 self.context.markWatched(expected, refreshed: force)
+                self.engine.request("mainline.get", repo: params.repoPath, as: MainlineResult.self) { [weak self] result in
+                    guard let self, self.engineGeneration == generation, self.isCurrent(expected),
+                          case .success(let value) = result else { return }
+                    self.settings?.rememberRoute(value, for: params.repoPath)
+                    self.render()
+                }
                 self.updateCloudStatus(status)
                 if self.context.forceRequested {
                     self.context.finishFetch()
@@ -764,6 +941,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             hideHUD()
             return
         }
+        if let advisor, advisor.visible {
+            if advisor.attached { updateAdvisor(advisor, for: target) }
+            return
+        }
         let library = input.libraryList(for: target)
         guard triggerMode == .automatic || hudRevealed || library != nil || undoOffer != nil else {
             outcome = "manual HUD not revealed"
@@ -779,8 +960,9 @@ final class AppController: NSObject, NSApplicationDelegate {
             : verification.map { HUDChoices(title: $0.question, options: $0.options,
                 accessibilityTitle: text(IntentCopy.verify) + ". " + $0.question) }
         outcome = "show requested"
+        let presented = context.presenting(draft: draft.latest)
         hud.show(
-            context.presenting(draft: draft.latest), continuation: input.continuation(for: target), library: library, on: target.frame,
+            presented, continuation: input.continuation(for: target), library: library, on: target.frame,
             anchor: target.inputFrame, pasteEnabled: target.acceptsPaste,
             mode: input.mode, project: target.projectLabel(text),
             loading: context.loading && !engineFailed, numberShortcuts: input.numberShortcuts,
@@ -790,7 +972,8 @@ final class AppController: NSObject, NSApplicationDelegate {
             draftPreview: context.applyMode == .continue
                 ? draft.latest.flatMap { HUDSuggestionText.Continuation(draft: $0) } : nil,
             updating: (draft.isTyping || context.updating) && !engineFailed, choices: choices,
-            application: context.suggestionApplication)
+            application: context.suggestionApplication,
+            route: settings?.route(for: target.repo)?.located(using: presented, draft: draft.latest))
         if hud.isVisible && library == nil && target.acceptsPaste && (!canWarmUp || draft.latest != nil)
             && warmup.presented(cards: offersWarmup && hud.hasChoices) {
             UserDefaults.standard.set(true, forKey: Self.warmupPreference)
@@ -864,6 +1047,11 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func dismissHUD() -> Bool {
+        if let advisor, advisor.visible {
+            guard !advisor.interacting else { return false }
+            closeAdvisor()
+            return true
+        }
         guard hud.isVisible, let target else { return false }
         cancelSuggestionAppend()
         let feedback = suggestionFeedback.dismiss(at: ProcessInfo.processInfo.systemUptime)
@@ -893,7 +1081,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         guard let before = DraftSnapshot(target: fresh) else { return false }
         let application = hud.application(at: index) ?? context.suggestionApplication
-        if application.mode == .replace || (application.mode == .continue
+        let staleAppend = application.mode == .append && application.generatedFrom.map {
+            DesktopDraft.hasSignificantChange(from: $0, to: DesktopDraft.boundedText(before.text))
+        } == true
+        if staleAppend || application.mode == .replace || (application.mode == .continue
             && !application.canApplyContinuation(to: DesktopDraft.boundedText(before.text), sampledDraft: draft.latest)) {
             refreshDraftAfterDisplay()
             return true
@@ -1161,6 +1352,7 @@ final class AppController: NSObject, NSApplicationDelegate {
                 let config = ShellConfig.load(from: settings.store.file)
                 self.engine = EngineClient(config: config, support: settings.store.file.deletingLastPathComponent(),
                     environment: settings.engineEnvironment, managed: true)
+                self.advisor?.replaceEngine(self.engine)
                 self.reloading = false
                 self.context.nextFetch = .distantPast
                 self.update()
@@ -1258,6 +1450,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         let main = NSMenu()
         let root = NSMenuItem(title: "Prompt Tab", action: nil, keyEquivalent: "")
         let app = NSMenu(title: "Prompt Tab")
+        let consult = NSMenuItem(title: "✦  项目参谋…", action: #selector(showAdvisor), keyEquivalent: "j")
+        consult.keyEquivalentModifierMask = [.command, .shift]
+        consult.target = self
+        app.addItem(consult)
+        app.addItem(.separator())
         let preferences = NSMenuItem(title: text("Settings…"), action: #selector(showSettings), keyEquivalent: ",")
         preferences.target = self
         app.addItem(preferences)
@@ -1337,6 +1534,8 @@ extension AppController: NSMenuDelegate {
             item.isEnabled = action != nil
             menu.addItem(item)
         }
+        add("✦  项目参谋…", action: #selector(showAdvisor))
+        menu.addItem(.separator())
         let status = permissionStatus
         let copy = statusCopy
         let configurationMessages = copy.configurationMessages

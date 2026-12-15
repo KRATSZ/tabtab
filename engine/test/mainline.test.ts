@@ -113,6 +113,19 @@ test("mainline RPC gets and sets without a cloud key or any project file I/O", a
       for (const steps of [undefined, "无效", [12], ["　 "], ["𠀀".repeat(25)], Array(13).fill("超项")]) {
         expect(rpc("mainline.set", { repoPath: repo, steps }).error.code).toBe(-32602);
       }
+      const steps = ["规划", "虚拟实验室 ↔ 真实实验室", "验证"];
+      const map = { original: "  项目\n   ├──虚拟实验室   ↔   真实实验室\n", pinned: steps[1] };
+      expect(rpc("mainline.set", { repoPath: repo, steps, map }).result.ok).toBe(true);
+      const reopened = new MainlineStore(path);
+      reopened.appendDone(repo, ["旧阶段"], "history");
+      expect(reopened.get(repo)).toEqual({ repoPath: repo, steps, source: "manual", map });
+      expect(reopened.get(repo + "/other").map).toBeUndefined();
+      for (const bad of [{ original: 5 }, { original: "x".repeat(16385) }, { ...map, pinned: "旧阶段" }]) {
+        expect(rpc("mainline.set", { repoPath: repo, steps, map: bad }).error.code).toBe(-32602);
+        expect(reopened.get(repo).map).toEqual(map);
+      }
+      expect(rpc("mainline.set", { repoPath: repo, steps, map: { original: map.original } }).result.ok).toBe(true);
+      expect(reopened.get(repo).map).toEqual({ original: map.original });
       expect(await readdir(repo)).toEqual(["sentinel.txt"]);
       expect(await readFile(marker, "utf8")).toBe("本项目保持原样");
     } finally { compute.close(); }

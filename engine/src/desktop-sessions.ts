@@ -2,10 +2,10 @@ import { Database } from "bun:sqlite";
 import { lstat, opendir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { constants as zstd, zstdDecompress } from "node:zlib";
+import { constants as zstd, createZstdDecompress, zstdDecompress } from "node:zlib";
 import {
-  activeAppId, assistantTail, containsTitle, isEnv, mayReadSession, messageLine, object, parseObject, readBytes,
-  recentDialogue, repoMatcher, sessionDirectory,
+  activeAppId, advisorAssistantExcerpt, assistantTail, containsTitle, isEnv, mayReadSession, messageLine, object, parseObject, readBytes,
+  recentDialogue, repoMatcher, sessionDirectory, transcriptFingerprint,
   sessionKeySuffix, titleHints, withOpeningGoal, withRegularFile, type ContextAdapter, type ContextChunk, type SessionContext,
 } from "./adapters";
 import { SecretScrubber } from "./scrubber";
@@ -16,6 +16,10 @@ const metadataLimit = 256 * KiB;
 const sessionLimit = 32;
 const maxEntries = 4096;
 const deadlineMs = 600;
+const dshStreamInputLimit = 8 * MiB;
+const dshStreamOutputLimit = 32 * MiB;
+const dshStreamChunk = 64 * KiB;
+const dshStreamLineLimit = 1 * MiB;
 
 async function withinBudget<T>(fallback: T, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
   const controller = new AbortController();
@@ -281,10 +285,188 @@ const dshFile = "session.v4.jsonl.zstd";
 const dshId = /^session-[a-z0-9-]{1,100}$/i;
 const dshUUID = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
+function explicitDshId(session?: SessionContext) {
+  const key = sessionKeySuffix(session)?.trim() ?? "";
+  return dshId.test(key) || dshUUID.test(key) ? key : undefined;
+}
+
 function decompress(buffer: Buffer) {
   return new Promise<Buffer | undefined>(resolve => {
     zstdDecompress(buffer, { maxOutputLength: 8 * MiB, params: { [zstd.ZSTD_d_windowLogMax]: 23 } },
       (error, result) => resolve(error ? undefined : result));
+  });
+}
+
+type DshStreamMessage = { role: "user" | "assistant"; content: unknown; line: string };
+type DshStreamSnapshot = {
+  header: Record<string, unknown>;
+  cwd?: string;
+  scopeCwd?: string;
+  recent: string[];
+  opening?: string;
+  userTurns: string[];
+  replyHistory: string[];
+  lastAssistant?: string;
+  advisorLastAssistant: string;
+};
+
+/**
+ * Read a large Harness frame without materialising its decompressed transcript.
+ * The decoder may consume up to the bounded input/output limits, while the
+ * parser keeps only the identity boundary, scope/seed state and a short message
+ * ring. This is deliberately a fallback for compressed files above readFile's
+ * ordinary 2MiB bound; normal sessions keep the simpler whole-frame path.
+ */
+async function readDshStream(
+  home: string, path: string, expectedId: string, matches: ReturnType<typeof repoMatcher>, signal: AbortSignal,
+  scrubber: SecretScrubber, count: number, strict: boolean, hasDraft: boolean,
+): Promise<DshStreamSnapshot | undefined> {
+  if (signal.aborted || !await localPath(home, path).catch(() => false)) return;
+  return withRegularFile(path, async (handle, before) => {
+    if (signal.aborted || before.size <= 2 * MiB || before.size > dshStreamInputLimit) return;
+    const decoder = createZstdDecompress({ params: { [zstd.ZSTD_d_windowLogMax]: 23 } });
+    const decoderText = new TextDecoder();
+    const ring: DshStreamMessage[] = [];
+    const userTurns: string[] = [];
+    let pending = "";
+    let skipOversizedLine = false;
+    let outputBytes = 0;
+    let tooLarge = false;
+    let first = true;
+    let valid = true;
+    let header: Record<string, unknown> = {};
+    let cwd: string | undefined;
+    let inRepo = false;
+    let seeded = false;
+    let seedEnded = false;
+    let changes = 0;
+    let opening: string | undefined;
+    let lastAssistant: string | undefined;
+    let latestRole: "user" | "assistant" | undefined;
+    let currentTurnHasUser = false;
+    let advisorContent: unknown;
+
+    const processLine = async (line: string) => {
+      if (first) {
+        first = false;
+        header = json(line);
+        if (header.type !== "session" || header.version !== 4 || header.id !== expectedId
+          || (header.delegationDepth !== undefined && header.delegationDepth !== 0)
+          || header.parentSession !== undefined) { valid = false; return; }
+        seeded = header.isSeeded === true;
+        cwd = sessionDirectory(header.cwd);
+        inRepo = await matches(cwd);
+        return;
+      }
+      const row = json(line);
+      const data = object(row.data);
+      if (row.type === "working-directory/change") {
+        if (++changes > 128) { valid = false; return; }
+        cwd = sessionDirectory(data.cwd);
+        inRepo = await matches(cwd);
+        return;
+      }
+      if (seeded && row.type === "session/end-seed" && data.inherited === true) {
+        seedEnded = true;
+        return;
+      }
+      if (!inRepo || seeded && !seedEnded) return;
+      let role: "user" | "assistant" | undefined;
+      let content: unknown;
+      if (row.type === "user/message" && data.role === "user") {
+        role = "user";
+        content = contents(data.content).filter(value => object(value).type === "text");
+      } else if (row.type === "assistant/message") {
+        const message = object(data.message);
+        if (message.role === "assistant") {
+          role = "assistant";
+          content = contents(message.content).filter(value => object(value).type === "text");
+        }
+      }
+      if (!role) return;
+      const lineText = messageLine(scrubber, role, content);
+      if (!lineText) return;
+      const message = { role, content, line: lineText } as DshStreamMessage;
+      ring.push(message);
+      if (ring.length > 32) ring.shift();
+      if (role === "user") {
+        if (!opening) opening = lineText;
+        userTurns.push(lineText.slice("user: ".length));
+        if (userTurns.length > 24) userTurns.shift();
+        currentTurnHasUser = true;
+        latestRole = "user";
+      } else {
+        lastAssistant = assistantTail(content, scrubber);
+        if (currentTurnHasUser) advisorContent = content;
+        latestRole = "assistant";
+      }
+    };
+
+    const processChunk = async (chunk: Buffer) => {
+      outputBytes += chunk.length;
+      if (outputBytes > dshStreamOutputLimit) {
+        tooLarge = true;
+        decoder.destroy();
+        return;
+      }
+      pending += decoderText.decode(chunk, { stream: true });
+      while (true) {
+        const newline = pending.indexOf("\n");
+        if (newline < 0) break;
+        const line = pending.slice(0, newline).replace(/\r$/u, "");
+        pending = pending.slice(newline + 1);
+        if (skipOversizedLine) { skipOversizedLine = false; continue; }
+        if (line.length > dshStreamLineLimit) continue;
+        await processLine(line);
+      }
+      if (pending.length > dshStreamLineLimit) {
+        pending = "";
+        skipOversizedLine = true;
+      }
+    };
+
+    let decodeError: unknown;
+    const consume = (async () => {
+      try {
+        for await (const chunk of decoder) await processChunk(Buffer.from(chunk));
+      } catch (error) {
+        decodeError = error;
+      }
+    })();
+    try {
+      for (let offset = 0; offset < before.size; offset += dshStreamChunk) {
+        if (signal.aborted || tooLarge) break;
+        const chunk = await readBytes(handle, Math.min(dshStreamChunk, before.size - offset), offset);
+        if (!chunk.length) { valid = false; break; }
+        if (!decoder.write(chunk)) {
+          await new Promise<void>((resolve, reject) => {
+            const onDrain = () => { decoder.off("error", onError); resolve(); };
+            const onError = (error: unknown) => { decoder.off("drain", onDrain); reject(error); };
+            decoder.once("drain", onDrain);
+            decoder.once("error", onError);
+          });
+        }
+      }
+      if (!signal.aborted && !tooLarge) decoder.end();
+      await consume;
+    } catch (error) {
+      decodeError = error;
+      decoder.destroy();
+      await consume.catch(() => undefined);
+    }
+    if (signal.aborted || !valid || tooLarge || decodeError) return;
+    if (pending && !skipOversizedLine && pending.length <= dshStreamLineLimit) {
+      pending += decoderText.decode();
+      if (pending) await processLine(pending.replace(/\r$/u, ""));
+    }
+    if (first || !header.type) return;
+    const after = await handle.stat();
+    if (after.size !== before.size || after.ctimeMs !== before.ctimeMs) return;
+    const replyHistory = ring.map(message => message.line);
+    const recent = replyHistory.slice(-count);
+    const advisorLastAssistant = strict && !hasDraft && latestRole === "assistant" && advisorContent !== undefined
+      ? advisorAssistantExcerpt(advisorContent, scrubber) : "";
+    return { header, cwd, scopeCwd: cwd, recent, opening, userTurns, replyHistory, lastAssistant, advisorLastAssistant };
   });
 }
 
@@ -299,7 +481,32 @@ type DshSidecar = {
 const dshSidecarCache = new Map<string, { stamp: string; value: DshSidecar }>();
 
 // 「改简历」 is a valid exact title. Loose matches still need a longer hint.
-function dshMatch(info: DshSidecar, hints: string[]) {
+function normalizedDshId(value: string) {
+  return normalizeDshTitle(value).replace(/^session/u, "");
+}
+
+function normalizeDshTitle(value: string) {
+  return value.normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+function dshIdMatch(id: string, hints: string[]) {
+  const normalized = normalizedDshId(id);
+  return hints.some(hint => normalizedDshId(hint) === normalized || normalizeDshTitle(hint) === normalizeDshTitle(id));
+}
+
+// Sidecars normally carry the title. Older Harness sessions do not, so the
+// first user turn is also a bounded title candidate when the window title is
+// the only identity the desktop can provide.
+function dshPromptMatch(prompt: string | undefined, hints: string[]) {
+  if (!prompt) return 0;
+  const exact = normalizeDshTitle(prompt);
+  if (hints.some(hint => normalizeDshTitle(hint) === exact)) return 2;
+  if (hints.some(hint => hint.length >= 4 && containsTitle(exact, normalizeDshTitle(hint)))) return 1;
+  return 0;
+}
+
+function dshMatch(info: DshSidecar, hints: string[], id = "") {
+  if (id && dshIdMatch(id, hints)) return 3;
   const titles = titleHints([info.title, info.titleInput], 1);
   if (hints.some(hint => titles.includes(hint))) return 2;
   if (hints.some(hint => hint.length >= 4 && titles.some(title => containsTitle(title, hint)))) return 1;
@@ -379,22 +586,37 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
     signal: AbortSignal, session?: SessionContext,
   ) {
     const hints = titleHints([session?.sessionTitle, session?.sessionKey, sessionKeySuffix(session)], 2);
+    const explicitId = session?.advisor === true ? explicitDshId(session) : undefined;
     // Rank before spending a decompression: the window title identifies the conversation, and a
     // sidecar whose cwd already sits in this repository breaks ties. A session may still walk into
     // this repository mid-conversation, so nothing is discarded here — only ordered.
     const ranked: { entry: Entry; rank: number }[] = [];
     for (const entry of files) {
+      const id = basename(dirname(entry.path));
+      // In strict advisor mode an explicit Harness session ID is the identity
+      // proof. A matching title from another session must never become a
+      // second candidate (or outrank the requested ID).
+      if (explicitId && !dshIdMatch(id, [explicitId])) continue;
       const metadata = sidecars.get(basename(dirname(entry.path))) ?? [];
       const info = metadata.length === 1 ? await this.sidecar(metadata[0], signal) : undefined;
-      const title = info ? dshMatch(info, hints) : 0;
+      const title = info ? dshMatch(info, hints, id) : dshIdMatch(id, hints) ? 3 : 0;
       const here = title > 0 || await matches(info?.workingDirectory ?? info?.cwd);
       ranked.push({ entry, rank: title * 2 + Number(here) });
     }
     return ranked.sort((a, b) => b.rank - a.rank || b.entry.modified - a.entry.modified).map(item => item.entry);
   }
 
-  private async readSession(repo: string, signal: AbortSignal, session?: SessionContext) {
-    const [files, records] = await Promise.all([this.sessionFiles(signal), this.sessionMetadata(signal)]);
+  async cardSource(repo: string, threadId: string, signal: AbortSignal) {
+    if (!dshId.test(threadId) && !dshUUID.test(threadId)) return;
+    const files = (await this.sessionFiles(signal)).filter(file => basename(dirname(file.path)) === threadId);
+    if (files.length !== 1) return;
+    // Check the header, delegation, seed and working directory using the same strict reader.
+    const match = await this.readSession(repo, signal, { sessionKey: threadId, advisor: true, hasDraft: true }, files);
+    if (match && "activeThreadId" in match && match.activeThreadId === threadId) return { home: this.home, path: files[0].path };
+  }
+
+  private async readSession(repo: string, signal: AbortSignal, session?: SessionContext, candidates?: Entry[]) {
+    const [files, records] = await Promise.all([candidates ?? this.sessionFiles(signal), this.sessionMetadata(signal)]);
     const sidecars = new Map<string, Entry[]>();
     for (const entry of records) {
       if (basename(dirname(entry.path)) !== "sessions") continue;
@@ -402,67 +624,148 @@ export class DeepSeekHarnessAdapter implements ContextAdapter {
       sidecars.set(id, [...(sidecars.get(id) ?? []), entry]);
     }
     const matches = repoMatcher(repo);
+    const strict = session?.advisor === true;
+    const hasDraft = session?.hasDraft === true || Boolean(session?.draftText?.trim());
+    const explicitId = strict ? explicitDshId(session) : undefined;
+    // With no explicit ID, an exact title is still only safe when it names a
+    // single indexed session in this repository. Count sidecar candidates
+    // before reading any transcript so a damaged/oversized sibling cannot make
+    // a healthy same-title session look unique.
+    if (strict && !explicitId) {
+      const exactHints = titleHints([session?.sessionTitle], 1);
+      if (exactHints.length) {
+        const titleCandidates = new Set<string>();
+        for (const [id, metadata] of sidecars) {
+          if ((!dshId.test(id) && !dshUUID.test(id)) || metadata.length !== 1) continue;
+          const info = await this.sidecar(metadata[0], signal);
+          if (!info || info.delegated) continue;
+          const titles = titleHints([info.title, info.titleInput], 1);
+          if (!exactHints.some(hint => titles.includes(hint))) continue;
+          const indexedCwd = info.cwd;
+          if (indexedCwd && !await matches(indexedCwd)) continue;
+          titleCandidates.add(id);
+        }
+        if (titleCandidates.size > 1) return undefined;
+      }
+    }
     const ordered = await this.rankSessions(files, sidecars, matches, signal, session);
     const hints = titleHints([session?.sessionTitle, session?.sessionKey, sessionKeySuffix(session)], 2);
+    let strictMatch: ContextChunk | undefined;
+    let strictMatches = 0;
     let decompressions = 0;
     for (const { path } of ordered) {
       if (signal.aborted || decompressions >= sessionLimit) break;
       const id = basename(dirname(path));
       const uuid = dshUUID.test(id);
       if (!uuid && !dshId.test(id)) continue;
+      if (explicitId && !dshIdMatch(id, [explicitId])) continue;
       const metadata = sidecars.get(id) ?? [];
       if (metadata.length > 1 || (uuid && !metadata.length)) continue;
       let indexedCwd: string | undefined;
       let current: string | undefined;
-      let titleMatch = 0;
+      let titleMatch = dshIdMatch(id, hints) ? 3 : 0;
       if (metadata[0]) {
         // Re-read after ranking, since sidecar scope may have changed in the meantime.
         const info = parseDshSidecar(await readJSON(this.home, metadata[0].path, signal));
         ({ cwd: indexedCwd, workingDirectory: current } = info);
-        titleMatch = dshMatch(info, hints);
-        // Harness also uses bare UUIDs for delegated sessions.
-        if (uuid && (!info.usable || !indexedCwd || info.delegated)) continue;
+        titleMatch = Math.max(titleMatch, dshMatch(info, hints, id));
+        // Both UUID and legacy session IDs can be delegated. UUIDs additionally
+        // require a valid indexed sidecar and an indexed working directory.
+        if (info.delegated) continue;
+        if (uuid && (!info.usable || !indexedCwd)) continue;
         if (indexedCwd && !current && !await matches(indexedCwd)) continue;
       }
-      const buffer = await readFile(this.home, path, 2 * MiB, signal);
-      if (!buffer || signal.aborted) continue;
       decompressions++;
-      const data = await decompress(buffer);
-      if (!data || signal.aborted) continue;
-      const source = data.toString("utf8").split("\n");
-      const header = json(source[0]);
-      const cwd = sessionDirectory(header.cwd);
-      if (header.type !== "session" || header.version !== 4 || header.id !== id || (indexedCwd && indexedCwd !== cwd)) continue;
-      if (uuid && (header.delegationDepth !== 0 || header.parentSession !== undefined)) continue;
-      const scope = await dshScope(source, cwd, header.isSeeded === true, matches, signal);
-      if (!scope || (current && current !== scope.cwd)) continue;
-      const recent = recentLines(dshMessages(source, scope.ranges, scope.seedEnd), this.count, this.scrubber);
-      if (!recent.length) continue;
-      let opening: string | undefined;
-      for (const { role, content } of dshMessages(source, scope.ranges, scope.seedEnd, false)) {
-        if (role !== "user") continue;
-        opening = messageLine(this.scrubber, role, content);
-        if (opening) break;
+      const buffer = await readFile(this.home, path, 2 * MiB, signal);
+      let streamSnapshot: DshStreamSnapshot | undefined;
+      let source: string[] | undefined;
+      if (buffer) {
+        const data = await decompress(buffer);
+        if (!data || signal.aborted) continue;
+        source = data.toString("utf8").split("\n");
+      } else {
+        streamSnapshot = await readDshStream(this.home, path, id, matches, signal, this.scrubber, this.count, strict, hasDraft);
+        if (!streamSnapshot || signal.aborted) continue;
       }
+      const header = streamSnapshot?.header ?? json(source?.[0] ?? "");
+      const cwd = streamSnapshot?.cwd ?? sessionDirectory(header.cwd);
+      if (header.type !== "session" || header.version !== 4 || header.id !== id || (indexedCwd && indexedCwd !== cwd)) continue;
+      if ((header.delegationDepth !== undefined && header.delegationDepth !== 0)
+        || header.parentSession !== undefined) continue;
+      const scope = source ? await dshScope(source, cwd, header.isSeeded === true, matches, signal) : undefined;
+      if (streamSnapshot && current && current !== streamSnapshot.scopeCwd) continue;
+      if (!streamSnapshot && (!scope || (current && current !== scope.cwd))) continue;
+      const recent = streamSnapshot?.recent ?? recentLines(dshMessages(source!, scope!.ranges, scope!.seedEnd), this.count, this.scrubber);
+      if (!recent.length) continue;
+      let opening = streamSnapshot?.opening;
+      if (!streamSnapshot) {
+        for (const { role, content } of dshMessages(source!, scope!.ranges, scope!.seedEnd, false)) {
+          if (role !== "user") continue;
+          opening = messageLine(this.scrubber, role, content);
+          if (opening) break;
+        }
+      }
+      // Some v4 sidecars have no title at all. Match the visible window title
+      // against the opening user turn before falling back to an arbitrary
+      // project session. This is only a hint and never crosses repositories.
+      if (!titleMatch) titleMatch = dshPromptMatch(opening?.slice("user: ".length), hints);
       const chunk = { id: this.id, text: withOpeningGoal(recent, opening) };
-      if (!titleMatch) return chunk;
-      const userTurns = recentLines((function* () {
-        for (const message of dshMessages(source, scope.ranges, scope.seedEnd)) {
+      if (!titleMatch) {
+        if (strict) continue;
+        return chunk;
+      }
+      // Strict advisor requests accept only a verified exact title or key. A
+      // loose substring is useful for the ordinary brief but cannot identify
+      // which same-project conversation is active.
+      if (strict && titleMatch < 2) continue;
+      const userTurns = streamSnapshot?.userTurns ?? recentLines((function* () {
+        for (const message of dshMessages(source!, scope!.ranges, scope!.seedEnd)) {
           if (message.role === "user") yield message;
         }
       })(), 24, this.scrubber).map(line => line.slice(6));
-      const matched = { ...chunk, activeThreadId: id, threadMatch: titleMatch === 2 ? "exact" as const : "loose" as const, userTurns };
-      if (session?.draftText?.trim()) return matched;
-      let assistant: string | undefined;
-      const scrubber = this.scrubber;
-      const replyHistory = recentLines((function* () {
-        for (const message of dshMessages(source, scope.ranges, scope.seedEnd)) {
-          if (message.role === "assistant" && !assistant) assistant = assistantTail(message.content, scrubber);
-          yield message;
+      const matched = { ...chunk, activeThreadId: id,
+        threadMatch: titleMatch >= 3 ? "key" as const : titleMatch === 2 ? "exact" as const : "loose" as const,
+        userTurns };
+      if (hasDraft) {
+        if (!strict) return matched;
+        strictMatches++;
+        strictMatch = matched;
+        continue;
+      }
+      let assistant = streamSnapshot?.lastAssistant;
+      let advisorLastAssistant = streamSnapshot?.advisorLastAssistant ?? "";
+      let replyHistory = streamSnapshot?.replyHistory;
+      if (!streamSnapshot) {
+        const dialogueMessages = [...dshMessages(source!, scope!.ranges, scope!.seedEnd, false)];
+        const scrubber = this.scrubber;
+        replyHistory = recentLines(dialogueMessages.toReversed(), 32, scrubber);
+        // Keep a separate strict-advisor answer. It is present only when the
+        // latest meaningful turn ends in an assistant response after a user
+        // turn; otherwise an earlier answer must not be reused as current.
+        let latestRole: "user" | "assistant" | undefined;
+        let currentTurnHasUser = false;
+        let advisorAssistantContent: unknown;
+        for (const message of dialogueMessages) {
+          latestRole = message.role === "user" ? "user" : "assistant";
+          if (message.role === "user") currentTurnHasUser = true;
+          else if (currentTurnHasUser) advisorAssistantContent = message.content;
+          if (message.role === "assistant") assistant = assistantTail(message.content, scrubber);
         }
-      })(), 32, scrubber);
-      return { ...matched, lastAssistant: assistant, recentDialogue: recentDialogue(replyHistory) };
+        advisorLastAssistant = strict && latestRole === "assistant" && advisorAssistantContent !== undefined
+          ? advisorAssistantExcerpt(advisorAssistantContent, scrubber) : "";
+      }
+      const dialogue = replyHistory ?? [];
+      const messages = dialogue.filter(line => line.startsWith("user: ") || line.startsWith("assistant: "));
+      const result = { ...matched, lastAssistant: assistant, recentDialogue: recentDialogue(dialogue),
+        ...(strict ? {
+          advisorLastAssistant,
+          threadFingerprint: transcriptFingerprint(messages.slice(-12), "prompt-tab-deepseek-thread-v1"),
+        } : {}) };
+      if (!strict) return result;
+      strictMatches++;
+      strictMatch = result;
     }
+    return strict && strictMatches === 1 ? strictMatch : undefined;
   }
 }
 

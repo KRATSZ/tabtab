@@ -122,6 +122,7 @@ package struct MainlineResult: Decodable {
     package enum Source: String, Decodable { case files, history, manual }
     package let repoPath: String
     package let steps: [String]
+    package let map: ProjectMap?
     package let source: Source
 }
 
@@ -157,6 +158,7 @@ package struct RPCRequest: Encodable {
         let draftText: String?
         /// Forces `context.refresh` to recompute instead of returning the cached brief.
         let force: Bool?
+        let map: ProjectMap?
         let steps: [String]?
 
         package init(
@@ -164,7 +166,7 @@ package struct RPCRequest: Encodable {
             source: String? = nil, id: String? = nil, event: FeedbackEvent? = nil, text: String? = nil,
             eventId: String? = nil, sessionKey: String? = nil, sessionTitle: String? = nil,
             appBundle: String? = nil, viewportText: String? = nil, draftText: String? = nil, force: Bool? = nil,
-            steps: [String]? = nil, adoptionId: String? = nil, editedTimes: Int? = nil,
+            steps: [String]? = nil, map: ProjectMap? = nil, adoptionId: String? = nil, editedTimes: Int? = nil,
             verificationAnswer: String? = nil, supportsVerification: Bool? = nil
         ) {
             self.repoPath = repoPath
@@ -186,6 +188,7 @@ package struct RPCRequest: Encodable {
             self.viewportText = viewportText
             self.draftText = draftText.map(DesktopDraft.boundedText)
             self.force = force
+            self.map = map
             self.steps = steps
         }
     }
@@ -207,7 +210,7 @@ extension RPCRequest.Params {
         .init(
             repoPath: repoPath, prefix: prefix, query: query, trigger: trigger, source: source, id: id,
             event: event, text: text, eventId: eventId, sessionKey: sessionKey, sessionTitle: sessionTitle,
-            appBundle: appBundle, viewportText: viewportText, draftText: draftText, force: true, steps: steps,
+            appBundle: appBundle, viewportText: viewportText, draftText: draftText, force: true, steps: steps, map: map,
             adoptionId: adoptionId, editedTimes: editedTimes, verificationAnswer: verificationAnswer,
             supportsVerification: supportsVerification)
     }
@@ -775,6 +778,32 @@ extension EngineClient {
                 return try RPCCodec.decode(PhraseRPCResult.self, data: socket.exchange(request.encode(id: 1)), id: 1)
             }
             DispatchQueue.main.async { completion(result) }
+        }
+    }
+}
+
+extension EngineClient {
+    // Advice can take much longer than a keystroke. Never hold the suggestion queue while waiting for it.
+    func consult<T: Decodable>(_ request: AdvisorRequest, completion: @escaping @MainActor (T?) -> Void) -> () -> Void {
+        let socket = UnixConnection(path: socketPath, receiveTimeout: request.method == "card.read" ? 10 : 38, responseLimit: 512 * 1024)
+        requestHealthThenConsult(request, socket: socket, retries: 3, completion: completion)
+        return { socket.cancel() }
+    }
+
+    private func requestHealthThenConsult<T: Decodable>(_ payload: AdvisorRequest, socket: UnixConnection, retries: Int,
+                                          completion: @escaping @MainActor (T?) -> Void) {
+        request("health", as: HealthResult.self) { result in
+            if case .failure(RPCProblem.starting) = result, retries > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                    self.requestHealthThenConsult(payload, socket: socket, retries: retries - 1, completion: completion)
+                }
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { socket.disconnect() }
+                let report = try? RPCCodec.decode(T.self, data: socket.exchange(JSONEncoder().encode(payload) + Data([10])), id: 1)
+                DispatchQueue.main.async { completion(report) }
+            }
         }
     }
 }

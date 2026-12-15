@@ -86,6 +86,19 @@ final class SettingsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testPortfolioAdvisorIsOffByDefaultAndPersistsOptIn() throws {
+        try withStore { store, _ in
+            let initial = SettingsModel(store: store, loadKeyOnInit: false)
+            XCTAssertFalse(initial.portfolioAdvisorEnabled)
+            initial.setPortfolioAdvisorEnabled(true)
+            let restored = SettingsModel(store: store, loadKeyOnInit: false)
+            XCTAssertTrue(restored.portfolioAdvisorEnabled)
+            restored.setPortfolioAdvisorEnabled(false)
+            XCTAssertFalse(SettingsModel(store: store, loadKeyOnInit: false).portfolioAdvisorEnabled)
+        }
+    }
+
     func testKeyMigrationCreatesRedactedBackupBeforeWritingAndIsIdempotent() throws {
         try withStore { store, keychain in
             try Data(#"{"API_KEY":"fixture-legacy","BASE_URL":"https://example.test/v1","MODEL":"keep","unknown":true}"#.utf8)
@@ -182,7 +195,8 @@ final class SettingsTests: XCTestCase {
             XCTAssertTrue(model.restartNeeded)
             let report = try model.diagnostics()
             let object = try XCTUnwrap(JSONSerialization.jsonObject(with: report) as? [String: Any])
-            XCTAssertEqual(Set(object.keys), ["version", "macOS", "engine", "paused", "shortcut", "accessibility", "inputMonitoring", "cloudConfigured"])
+            XCTAssertEqual(Set(object.keys), ["version", "macOS", "engine", "paused", "shortcut", "trigger", "accessibility", "inputMonitoring", "cloudConfigured"])
+            XCTAssertEqual(object["trigger"] as? String, model.trigger.rawValue)
             XCTAssertFalse(String(decoding: report, as: UTF8.self).contains("private-fixture"))
         }
     }

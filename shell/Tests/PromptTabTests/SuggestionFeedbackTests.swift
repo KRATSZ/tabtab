@@ -5,6 +5,16 @@ import XCTest
 final class SuggestionFeedbackTests: XCTestCase {
     func testRefreshAndHideCountEachUnansweredDisplayOnce() {
         var feedback = SuggestionFeedback()
+        XCTAssertNil(feedback.show(["A"], at: 0))
+        XCTAssertNil(feedback.show(["A", "B"], at: 1))
+        XCTAssertNil(feedback.show(["A", "B", "C"], at: 2))
+        XCTAssertEqual(feedback.dismiss(at: 3)?.event, .dismissed)
+        XCTAssertNil(feedback.show([], at: 4))
+        XCTAssertNil(feedback.show(["A", "B"], at: 5))
+        XCTAssertEqual(feedback.adopt("B", expectedDraft: "B", at: 6).event, .adopted)
+        XCTAssertNil(feedback.show(["A", "B", "C"], at: 7))
+        XCTAssertNil(feedback.show([], at: 8))
+        feedback = SuggestionFeedback()
         XCTAssertNil(feedback.show(["First full suggestion", "Second suggestion"], at: 0))
         XCTAssertNil(feedback.show(["First full suggestion", "Second suggestion"], at: 1))
         let replaced = feedback.show(["New suggestion"], at: 2)

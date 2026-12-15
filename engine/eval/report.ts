@@ -312,7 +312,46 @@ async function writeLongSuggestionsReport(result: EvalResult) {
   return passed;
 }
 
+/** Score the original order, not the randomized order seen by the judge. */
+export function composerGoals(result: EvalResult) {
+  const draftIds = new Set(result.cases.filter(item =>
+    item.chunks.some(chunk => chunk.id === "draft" && chunk.text.trim())).map(item => item.id));
+  const group = (draft: boolean) => {
+    const runs = result.runs.filter(run => draftIds.has(run.caseId) === draft);
+    let first = 0, any = 0, empty = 0;
+    for (const run of runs) {
+      const generation = run.generations.full;
+      const prompts = generation.judgedPrompts ?? generation.prompts;
+      const scores = run.scores.filter(score => score.arm === "full");
+      if (!prompts.length) empty++;
+      if (scores.find(score => score.text === prompts[0])?.fit === 2) first++;
+      if (scores.some(score => score.fit === 2)) any++;
+    }
+    return { count: runs.length, first, any, empty };
+  };
+  const blank = group(false), draft = group(true);
+  const complete = result.cases.length === 32 && blank.count === 69 && draft.count === 27 &&
+    result.cases.every(item => new Set(result.runs.filter(r => r.caseId === item.id).map(r => r.repeat)).size === 3);
+  const passed = complete && blank.first >= 18 && blank.any >= 20 &&
+    draft.first >= 11 && draft.any >= 18 && blank.empty + draft.empty <= 2;
+  return { blank, draft, complete, passed };
+}
+
 export async function writeReport(result: EvalResult) {
+  if (result.phase === "composer") {
+    const { blank, draft, passed } = composerGoals(result);
+    const note = [
+      "## 输入框建议验收",
+      "32 个场景各 3 次。按实际有无草稿分组，盲评 2 分计为贴题。未测桌面采纳。",
+      `空框首条 ${blank.first}/69（目标 ≥18），任一条 ${blank.any}/69（目标 ≥20）。`,
+      `有草稿首条 ${draft.first}/27（目标 ≥11），任一条 ${draft.any}/27（目标 ≥18）。`,
+      `空结果 ${blank.empty + draft.empty}/96（目标 ≤2）。${passed ? "达标" : "未达标"}。[原始数据](results/${result.timestamp}.json)`,
+    ].join("\n\n");
+    const path = join(import.meta.dir, "REPORT.md");
+    await writeFile(path, (await Bun.file(path).text()) + "\n" + note + "\n");
+    console.log(note);
+    return passed;
+  }
   if (result.phase === "long-suggestions") return writeLongSuggestionsReport(result);
   if (result.phase === "continuation-fix") return writeContinuationFixReport(result);
   if (result.phase) {

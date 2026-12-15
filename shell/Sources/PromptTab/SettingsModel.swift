@@ -77,6 +77,7 @@ package final class SettingsModel: ObservableObject {
     @Published private(set) var paused: Bool
     @Published private(set) var numberShortcuts: Bool
     @Published private(set) var largeMainlineText: Bool
+    @Published private(set) var portfolioAdvisorEnabled: Bool
     @Published private(set) var preset: ServicePreset
     @Published private(set) var fields: ServiceFields
     @Published package private(set) var key = ""
@@ -103,7 +104,31 @@ package final class SettingsModel: ObservableObject {
     private var connectionTask: Task<Void, Never>?
     private var document: [String: Any]
     private var mainlineRevision = 0
+    @Published var projectMap = ProjectMap() {
+        didSet { mainlineMessage = nil }
+    }
+    private var savedMap = ProjectMap()
     private var savedMainlineSteps: [String] = []
+    private var routes: [String: FixedRoute] = [:]
+    private var unsaved: [String: (MainlineDraft, ProjectMap)] = [:]
+
+    func route(for path: String) -> FixedRoute? { routes[path] }
+
+    func rememberRoute(_ value: MainlineResult, for path: String) {
+        routes[path] = value.source == .manual && !value.steps.isEmpty
+            ? FixedRoute(map: value.map ?? ProjectMap(), steps: value.steps) : nil
+    }
+
+    func importOutline() {
+        let outline = projectMap.outline()
+        guard !outline.isEmpty, outline.count <= 12 else {
+            mainlineMessage = "Use 1–12 named steps. The original is unchanged."
+            return
+        }
+        mainlineDraft = MainlineDraft(outline)
+        projectMap.pinned = nil
+        mainlineMessage = "Check the steps below, then save."
+    }
 
     enum MainlineActivity: String {
         case loading = "Loading project mainline…"
@@ -113,8 +138,8 @@ package final class SettingsModel: ObservableObject {
     var getMainline: (String, @escaping @MainActor (Result<MainlineResult, Error>) -> Void) -> Void = {
         _, reply in reply(.failure(RPCProblem.unavailable))
     }
-    var setMainline: (String, [String], @escaping @MainActor (Result<MainlineSaveResult, Error>) -> Void) -> Void = {
-        _, _, reply in reply(.failure(RPCProblem.unavailable))
+    var setMainline: (String, [String], ProjectMap, @escaping @MainActor (Result<MainlineSaveResult, Error>) -> Void) -> Void = {
+        _, _, _, reply in reply(.failure(RPCProblem.unavailable))
     }
     var requestPhrases: (PhraseRequest, @escaping @MainActor (Result<PhraseRPCResult, Error>) -> Void) -> Void = {
         _, reply in reply(.failure(RPCProblem.unavailable))
@@ -171,6 +196,7 @@ package final class SettingsModel: ObservableObject {
         paused = store.paused
         numberShortcuts = store.numberShortcuts
         largeMainlineText = store.largeMainlineText
+        portfolioAdvisorEnabled = store.portfolioAdvisorEnabled
         repositories = config["repositories"] as? [String] ?? []
         recent = RecentRepository.load(store.defaults)
         if loadKeyOnInit { refreshKey() }
@@ -225,13 +251,16 @@ package final class SettingsModel: ObservableObject {
         if !mainlinePaths.contains(mainlinePath) {
             selectMainline(mainlinePaths.first ?? "")
         } else if refresh, mainlineActivity == nil,
-                  mainlineDraft == nil || mainlineDraft?.steps.map(\.label) == savedMainlineSteps {
+                  mainlineDraft == nil || (mainlineDraft?.steps.map(\.label) == savedMainlineSteps && projectMap == savedMap) {
             selectMainline(mainlinePath)
         }
     }
 
     func selectMainline(_ path: String) {
         guard mainlineActivity != .saving else { return }
+        if let draft = mainlineDraft, draft.steps.map(\.label) != savedMainlineSteps || projectMap != savedMap {
+            unsaved[mainlinePath] = (draft, projectMap)
+        }
         mainlineRevision += 1
         let revision = mainlineRevision
         mainlinePath = path
@@ -245,7 +274,11 @@ package final class SettingsModel: ObservableObject {
             switch result {
             case .success(let value):
                 self.savedMainlineSteps = value.steps
-                self.mainlineDraft = MainlineDraft(value.steps)
+                self.rememberRoute(value, for: path)
+                self.savedMap = value.map ?? ProjectMap()
+                let edits = self.unsaved.removeValue(forKey: path)
+                self.projectMap = edits?.1 ?? self.savedMap
+                self.mainlineDraft = edits?.0 ?? MainlineDraft(value.steps)
             case .failure:
                 self.mainlineMessage = "The project mainline is temporarily unavailable."
             }
@@ -254,7 +287,9 @@ package final class SettingsModel: ObservableObject {
 
     func editMainline(_ edit: (inout MainlineDraft) -> Void) {
         guard mainlineActivity == nil, var draft = mainlineDraft else { return }
+        let pin = draft.steps.first { $0.label == projectMap.pinned }?.id
         edit(&draft)
+        projectMap.pinned = draft.steps.first { $0.id == pin }?.label
         mainlineDraft = draft
         mainlineMessage = nil
     }
@@ -263,13 +298,27 @@ package final class SettingsModel: ObservableObject {
         guard mainlineActivity == nil, let draft = mainlineDraft, !mainlinePath.isEmpty else { return }
         do {
             let steps = try draft.stepsForSave()
+            guard projectMap.original.utf16.count <= 16384 else {
+                mainlineMessage = "The diagram is too long. Shorten it to 16,384 characters."
+                return
+            }
+            guard steps.count <= 12, !steps.isEmpty || projectMap.original.isEmpty else {
+                mainlineMessage = "Use 1–12 named steps. The original is unchanged."
+                return
+            }
+            var map = projectMap
+            map.pinned = map.pinned?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let path = mainlinePath
             mainlineActivity = .saving
             mainlineMessage = nil
-            setMainline(mainlinePath, steps) { [weak self] result in
+            setMainline(path, steps, map) { [weak self] result in
                 guard let self else { return }
                 self.mainlineActivity = nil
                 switch result {
                 case .success(let value) where value.ok:
+                    self.savedMap = map
+                    self.projectMap = map
+                    self.routes[path] = value.steps.isEmpty ? nil : FixedRoute(map: map, steps: value.steps)
                     self.savedMainlineSteps = value.steps
                     self.mainlineDraft = MainlineDraft(value.steps)
                     self.mainlineMessage = "Project mainline saved."
@@ -315,6 +364,12 @@ package final class SettingsModel: ObservableObject {
     func setLargeMainlineText(_ value: Bool) {
         largeMainlineText = value
         store.largeMainlineText = value
+        generalChanged()
+    }
+
+    func setPortfolioAdvisorEnabled(_ value: Bool) {
+        portfolioAdvisorEnabled = value
+        store.portfolioAdvisorEnabled = value
         generalChanged()
     }
 

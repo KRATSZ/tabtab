@@ -17,6 +17,12 @@ package struct SummonSuggestions {
         preview: HUDSuggestionText.Continuation? = nil
     ) {
         let count = min(3, incoming.count)
+        // Keep streamed rows stable only while they belong to the same draft.
+        if count > 0, let old = rows.first?.application,
+           old.mode != application.mode || (application.generatedFrom != nil &&
+                DesktopDraft.hasSignificantChange(from: old.generatedFrom ?? "", to: application.generatedFrom ?? "")) {
+            rows.removeAll()
+        }
         guard count > rows.count else { return }
         var seen = Set(prompts)
         let additions = incoming.prefix(3).filter { seen.insert($0).inserted }.prefix(count - rows.count)

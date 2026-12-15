@@ -469,15 +469,15 @@ test("session status names the topic instead of echoing the request or cutting a
   expect(drafted.status_line).toBe("正在聊「CSV 导出乱码」");
 });
 
-test("the draft instructions request two or three distinct, longer actions with deliverables", () => {
+test("the first continuation responds directly and does not pad a short request", () => {
   expect(briefInstructions).toContain("只写接在草稿末尾的补充");
-  expect(briefInstructions).toContain("50–90 字");
-  expect(briefInstructions).toContain("每条以动词开头");
-  expect(briefInstructions).toContain("补充正文 40–80 字，草稿不计");
+  expect(briefInstructions).toContain("首条紧接最新一句");
+  expect(briefInstructions).toContain("切换话题后忽略旧任务");
+  expect(briefInstructions).toContain("补充正文自然收尾，草稿不计，不设最低字数");
   expect(briefInstructions).toContain("第一条最直接地补完");
   expect(briefInstructions).toContain("第二条围绕同一个目标，换一个");
   expect(briefInstructions).toContain("第三条只在有证据支持另一种请求时给");
-  expect(briefInstructions).toContain("草稿「帮我看下表格导出」可补为「，先用同一张含中文");
+  expect(briefInstructions).toContain("草稿「帮我看下表格导出」可补为「，先看看导出的内容");
 });
 
 test("continuation parsing strips the repeated draft before cleaning the suffix", () => {
@@ -536,4 +536,36 @@ test("cleaned coding suggestions keep identifiers, validation commands and the c
   const prompt = "核对 src/brief.ts 的 cleanModelPrompts() 如何处理多行草稿，补一组含中文和空行的样例，运行 bun test --no-env-file 后列出改动文件及逐项结果";
   const payload = { status_line: "正在核对建议清洗", compact_brief: "验证清洗", next_prompts: [prompt, "谢谢"] };
   expect(parseModelBrief(payload, x => x, undefined, { preserveTechnical: true })?.body.next_prompts).toEqual([prompt]);
+});
+
+test.each([
+  ["表格已导出。", "把刚才的表格给我看看"],
+  ["报告已经生成。", "把刚才的报告给我看看"],
+  ["构建失败。", "先定位刚才失败的原因"],
+  ["回归测试没通过。", "先定位刚才失败的原因"],
+])("local first suggestion acknowledges the last result: %s", (reply, expected) => {
+  const thread = chunk("codex", `user: 帮我检查项目\nassistant: ${reply}`);
+  expect(localBrief([thread], thread).next_prompts[0]).toStartWith(expected);
+  const changed = chunk("codex", thread.text + "\nuser: 帮我整理会议记录");
+  expect(localBrief([changed], changed).next_prompts[0]).not.toContain(expected);
+});
+
+test("partial requests connect without a stray comma and do not invent a failure", () => {
+  for (const draft of ["检查表格是否", "这次为什么", "请告诉我怎么"]) {
+    const [suffix] = localBrief([chunk("draft", draft)]).next_prompts;
+    expect(joinDraftContinuation(draft, suffix)).not.toStartWith(draft + "，");
+  }
+  for (const reply of ["测试结果 0 项失败。", "构建失败已解决。", "表格已导出？"]) {
+    const thread = chunk("codex", "user: 帮我检查项目\nassistant: " + reply);
+    expect(localBrief([thread], thread).next_prompts[0]).not.toMatch(/刚才失败|刚才的表格/u);
+  }
+});
+
+test("changing the subject keeps the new task instead of the transition phrase", () => {
+  for (const [request, topic] of [["换个话题，整理会议记录", "会议记录"], ["帮我准备周报", "周报"], ["核对退款流程", "退款"]]) {
+    const thread = chunk("codex", `user: 生成报告\nassistant: 报告已生成。\nuser: ${request}`);
+    const [first] = localBrief([thread], thread).next_prompts;
+    expect(first).toContain(topic);
+    expect(first).not.toMatch(/报告|换个话题/u);
+  }
 });

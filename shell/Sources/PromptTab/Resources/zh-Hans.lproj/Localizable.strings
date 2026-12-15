@@ -56,6 +56,9 @@
 "API key" = "API 密钥";
 "Enter your API key" = "输入 API 密钥";
 "Your API key is stored in macOS Keychain." = "API 密钥保存在 macOS 钥匙串中。";
+"Use cross-conversation advisor" = "云端判断时参考其他对话";
+"When enabled, the advisor sends a small scrubbed selection of older decisions with the current request. Original conversations stay on your Mac." = "本机已自动参考 Codex 和 DeepSeek Harness 的相关记录。开启后，会把少量脱敏摘录发给所选模型。";
+"Add an API key above to use cross-conversation advice. It stays off until you turn it on." = "本机已自动参考 Codex 和 DeepSeek Harness 的相关记录。请先添加 API 密钥，开启后才会把少量脱敏摘录发给所选模型。";
 "Test Connection" = "测试连接";
 "Testing both models…" = "正在测试两个模型…";
 "Using local suggestions. No internet needed." = "使用本地建议，无需联网。";
@@ -166,7 +169,7 @@
 "Add step" = "添加步骤";
 "Save mainline" = "保存主线";
 "Enter a name on one line for each step, or delete the empty step." = "请为每步填写一行名称，或删除空白步骤。";
-"Larger mainline text in suggestions" = "放大提示条主线文字";
+"Larger mainline text in suggestions" = "放大建议正文和项目主线";
 "Loading project mainline…" = "正在读取项目主线…";
 "Saving project mainline…" = "正在保存项目主线…";
 "The project mainline is temporarily unavailable." = "主线功能暂不可用";
@@ -286,3 +289,17 @@
 "Used %@ times" = "计数 %@ 次";
 
 "Prompt Tab is paused. Resume it from the menu bar." = "Prompt Tab 已暂停。请在菜单栏恢复。";
+
+"Original roadmap" = "原图";
+"Paste text or a diagram. Extract steps to replace the list below. The original stays on this Mac." = "粘贴文字或图。提取阶段会替换下方列表，原图留在本机。自动定位时，已启用的云端服务会收到阶段名。";
+"Extract steps" = "提取阶段";
+"Current stage" = "当前阶段";
+"Automatic from conversation" = "根据对话自动定位";
+"Pinned stage" = "手动固定";
+"Not located" = "暂未定位";
+"Stage unclear · Open recap" = "暂未定位 · 点前情查看路线图";
+"Stages" = "阶段条";
+"Use 1–12 named steps. The original is unchanged." = "请设置 1 至 12 个阶段，原图已保留。";
+"Check the steps below, then save." = "请核对下方阶段，再点保存。";
+"The diagram is too long. Shorten it to 16,384 characters." = "原图过长，请缩短至 16,384 个字符以内。";
+"Fill with %@ · Review before sending · Scroll long text" = "%@ 填入，不发送 · 长句可滚动查看";

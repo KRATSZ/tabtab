@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { DeepSeekHarnessAdapter, DevinAdapter } from "../src/desktop-sessions";
@@ -273,4 +273,122 @@ test("Harness follows the requested session title even when another session is n
   expect(await adapter.collect(repo, { sessionTitle: "查无此会话标题" })).toEqual({ id: "deepseek-harness", text: "user: 新会话在改缓存" });
   // Titles never cross repositories.
   expect((await adapter.collect(other, { sessionTitle: "补文档和测试" })).text).toBe("");
+});
+
+test("Harness advisor matches an explicit session key without a sidecar and keeps the latest answer", async () => {
+  await dsh("old", repo, 1000, [user(text("同一项目的旧话题")), assistant(text("旧结论"))]);
+  await dsh("current", repo, 3000, [user(text("当前话题")), assistant(text("旧助手答复")), user(text("继续核对")), assistant(text("最新助手答复"))]);
+  const result = await new DeepSeekHarnessAdapter(home).collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "com.deepseek.dsh|session-current",
+  });
+  expect(result).toMatchObject({
+    activeThreadId: "session-current", threadMatch: "key", lastAssistant: "最新助手答复", advisorLastAssistant: "最新助手答复",
+  });
+  expect(result.threadFingerprint).toMatch(/^[a-f0-9]{64}$/u);
+  expect(result.recentDialogue).toContain("user: 继续核对");
+  expect(result.recentDialogue).toContain("assistant: 最新助手答复");
+  const draft = await new DeepSeekHarnessAdapter(home).collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "session-current", hasDraft: true,
+  });
+  expect(draft.advisorLastAssistant).toBeUndefined();
+});
+
+test("Harness advisor does not carry an earlier answer past the current user turn", async () => {
+  await dsh("waiting", repo, 1000, [user(text("先前问题")), assistant(text("先前回答")), user(text("当前还在等回复"))]);
+  const result = await new DeepSeekHarnessAdapter(home).collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "session-waiting",
+  });
+  expect(result).toMatchObject({ activeThreadId: "session-waiting", lastAssistant: "先前回答", advisorLastAssistant: "" });
+});
+
+test("Harness advisor keeps the beginning and conclusion of a long latest answer", async () => {
+  const long = `结论先行：先停手 ${"中间证据。".repeat(900)} 最后动作：只补一条回归测试。`;
+  await dsh("long-answer", repo, 1000, [user(text("当前问题")), assistant(text(long))]);
+  const result = await new DeepSeekHarnessAdapter(home).collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "session-long-answer",
+  });
+  expect(result.advisorLastAssistant).toStartWith("结论先行：先停手");
+  expect(result.advisorLastAssistant).toEndWith("最后动作：只补一条回归测试。");
+  expect(result.advisorLastAssistant.length).toBeLessThanOrEqual(4_000);
+});
+
+test("Harness streams a compressed frame above 2MiB without retaining its transcript", async () => {
+  let state = 0x12345678;
+  const chunks: unknown[] = [];
+  for (let index = 0; index < 80; index++) {
+    let body = "";
+    for (let offset = 0; offset < 64 * 1024; offset++) {
+      state = (Math.imul(state, 1664525) + 1013904223) | 0;
+      body += String.fromCharCode(97 + ((state >>> 24) % 26));
+    }
+    chunks.push(user(text(body)));
+  }
+  const path = await dsh("streamed", repo, 1000, [
+    ...chunks, assistant(text("流式读取后仍保留最终结论。")),
+  ]);
+  expect((await stat(path)).size).toBeGreaterThan(2 * 1024 * 1024);
+  const result = await new DeepSeekHarnessAdapter(home).collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "session-streamed",
+  });
+  expect(result).toMatchObject({
+    activeThreadId: "session-streamed", lastAssistant: "流式读取后仍保留最终结论。", advisorLastAssistant: "流式读取后仍保留最终结论。",
+  });
+  expect(result.text).toContain("流式读取后仍保留最终结论。");
+});
+
+test("Harness advisor uses an opening turn when an older sidecar has no title and does not fall back", async () => {
+  await dsh("older", repo, 1000, [user(text("补文档和测试")), assistant(text("旧进度"))]);
+  await dsh("newer", repo, 3000, [user(text("会话缓存隔离")), assistant(text("新进度"))]);
+  const adapter = new DeepSeekHarnessAdapter(home);
+  expect(await adapter.collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionTitle: "补文档和测试",
+  })).toMatchObject({ activeThreadId: "session-older", threadMatch: "exact", lastAssistant: "旧进度" });
+  expect(await adapter.collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionTitle: "不存在的会话",
+  })).toEqual({ id: "deepseek-harness", text: "" });
+});
+
+test("Harness advisor treats an explicit ID as the only candidate, even with a duplicate title", async () => {
+  await dsh("wanted", repo, 1000, [user(text("当前会话")), assistant(text("当前答复"))]);
+  await dsh("other", repo, 2000, [user(text("另一会话")), assistant(text("另一答复"))]);
+  await put(dshSidecar("session-wanted"), dshTitle(repo, "同一个标题"));
+  await put(dshSidecar("session-other"), dshTitle(repo, "同一个标题"));
+  const adapter = new DeepSeekHarnessAdapter(home);
+  expect(await adapter.collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "com.deepseek.dsh|session-wanted", sessionTitle: "同一个标题",
+  })).toMatchObject({ activeThreadId: "session-wanted", threadMatch: "key" });
+  expect(await adapter.collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "com.deepseek.dsh|session-missing", sessionTitle: "同一个标题",
+  })).toEqual({ id: "deepseek-harness", text: "" });
+});
+
+test("Harness advisor fails closed when an exact-title sibling is damaged", async () => {
+  await dsh("healthy", repo, 1000, [user(text("健康会话")), assistant(text("健康答复"))]);
+  await put(dshPath("damaged"), Buffer.from("not a zstd session"));
+  await put(dshSidecar("session-healthy"), dshTitle(repo, "同名会话"));
+  await put(dshSidecar("session-damaged"), dshTitle(repo, "同名会话"));
+  expect(await new DeepSeekHarnessAdapter(home).collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionTitle: "同名会话",
+  })).toEqual({ id: "deepseek-harness", text: "" });
+});
+
+test("Harness rejects delegated legacy session IDs", async () => {
+  await dsh("delegated-legacy", repo, 1000, [user(text("委托会话")), assistant(text("委托答复"))]);
+  await put(dshSidecar("session-delegated-legacy"), JSON.stringify({
+    version: 7,
+    record: { identity: { cwd: repo, formatVersion: 4 }, rows: {
+      workingDirectory: { val: repo }, title: { val: "委托会话" }, subagent: { val: { identity: {} } },
+    } },
+  }));
+  expect(await new DeepSeekHarnessAdapter(home).collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "session-delegated-legacy", sessionTitle: "委托会话",
+  })).toEqual({ id: "deepseek-harness", text: "" });
+  const headerDelegated = dshPath("delegated-header");
+  await put(headerDelegated, Bun.zstdCompressSync([
+    { type: "session", version: 4, id: "session-delegated-header", cwd: repo, delegationDepth: 1, parentSession: "session-parent" },
+    user(text("委托头会话")), assistant(text("委托头答复")),
+  ].map(row => JSON.stringify(row)).join("\n")));
+  expect(await new DeepSeekHarnessAdapter(home).collect(repo, {
+    advisor: true, appBundle: "com.deepseek.dsh", sessionKey: "session-delegated-header", sessionTitle: "委托头会话",
+  })).toEqual({ id: "deepseek-harness", text: "" });
 });

@@ -66,6 +66,9 @@ package enum DraftSeparator: String {
         if terminal { return text?.last?.isWhitespace == true ? .none : .space }
         guard let last = text?.last, !last.isWhitespace, !last.isPunctuation,
             suggestion.first?.isPunctuation != true else { return .none }
+        // Match joinDraftContinuation in the evaluation engine.
+        if let text, ["帮我", "请把", "先把", "能否", "能不能", "为什么", "是否", "如何", "怎么", "有没有",
+                      "请先", "我想", "我想要", "需要", "请你"].contains(where: { text.hasSuffix($0) }) { return .none }
         return .comma
     }
 
@@ -81,6 +84,18 @@ package final class TextInjector {
     private let replacePrefix: (pid_t, Int) -> Bool
     private let schedule: (@escaping () -> Void) -> Void
     private var pendingRestore: (changeCount: Int, items: [ClipboardItem])?
+
+    private static func containsVisibleBase(_ value: String) -> Bool {
+        value.unicodeScalars.contains { scalar in
+            switch scalar.properties.generalCategory {
+            case .nonspacingMark, .spacingMark, .enclosingMark, .format,
+                 .control, .lineSeparator, .paragraphSeparator, .spaceSeparator:
+                return false
+            default:
+                return !CharacterSet.whitespacesAndNewlines.contains(scalar)
+            }
+        }
+    }
 
     package init(
         clipboard: Clipboard = SystemClipboard(),
@@ -104,6 +119,7 @@ package final class TextInjector {
         if count > 0 { forbidden.remove(charactersIn: "\n\t") }
         guard (0...512).contains(count), pendingRestore == nil,
             !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            Self.containsVisibleBase(draft),
             draft.rangeOfCharacter(from: forbidden) == nil
         else { return false }
         let data = Data((separator.rawValue + draft).utf8)

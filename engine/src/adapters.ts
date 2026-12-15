@@ -1,14 +1,28 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { constants, type Stats } from "node:fs";
 import { lstat, open, readdir, realpath, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { zstdDecompressSync } from "node:zlib";
 import { SecretScrubber } from "./scrubber";
+import { conversationOpeningIntent, conversationPurpose } from "./advisor-purpose";
 
 type ThreadMatch = "key" | "exact" | "loose" | "recent";
 export interface ContextChunk {
   id: string; text: string; tasks?: string[]; progressLine?: string; activeThreadId?: string; threadMatch?: ThreadMatch;
   userTurns?: string[]; recentDialogue?: string; lastAssistant?: string;
+  /** Scrubbed, bounded latest answer for the strict local Codex advisor only. */
+  advisorLastAssistant?: string;
+  /** The strict local Codex advisor's latest assistant message is commentary, not final. */
+  advisorInterim?: true;
+  /** Short, local-only excerpts from other eligible Codex threads in this repository. */
+  peerDialogues?: string[];
+  /** One strictly validated purpose candidate for the local advisor only. */
+  advisorPurpose?: string;
+  /** One temporary opening intention, only when the complete transcript was read. */
+  advisorOpeningIntent?: string;
+  /** Local-only identity of the strict Codex transcript; never evidence. */
+  threadFingerprint?: string;
 }
 
 /** Optional per-request session hint, shared with the front end over JSON-RPC. */
@@ -18,21 +32,34 @@ export interface SessionContext {
   appBundle?: string;
   /** Text currently in the user's input field. */
   draftText?: string;
+  /** Whether the current advisor request has draft text, without carrying its content. */
+  hasDraft?: boolean;
   /** Other visible chat text. Older clients may still include the draft here. */
   viewportText?: string;
   verificationAnswer?: string;
   supportsVerification?: boolean;
+  /** Project-advisor requests require an exact, verified conversation identity. */
+  advisor?: boolean;
 }
 
 export interface ContextAdapter {
   id: string;
   collect(repoPath: string, session?: SessionContext): Promise<ContextChunk>;
+  /** Resolve only a thread already identified by the advisor. Never accept a client path. */
+  cardSource?(repo: string, threadId: string, signal: AbortSignal): Promise<{ home: string; path: string } | undefined>;
   watchPaths(repoPath: string): string[];
   watchStamp?(path: string, repoPath?: string, session?: SessionContext): Promise<string>;
 }
 
 function normalizeTitle(value: string) {
   return value.normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+// Advisor identity matching keeps punctuation. The broad normalizer above is
+// useful for loose title hints, but treating "A+B" as "AB" can select a
+// different conversation when a project has similarly named threads.
+function normalizeExactTitle(value: string) {
+  return value.normalize("NFKC").trim().replace(/\s+/gu, " ").toLowerCase();
 }
 
 export function titleHints(values: unknown[], minimum: number) {
@@ -157,6 +184,28 @@ type Row = Record<string, unknown>;
 export const object = (value: unknown): Row =>
   value !== null && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 
+function hasUnsafeThreadSource(value: unknown): boolean {
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text.toLowerCase() === "subagent") return true;
+    if (text.startsWith("{") || text.startsWith("[")) {
+      try { return hasUnsafeThreadSource(JSON.parse(text)); } catch { return false; }
+    }
+    return false;
+  }
+  if (value === null || typeof value !== "object") return false;
+  if (Array.isArray(value)) return value.some(hasUnsafeThreadSource);
+  return Object.entries(value).some(([key, nested]) => {
+    const lower = key.toLowerCase();
+    if (lower === "subagent" || lower.includes("subagent")) return true;
+    if (["kind", "type", "name"].includes(lower) && typeof nested === "string"
+      && nested.trim().toLowerCase() === "subagent") return true;
+    return lower === "attached_thread_parent_id" || lower === "parent_thread_id"
+      ? nested !== null && nested !== undefined && nested !== ""
+      : false;
+  });
+}
+
 export function parseObject(source: string) {
   try { return object(JSON.parse(source)); } catch { return; }
 }
@@ -203,6 +252,44 @@ export function assistantTail(content: unknown, scrubber: SecretScrubber) {
   const clean = scrubber.scrub(messageText(content)).replace(ansiEscape, "").replace(toolPayload, " ")
     .replace(shellEcho, " ").replace(/\r\n?/gu, "\n");
   return tailText(clean, 600);
+}
+
+const advisorAssistantLimit = 4_000;
+
+export function advisorAssistantExcerpt(content: unknown, scrubber: SecretScrubber) {
+  const clean = scrubber.scrub(messageText(content)).replace(ansiEscape, "").replace(toolPayload, " ")
+    .replace(shellEcho, " ").replace(/\r\n?/gu, "\n").trim();
+  if (clean.length <= advisorAssistantLimit) return clean;
+  // Keep this larger local-only window bounded while retaining both the answer
+  // setup and its conclusion. The ordinary 600-character tail remains intact.
+  const marker = " […] ";
+  const body = advisorAssistantLimit - marker.length;
+  const head = Math.floor(body * 0.4);
+  const tail = body - head;
+  return clean.slice(0, head).replace(/[\uD800-\uDBFF]$/u, "").trimEnd()
+    + marker + clean.slice(-tail).replace(/^[\uDC00-\uDFFF]/u, "").trimStart();
+}
+
+const fingerprintMessageCount = 12;
+
+function scrubbedMessageForFingerprint(content: unknown, scrubber: SecretScrubber) {
+  return scrubber.scrub(messageText(content)).replace(/\r\n?/gu, "\n");
+}
+
+function messageFingerprint(role: string, content: unknown, scrubber: SecretScrubber, phase?: string) {
+  const hash = createHash("sha256").update(role).update("\0");
+  // Preserve the old digest for legacy messages without a phase. When Codex
+  // does provide one, it is part of the message identity so a commentary and
+  // final answer with identical text cannot reuse the same local cache entry.
+  if (phase) hash.update("phase\0").update(phase).update("\0");
+  return hash.update(scrubbedMessageForFingerprint(content, scrubber)).digest("hex");
+}
+
+/** Stable identity for a bounded, scrubbed conversation window. The prefix keeps
+ * fingerprints from different transcript providers from accidentally colliding. */
+export function transcriptFingerprint(messages: string[], prefix = "prompt-tab-codex-thread-v1") {
+  return createHash("sha256").update(prefix + "\0")
+    .update(messages.join("\0")).digest("hex");
 }
 
 const explicitOption = /^(?:[A-D][.、)）:：]|(?:方案|选项)\s*[一二三四五六七八九十\dA-D])/iu;
@@ -639,22 +726,45 @@ function immutableURI(path: string) {
   return "file:" + path.split("/").map(encodeURIComponent).join("/") + "?immutable=1";
 }
 
-function selectCodexThread(db: CodexIndex, repo: string, session?: SessionContext): IndexedCodexThread | null {
+function codexThreadQuery(db: CodexIndex) {
   db.exec("PRAGMA trusted_schema=OFF");
   const columns = new Set(db.prepare("PRAGMA table_info(threads)").all().map(row => object(row).name));
   const metadata = ["rollout_path", "title", "name"].map(column => columns.has(column) ? column : `NULL AS ${column}`);
   const source = columns.has("source") ? ` AND source <> 'subagent' AND instr(source, '"subagent"') = 0` : "";
   const parent = columns.has("attached_thread_parent_id") ? " AND attached_thread_parent_id IS NULL" : "";
-  const query = `SELECT id, ${metadata.join(", ")} FROM threads WHERE cwd = ? AND archived = 0${source}${parent}`;
+  // Keep the conservative schema contract. If Codex has not exposed these
+  // fields yet, the indexed path fails closed and advisor mode may use only an
+  // explicitly verified legacy UUID.
+  const archived = " AND archived = 0";
+  const query = `SELECT id, ${metadata.join(", ")} FROM threads WHERE cwd = ?${archived}${source}${parent}`;
   const millis = columns.has("recency_at_ms") ? ", recency_at_ms DESC" : "";
   const recency = ` ORDER BY recency_at DESC${millis}, id DESC`;
+  return { query, recency, columns };
+}
+
+function selectCodexThread(db: CodexIndex, repo: string, session?: SessionContext, strict = false): IndexedCodexThread | null {
+  const { query, recency, columns } = codexThreadQuery(db);
+  // Advisor mode must establish the filtering dimensions before accepting an
+  // explicit UUID. A UUID row from a schema without these columns is not
+  // enough to prove that it is a main, unarchived thread.
+  if (strict && !["archived", "source", "attached_thread_parent_id"].every(column => columns.has(column))) return null;
   const key = sessionKeySuffix(session)?.trim();
   if (key) {
     const exact = db.prepare(query + " AND id = ?").get(repo, key) as CodexThread | undefined;
     if (exact) return { ...exact, threadMatch: "key" };
+    // An explicit UUID is a hard identity. Never silently replace it with a title
+    // or the newest thread when the indexed row has disappeared.
+    if (strict && codexThreadId.test(key)) return null;
   }
 
-  const title = normalizeTitle(session?.sessionTitle ?? "");
+  const title = strict ? normalizeExactTitle(session?.sessionTitle ?? "") : normalizeTitle(session?.sessionTitle ?? "");
+  if (strict) {
+    if (title.length < minTitleLength) return null;
+    const candidates = db.prepare(query).all(repo) as CodexThread[];
+    const exact = candidates.filter(row => [row.name, row.title]
+      .some(value => typeof value === "string" && normalizeExactTitle(value) === title));
+    return exact.length === 1 ? { ...exact[0], threadMatch: "exact" } : null;
+  }
   const candidates = db.prepare(query + recency + (title ? "" : " LIMIT 1")).all(repo) as CodexThread[];
   if (!candidates.length) return null;
   const exact = title ? candidates.filter(row => [row.name, row.title].some(value => value && normalizeTitle(value) === title)) : [];
@@ -664,6 +774,12 @@ function selectCodexThread(db: CodexIndex, repo: string, session?: SessionContex
     if (loose.length === 1) return { ...loose[0], threadMatch: "loose" };
   }
   return { ...candidates[0], threadMatch: "recent" };
+}
+
+function selectCodexPeers(db: CodexIndex, repo: string, currentId: string) {
+  const { query, recency, columns } = codexThreadQuery(db);
+  if (!["archived", "source", "attached_thread_parent_id"].every(column => columns.has(column))) return [];
+  return db.prepare(query + " AND id <> ?" + recency + " LIMIT 8").all(repo, currentId) as CodexThread[];
 }
 
 export class CodexAdapter implements ContextAdapter {
@@ -679,8 +795,18 @@ export class CodexAdapter implements ContextAdapter {
   }
   watchPaths() { return [this.sessions]; }
 
+  async cardSource(repo: string, threadId: string) {
+    if (!codexThreadId.test(threadId)) return;
+    const session = { sessionKey: threadId, advisor: true };
+    const thread = await this.indexedThread(repo, session, true);
+    if (thread === null) return;
+    // A branch can share a rollout whose filename does not contain its own ID.
+    const path = thread ? await this.indexedRollout(thread) : (await this.legacyAdvisorRollouts(repo, session))[0]?.path;
+    if (path) return { home: this.home, path };
+  }
+
   // Only an absent index permits the legacy rollout search.
-  private async indexedThread(repo: string, session?: SessionContext): Promise<IndexedCodexThread | null | undefined> {
+  private async indexedThread(repo: string, session?: SessionContext, strict = false): Promise<IndexedCodexThread | null | undefined> {
     try {
       const info = await statIfPresent(this.state);
       if (!info) return;
@@ -690,13 +816,28 @@ export class CodexAdapter implements ContextAdapter {
 
       const db = await codexIndex(state);
       try {
-        return selectCodexThread(db, repo, session);
+        return selectCodexThread(db, repo, session, strict);
       } finally {
         db.close();
       }
     } catch {
       // The live index may be unavailable during a write or migration. Retry on the next poll.
       return null;
+    }
+  }
+
+  private async indexedPeers(repo: string, currentId: string): Promise<CodexThread[]> {
+    try {
+      const info = await statIfPresent(this.state);
+      if (!info || !sessionDirectory(repo) || !info.isFile() || info.nlink !== 1) return [];
+      const [home, state] = await Promise.all([realpath(this.home), realpath(this.state)]);
+      if (isEnv(state) || state !== join(home, ".codex/state_5.sqlite")) return [];
+      const db = await codexIndex(state);
+      try {
+        return selectCodexPeers(db, repo, currentId);
+      } finally { db.close(); }
+    } catch {
+      return [];
     }
   }
 
@@ -735,11 +876,26 @@ export class CodexAdapter implements ContextAdapter {
   async watchStamp(path: string, repo?: string, session?: SessionContext) {
     if (!mayReadSession(this.id, this.count, activeAppId(session))) return "";
     if (repo) {
-      const thread = await this.indexedThread(repo, session);
+      const strict = session?.advisor === true;
+      if (strict && activeAppId(session) && activeAppId(session) !== this.id) return "";
+      const thread = await this.indexedThread(repo, session, strict);
       if (thread === null) return "[]";
       if (thread) {
         const rollout = await this.indexedRollout(thread);
-        return JSON.stringify([thread.id, rollout, rollout && await pathStamp(rollout)]);
+        const peers = strict ? await this.indexedPeers(repo, thread.id) : [];
+        const peerStamps = await Promise.all(peers.map(async peer => {
+          const peerPath = await this.indexedRollout(peer);
+          return [peer.id, peerPath, peerPath && await pathStamp(peerPath)] as const;
+        }));
+        return JSON.stringify([[thread.id, rollout, rollout && await pathStamp(rollout)], ...peerStamps]);
+      }
+      if (strict) {
+        // With no SQLite index, only an explicit UUID can still identify one
+        // legacy rollout. Never fingerprint the newest project sessions.
+        const legacy = await this.legacyAdvisorRollouts(repo, session);
+        if (!legacy.length) return "[]";
+        const item = legacy[0];
+        return JSON.stringify([[item.match.activeThreadId, item.path, await pathStamp(item.path)]]);
       }
     }
     const files = await recentFiles(path, 3);
@@ -797,26 +953,121 @@ export class CodexAdapter implements ContextAdapter {
     const empty = { id: this.id, text: "" };
     const app = activeAppId(session);
     if (!mayReadSession(this.id, this.count, app)) return empty;
-    const thread = await this.indexedThread(repo, session);
+    const strict = session?.advisor === true;
+    // The advisor is intentionally conservative. A request from another app, or
+    // one without a verified identity, must not inherit the most recent thread.
+    if (strict && app && app !== this.id) return empty;
+    const thread = await this.indexedThread(repo, session, strict);
     if (thread === null) return empty;
     const matches = repoMatcher(repo);
-    const paths = thread ? [await this.indexedRollout(thread)] : await this.legacyRollouts(app, session);
+    const legacy = !thread && strict ? await this.legacyAdvisorRollouts(repo, session) : undefined;
+    if (strict && !thread && !legacy?.length) return empty;
+    const paths = thread ? [await this.indexedRollout(thread)] : strict ? legacy!.map(item => item.path) : await this.legacyRollouts(app, session);
     const indexed = Boolean(thread);
-    for (const path of paths) {
+    for (const [pathIndex, path] of paths.entries()) {
       if (!path || !basename(path).startsWith("rollout-")) continue;
       const key = sessionKeySuffix(session)?.trim();
-      const legacyMatch = key && codexThreadId.test(key) ? { activeThreadId: key, threadMatch: "key" as const }
-        : app === this.id && session?.sessionTitle ? { activeThreadId: basename(path), threadMatch: "loose" as const } : undefined;
+      const legacyItem = legacy?.[pathIndex];
+      const legacyMatch = strict ? legacyItem?.match
+        : key && codexThreadId.test(key) ? { activeThreadId: key, threadMatch: "key" as const }
+          : app === this.id && session?.sessionTitle ? { activeThreadId: basename(path), threadMatch: "loose" as const } : undefined;
       const match = thread ? { activeThreadId: thread.id, threadMatch: thread.threadMatch } : legacyMatch;
-      const includeReply = Boolean(match && match.threadMatch !== "recent" && !session?.draftText?.trim());
-      const transcript = await withLogReader(path, indexed, read => this.transcript(read, matches, indexed, includeReply));
+      const advisorMode = strict;
+      const hasDraft = session?.hasDraft === true || Boolean(session?.draftText?.trim());
+      // Ordinary context requests keep their historical draft privacy behavior.
+      // Strict advisor requests still retain the bounded dialogue and legacy
+      // answer tail, while only the new private answer field is suppressed.
+      const includeReply = Boolean(match && match.threadMatch !== "recent"
+        && (!hasDraft || advisorMode));
+      const captureAdvisorAssistant = Boolean(strict && app === this.id && includeReply && !hasDraft && match?.activeThreadId
+        && (match.threadMatch === "key" || match.threadMatch === "exact"));
+      const captureAdvisorPurpose = captureAdvisorAssistant;
+      const captureThreadFingerprint = Boolean(strict && app === this.id && match?.activeThreadId
+        && (match.threadMatch === "key" || match.threadMatch === "exact"));
+      const transcript = await withLogReader(path, indexed, read =>
+        this.transcript(read, matches, indexed, includeReply, this.count, captureAdvisorAssistant,
+          captureAdvisorPurpose, captureThreadFingerprint));
       if (!transcript?.text) continue;
+      const peers = strict && thread ? await this.peerDialogues(repo, thread.id, path, matches) : [];
       return { id: this.id, text: transcript.text, ...match,
         ...(match && match.threadMatch !== "recent" && {
           userTurns: transcript.userTurns, ...transcript.replyContext,
-        }) };
+          ...(transcript.advisorInterim ? { advisorInterim: true as const } : {}),
+          ...(transcript.advisorPurpose ? { advisorPurpose: transcript.advisorPurpose } : {}),
+          ...(transcript.advisorOpeningIntent ? { advisorOpeningIntent: transcript.advisorOpeningIntent } : {}),
+          ...(transcript.threadFingerprint ? { threadFingerprint: transcript.threadFingerprint } : {}),
+        }), ...(peers.length ? { peerDialogues: peers } : {}) };
     }
     return empty;
+  }
+
+  /** Without the live SQLite index, only an explicit UUID is safe to use. */
+  private async legacyAdvisorRollouts(repo: string, session?: SessionContext) {
+    const files = await recentFiles(this.sessions, 3);
+    const key = sessionKeySuffix(session)?.trim();
+    if (key && codexThreadId.test(key)) {
+      const matches = files.filter(file => basename(file.path).endsWith(`-${key}.jsonl`));
+      if (matches.length !== 1) return [];
+      const matcher = repoMatcher(repo);
+      if (!await this.legacyUuidEligible(matches[0].path, matcher)) return [];
+      return [{ path: matches[0].path, match: { activeThreadId: key, threadMatch: "key" as const } }];
+    }
+    // A title can describe more than one open window. Without the index there
+    // is no trustworthy way to establish uniqueness, so fail closed.
+    return [];
+  }
+
+  private async legacyUuidEligible(path: string, matches: ReturnType<typeof repoMatcher>) {
+    const head = await readPart(path, 65_536);
+    let scoped = false;
+    for (const row of records(head)) {
+      const payload = object(row.payload);
+      // These fields identify delegated or attached threads in legacy logs. Do
+      // not guess when the index is unavailable to filter them for us.
+      if (hasUnsafeThreadSource(row.source) || hasUnsafeThreadSource(payload.source)
+        || hasUnsafeThreadSource(row) || hasUnsafeThreadSource(payload)) return false;
+      if (row.type === "session_meta" || row.type === "turn_context") {
+        const cwd = sessionDirectory(payload.cwd ?? row.cwd);
+        if (await matches(cwd)) scoped = true;
+      }
+    }
+    return scoped;
+  }
+
+  private async peerDialogues(repo: string, currentId: string, currentPath: string, matches: ReturnType<typeof repoMatcher>) {
+    const peers = await this.indexedPeers(repo, currentId);
+    const output: string[] = [];
+    const currentActual = await realpath(currentPath).catch(() => currentPath);
+    for (const peer of peers) {
+      if (output.length >= 3) break;
+      const path = await this.indexedRollout(peer);
+      if (!path) continue;
+      // Codex can associate one rollout with more than one thread id. It must
+      // never be surfaced as a separate conversation beside the active one.
+      const actual = await realpath(path).catch(() => path);
+      if (actual === currentActual) continue;
+      const excerpt = await withLogReader(path, true, read => this.transcript(read, matches, true, false, 12));
+      const dialogue = excerpt?.text ? this.peerExcerpt(excerpt.text) : "";
+      if (dialogue) output.push(dialogue);
+    }
+    return output;
+  }
+
+  private peerExcerpt(text: string) {
+    // Split at role boundaries so continuation lines in a multi-line answer
+    // stay attached to the same assistant turn. The transcript already
+    // excludes most metadata, but opening_goal and injected user metadata can
+    // still arrive through bounded/legacy windows and must not reach peers.
+    const turns = transcriptTurns(text).map(turn => turn.trim()).filter(turn => {
+      if (!turn || /^opening_goal\s*:/u.test(turn)) return false;
+      if (isCodexMetadata(turn)) return false;
+      return turn.startsWith("user: ") || turn.startsWith("assistant: ");
+    });
+    const userIndexes = turns.flatMap((turn, index) => turn.startsWith("user: ") ? [index] : []);
+    if (!userIndexes.length) return "";
+    const start = userIndexes[Math.max(0, userIndexes.length - 3)];
+    const excerpt = turns.slice(start).join("\n").trim();
+    return excerpt.slice(-1800).trimStart();
   }
 
   private async legacyRollouts(app: string | undefined, session?: SessionContext) {
@@ -830,17 +1081,40 @@ export class CodexAdapter implements ContextAdapter {
       : files.map(file => file.path);
   }
 
-  private async transcript(read: LogReader, matches: ReturnType<typeof repoMatcher>, indexed: boolean, includeReply: boolean) {
+  private async transcript(read: LogReader, matches: ReturnType<typeof repoMatcher>, indexed: boolean,
+    includeReply: boolean, keep = this.count, captureAdvisorAssistant = false, captureAdvisorPurpose = false,
+    captureThreadFingerprint = false) {
     // Tools can crowd the user and the last cwd marker out of the usual tail. Widen the
     // window in that case, using the index as the initial scope only once we stop widening.
     for (let limit = logLimit; ; limit *= 2) {
       const tail = await read(limit, true);
       const canWiden = tail.truncated && limit < rolloutScanLimit;
       const recent: string[] = [];
+      const advisorPurposeTurns: string[] = [];
+      const fingerprintMessages: string[] = [];
       let assistant: unknown;
-      for await (const { line, content } of this.messages(tail.text, matches, indexed, indexed && !canWiden)) {
+      let assistantHasUserInTurn = false;
+      let lastMessageWasAssistant = false;
+      let lastAssistantPhase: string | undefined;
+      for await (const { line, content, phase } of this.messages(tail.text, matches, indexed, indexed && !canWiden)) {
         recent.push(line);
-        if (line.startsWith("assistant: ")) assistant = content;
+        if (captureThreadFingerprint && (line.startsWith("user: ") || line.startsWith("assistant: "))) {
+          fingerprintMessages.push(messageFingerprint(line.slice(0, line.indexOf(":")), content, this.scrubber, phase));
+          if (fingerprintMessages.length > fingerprintMessageCount) fingerprintMessages.shift();
+        }
+        if (captureAdvisorPurpose && line.startsWith("user: ")) {
+          const raw = this.scrubber.scrub(messageText(content)).trim();
+          if (raw) advisorPurposeTurns.push(raw);
+        }
+        if (line.startsWith("user: ")) {
+          assistantHasUserInTurn = true;
+          lastMessageWasAssistant = false;
+          lastAssistantPhase = undefined;
+        } else if (line.startsWith("assistant: ")) {
+          assistant = content;
+          lastMessageWasAssistant = true;
+          lastAssistantPhase = phase;
+        }
       }
       const userCount = recent.filter(isCodexGoal).length;
       if (canWiden && userCount < (includeReply ? 5 : 1)) continue;
@@ -851,17 +1125,34 @@ export class CodexAdapter implements ContextAdapter {
           if (isCodexGoal(line)) { opening = line; break; }
         }
       }
+      const advisorLastAssistant = captureAdvisorAssistant && lastMessageWasAssistant && assistantHasUserInTurn
+        ? advisorAssistantExcerpt(assistant, this.scrubber) : "";
+      const advisorInterim = captureAdvisorAssistant && lastMessageWasAssistant && assistantHasUserInTurn
+        && lastAssistantPhase === "commentary";
+      const advisorPurpose = captureAdvisorPurpose ? conversationPurpose(advisorPurposeTurns) : "";
+      const advisorOpeningIntent = captureAdvisorPurpose && !tail.truncated
+        ? conversationOpeningIntent(advisorPurposeTurns) : "";
+      const threadFingerprint = captureThreadFingerprint && fingerprintMessages.length
+        ? transcriptFingerprint(fingerprintMessages) : "";
       return {
-        text: withOpeningGoal(recent.slice(-this.count), opening),
+        text: withOpeningGoal(recent.slice(-keep), opening),
         userTurns: recent.filter(isCodexGoal).slice(-24).map(line => line.slice(6)),
-        replyContext: includeReply ? { recentDialogue: recentDialogue(recent), lastAssistant: assistantTail(assistant, this.scrubber) } : undefined,
+        ...(advisorPurpose ? { advisorPurpose } : {}),
+        ...(advisorOpeningIntent ? { advisorOpeningIntent } : {}),
+        ...(threadFingerprint ? { threadFingerprint } : {}),
+        ...(advisorInterim ? { advisorInterim: true as const } : {}),
+        replyContext: includeReply ? {
+          recentDialogue: recentDialogue(recent),
+          lastAssistant: assistantTail(assistant, this.scrubber),
+          ...(advisorLastAssistant ? { advisorLastAssistant } : {}),
+        } : undefined,
       };
     }
   }
 
   private async *messages(source: string, matches: ReturnType<typeof repoMatcher>, indexed: boolean, scoped = indexed) {
-    let previousSource: string | undefined;
-    let previousLine: string | undefined;
+    type Message = { line: string; content: unknown; phase?: string; source: string };
+    let previous: Message | undefined;
     // A truncated tail may start in a different turn from the original session.
     for (const row of records(source)) {
       const payload = object(row.payload);
@@ -870,7 +1161,9 @@ export class CodexAdapter implements ContextAdapter {
       )) {
         const cwd = sessionDirectory(payload.cwd ?? row.cwd);
         scoped = await matches(cwd);
-        if (!scoped) previousSource = undefined;
+        if (!scoped) {
+          if (previous) { yield previous; previous = undefined; }
+        }
       }
       if (!scoped) continue;
       let role: unknown;
@@ -883,15 +1176,28 @@ export class CodexAdapter implements ContextAdapter {
       } else continue;
       const line = messageLine(this.scrubber, role, content);
       if (!line || isCodexMetadata(line)) continue;
+      const rawPhase = payload.phase ?? row.phase;
+      const phase = typeof rawPhase === "string" && rawPhase.length ? rawPhase : undefined;
+      const current: Message = { line, content, phase, source: row.type };
       // A turn can contain both representations, or only an event while it is still in progress.
-      if (previousSource && previousSource !== row.type && previousLine === line) {
-        previousSource = undefined;
+      // Keep one logical message, preferring response_item metadata when the
+      // event_msg representation arrived first. This matters for phase, which
+      // is not present on every representation of the same assistant message.
+      if (previous && previous.source !== row.type && previous.line === line) {
+        if (current.source === "response_item" && previous.source === "event_msg") {
+          // Keep the first representation's content so legacy no-phase
+          // fingerprints remain byte-for-byte compatible; only enrich it with
+          // the explicit phase carried by the response item.
+          previous = { ...previous, source: current.source, phase: current.phase ?? previous.phase };
+        } else if (!previous.phase && current.phase) {
+          previous.phase = current.phase;
+        }
         continue;
       }
-      previousSource = row.type;
-      previousLine = line;
-      yield { line, content };
+      if (previous) yield previous;
+      previous = current;
     }
+    if (previous) yield previous;
   }
 }
 
@@ -906,6 +1212,41 @@ async function belongsToRepo(cwd: string, repo: string) {
     directory = dirname(directory);
   }
   return true;
+}
+
+// Only follow a local progress note linked by this project's README. Never recurse.
+export async function readProjectIntro(repo: string) {
+  const root = await repoRoot(repo);
+  const intro = root ? (await readRepoFile(root, "README.md", 8192)).trim() : "";
+  if (root) for (const link of intro.matchAll(/(?<!!)\[([^\]\n]{1,100})\]\((?:\.\/)?([^)#\n]{1,220}\.md)(?:#[^)]*)?\)/giu)) {
+    const [, , name] = link;
+    if (!/(?:progress|进度|续接)/iu.test(basename(name))
+      || !name.split("/").every(part => /^[\p{L}\p{N}_-][\p{L}\p{N}_. -]*$/u.test(part))
+      || /^(?:readme|todo)\.md$/i.test(name) || /(?:archive|归档)/iu.test(name)) continue;
+    const path = join(root, name);
+    if (await realpath(path).catch(() => undefined) !== path) continue;
+    const note = await withRegularFile(path, async (fd, { size }) => {
+      const limit = 16384;
+      const head = (await readBytes(fd, Math.min(size, limit), 0)).toString("utf8");
+      const tail = size <= limit ? "" : logWindow(await readBytes(fd, limit, size - limit), true).text;
+      return latestProgress(head, tail);
+    }).catch(() => undefined);
+    if (note) return { intro, linked: { name, ...note } };
+  }
+  return { intro };
+}
+
+// A log may grow at either end. For equal dates keep the last appended entry.
+function latestProgress(head: string, tail: string) {
+  const sections = [head, tail].flatMap(window => {
+    const headings = [...window.matchAll(/^#{1,6}\s+[^\n]*?(20\d\d-\d\d-\d\d)[^\n]*/gm)];
+    return headings.map((match, index) => ({
+      date: match[1], text: window.slice(match.index, headings[index + 1]?.index).trim(),
+    }));
+  });
+  const latest = sections.sort((a, b) => a.date.localeCompare(b.date)).at(-1);
+  if (latest) return latest;
+  if (head.trim()) return { text: head.trim(), date: undefined };
 }
 
 const roadmapFiles = ["PLAN.md", "ROADMAP.md", "docs/PLAN.md", "docs/ROADMAP.md", "TODO.md"];

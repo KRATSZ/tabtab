@@ -129,19 +129,19 @@ struct ActiveTargetSessionChecks {
             let workspaces = DesktopWorkspaces.read(bundle: codex, home: home)
             checkEqual(workspaces.filter { $0.repo == first.path }.map(\.sessionTitles),
                        [["Review Parser"], ["Second review"]])
-            for title in ["Review Parser", "Second review"] {
-                checkEqual(DesktopWorkspaces.matchingRepo(title: title, candidates: workspaces, bundle: codex), first.path)
-            }
+            checkNil(DesktopWorkspaces.matchingRepo(title: "Review Parser", candidates: workspaces, bundle: codex))
+            checkEqual(DesktopWorkspaces.matchingRepo(title: "Second review", candidates: workspaces, bundle: codex),
+                       first.path)
+            checkNil(DesktopWorkspaces.matchingRepo(title: "Review", candidates: workspaces, bundle: codex))
         }
     }
 
     @MainActor
-    func testCodexUnknownSessionFallsBackToLatestWorkspace() throws {
+    func testCodexUnknownSessionFailsClosedInsteadOfUsingLatestWorkspace() throws {
         try withCodexThreads { home, _, second, _ in
             let detector = ActiveTargetDetector(workspaceHome: home, workspaceClock: { 10 })
             let result = detector.desktopRepo(document: nil, title: "Unknown session", bundle: codex)
-            checkEqual(result?.repo, second.path)
-            checkEqual(result?.repositorySource, .sessionUnlocated)
+            checkNil(result)
         }
     }
 
@@ -168,12 +168,92 @@ struct ActiveTargetSessionChecks {
                 INSERT INTO threads (name, cwd, updated_at) VALUES ('New session', '\(second.path)', 3);
                 """, nil, nil, nil), SQLITE_OK)
             time += 0.5
+            checkEqual(detector.desktopRepo(document: nil, title: "New session", bundle: codex)?.repo, second.path)
             checkEqual(detector.desktopRepo(document: nil, title: "New session", bundle: codex)?.repositorySource,
-                       .sessionUnlocated)
+                       .window)
             time += 0.5
             checkEqual(detector.desktopRepo(document: nil, title: "New session", bundle: codex)?.repositorySource,
                        .window)
         }
+    }
+
+    @MainActor
+    func testCodexSameTitleRefreshesWhenTheSessionIndexMovesToAnotherProject() throws {
+        try withCodexThreads { home, first, second, writer in
+            let detector = ActiveTargetDetector(workspaceHome: home, workspaceClock: { 10 })
+            checkEqual(sqlite3_exec(writer, """
+                INSERT INTO threads (name, cwd, updated_at) VALUES ('Same title', '\(first.path)', 3);
+                """, nil, nil, nil), SQLITE_OK)
+            checkEqual(detector.desktopRepo(document: nil, title: "Same title", bundle: codex)?.repo, first.path)
+            checkEqual(sqlite3_exec(writer, """
+                UPDATE threads SET cwd = '\(second.path)', updated_at = 4 WHERE name = 'Same title';
+                """, nil, nil, nil), SQLITE_OK)
+            checkEqual(detector.desktopRepo(document: nil, title: "Same title", bundle: codex)?.repo, second.path)
+        }
+    }
+
+    func testExplicitPlainDirectoryDoesNotRequireGit() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent("prompttab-plain-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: home) }
+        let plain = home.appendingPathComponent("project", isDirectory: true)
+        try FileManager.default.createDirectory(at: plain, withIntermediateDirectories: true)
+        checkEqual(DesktopWorkspaces.directRepo(document: plain.absoluteString, title: "Codex", bundle: codex), plain.path)
+    }
+
+    @MainActor
+    func testCodexConfiguredFolderCannotOverrideAmbiguousSessionTitle() throws {
+        try withCodexThreads { home, first, second, writer in
+            let configured = home.appendingPathComponent("configured/Shared Title", isDirectory: true)
+            try FileManager.default.createDirectory(at: configured, withIntermediateDirectories: true)
+            checkEqual(sqlite3_exec(writer, """
+                INSERT INTO threads (name, cwd, updated_at) VALUES
+                    ('Shared Title', '\(first.path)', 3), ('Shared Title', '\(second.path)', 4);
+                """, nil, nil, nil), SQLITE_OK)
+            let detector = ActiveTargetDetector(configuredRepos: [configured.path], workspaceHome: home,
+                                                workspaceClock: { 10 })
+            checkNil(detector.desktopRepo(document: nil, title: "Shared Title — Codex", bundle: codex))
+            let explicit = detector.desktopRepo(document: configured.absoluteString,
+                                                title: "Shared Title — Codex", bundle: codex)
+            checkEqual(explicit?.repo, configured.path)
+            checkEqual(explicit?.repositorySource, .sessionUnlocated)
+        }
+    }
+
+    @MainActor
+    func testCodexDuplicateSessionTitleInOneProjectFailsClosed() throws {
+        try withCodexThreads { home, first, _, writer in
+            checkEqual(sqlite3_exec(writer, """
+                INSERT INTO threads (name, cwd, updated_at) VALUES
+                    ('Repeated title', '\(first.path)', 3), ('Repeated title', '\(first.path)', 4);
+                """, nil, nil, nil), SQLITE_OK)
+            let detector = ActiveTargetDetector(workspaceHome: home, workspaceClock: { 10 })
+            checkNil(detector.desktopRepo(document: nil, title: "Repeated title — Codex", bundle: codex))
+        }
+    }
+
+    func testAdvisorSessionDropsUnlocatedConversationHints() {
+        let app = AXUIElementCreateApplication(getpid())
+        let unresolved = ActiveTarget(
+            pid: getpid(), window: app, focus: nil, repo: "/fixture/project", frame: .zero,
+            acceptsPaste: false, secureInput: false, terminalSession: nil,
+            repositorySource: .sessionUnlocated, appBundle: codex,
+            windowTitle: "Shared title", sessionTitle: "Shared title")
+        let project = AdvisorSession.forTarget(unresolved)
+        checkEqual(project?.path, "/fixture/project")
+        checkNil(project?.key)
+        checkNil(project?.title)
+        checkNil(project?.app)
+
+        let resolved = ActiveTarget(
+            pid: getpid(), window: app, focus: nil, repo: "/fixture/project", frame: .zero,
+            acceptsPaste: false, secureInput: false, terminalSession: nil,
+            repositorySource: .window, appBundle: codex,
+            windowTitle: "Shared title", sessionTitle: "Shared title", sessionKey: "codex|thread-1")
+        let conversation = AdvisorSession.forTarget(resolved)
+        checkEqual(conversation?.key, "codex|thread-1")
+        checkEqual(conversation?.title, "Shared title")
+        checkEqual(conversation?.app, codex)
+        checkNil(AdvisorSession.forTarget(nil))
     }
 
     func testCodexIgnoresArchivedSubagentExecAndAttachedThreads() throws {

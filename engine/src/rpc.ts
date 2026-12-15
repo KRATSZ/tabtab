@@ -6,7 +6,7 @@ import { Completion } from "./completion";
 import { isSuggestionEvent, type HabitStore } from "./habits";
 import type { PromptLibrary } from "./library";
 import type { Precompute } from "./precompute";
-import { validMainlineSteps, type MainlineStore } from "./mainline";
+import { validNotes, validMap, validMainlineSteps, type MainlineStore } from "./mainline";
 import { PhraseMissing, validPhraseId, validPhraseName, validPhraseText, type PhraseStore } from "./phrases";
 
 const maxRequest = 512 * 1024;
@@ -48,14 +48,20 @@ const sessionFields = { sessionKey: 512, sessionTitle: 512, appBundle: 256, draf
 function sessionParams(params: Record<string, unknown>) {
   const repo = repoPath(params.repoPath);
   if (!repo || (params.force !== undefined && typeof params.force !== "boolean")
-    || (params.supportsVerification !== undefined && typeof params.supportsVerification !== "boolean")) return;
+    || (params.supportsVerification !== undefined && typeof params.supportsVerification !== "boolean")
+    || (params.hasDraft !== undefined && typeof params.hasDraft !== "boolean")) return;
   const ctx: Partial<Record<keyof typeof sessionFields, string | undefined>> = {};
   for (const field of Object.keys(sessionFields) as (keyof typeof sessionFields)[]) {
     const value = optional(params[field], sessionFields[field], field === "draftText" || field === "viewportText");
     if (!value.ok) return;
     ctx[field] = value.value;
   }
-  return { repo, ctx: { ...ctx, force: params.force === true, supportsVerification: params.supportsVerification === true } };
+  return { repo, ctx: {
+    ...ctx,
+    force: params.force === true,
+    supportsVerification: params.supportsVerification === true,
+    ...(params.hasDraft === undefined ? {} : { hasDraft: params.hasDraft }),
+  } };
 }
 
 const rpcError = (code: number, message: string, id: unknown = null) =>
@@ -219,16 +225,54 @@ export function router(precompute: Precompute, completion = new Completion(),
         if (!repo || !sessionKey.ok) return fail(-32602, "Expected an absolute repoPath and a valid sessionKey");
         return success(precompute.unwatch(repo, sessionKey.value));
       }
+      case "card.read": {
+        const repo = existingDirectory(params.repoPath);
+        const { threadId, appBundle } = params;
+        if (!repo || !identifier(threadId) || !identifier(appBundle)) return fail(-32602, "Invalid card request");
+        if (appBundle !== "com.openai.codex" && appBundle !== "com.deepseek.dsh") return success({ card: null });
+        return precompute.readCard(repo, appBundle, threadId, client).then(success);
+      }
+      case "advisor.read": {
+        const parsed = sessionParams(params);
+        const text = optional(params.text, 4000, true);
+        const history = optional(params.history, 8000, true);
+        const model = optional(params.model, 160);
+        const portfolio = params.portfolio === undefined ? true : typeof params.portfolio === "boolean";
+        if (!parsed || !existingDirectory(parsed.repo) || !text.ok || !history.ok || !model.ok)
+          return fail(-32602, "Invalid project question");
+        if (!portfolio) return fail(-32602, "Invalid portfolio flag");
+        if (!mainlines) return fail(-32603, "Mainline storage unavailable");
+        try {
+          const { sessionKey, sessionTitle, appBundle, draftText, hasDraft } = parsed.ctx;
+          // Advisor requests only carry the boolean draft state. A legacy
+          // draftText can still opt into the safe state, but its contents must
+          // never enter the advisor session or its evidence.
+          const advisorSession = { sessionKey, sessionTitle, appBundle,
+            hasDraft: hasDraft === true || Boolean(draftText?.trim()) };
+          return precompute.advise(parsed.repo, advisorSession, mainlines.project(parsed.repo),
+            { text: text.value, history: history.value, model: model.value?.trim(), portfolio: params.portfolio === true }, client)
+            .then(success, () => fail(-32603, "Project unavailable"));
+        } catch { return fail(-32603, "Project unavailable"); }
+      }
+      case "advisor.confirm": {
+        const repo = existingDirectory(params.repoPath);
+        if (!repo || !validNotes(params.notes) || !validMainlineSteps(params.steps)
+          || typeof params.revision !== "string" || (params.pinned !== undefined && typeof params.pinned !== "string"))
+          return fail(-32602, "Invalid project notes");
+        if (!mainlines) return fail(-32603, "Mainline storage unavailable");
+        try { return success(mainlines.confirm(repo, params.revision, params.notes, params.steps, params.pinned)); }
+        catch { return fail(-32603, "Project save failed"); }
+      }
       case "mainline.get":
       case "mainline.set": {
         const repo = existingDirectory(params.repoPath);
         const steps = method === "mainline.set" ? params.steps : [];
-        if (!repo || !validMainlineSteps(steps)) {
+        if (!repo || !validMainlineSteps(steps) || !validMap(params.map, steps)) {
           return fail(-32602, "Expected an existing absolute directory and valid mainline steps");
         }
         if (!mainlines) return fail(-32603, "Mainline storage unavailable");
         try {
-          return success(method === "mainline.get" ? mainlines.get(repo) : mainlines.set(repo, steps));
+          return success(method === "mainline.get" ? mainlines.get(repo) : mainlines.set(repo, steps, params.map));
         } catch {
           return fail(-32603, "Mainline storage failed");
         }

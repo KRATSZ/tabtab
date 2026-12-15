@@ -3,6 +3,16 @@ import PromptTab
 struct SuggestionFeedbackChecks {
     func testRefreshAndHideCountEachUnansweredDisplayOnce() {
         var feedback = SuggestionFeedback()
+        checkNil(feedback.show(["A"], at: 0))
+        checkNil(feedback.show(["A", "B"], at: 1))
+        checkNil(feedback.show(["A", "B", "C"], at: 2))
+        checkEqual(feedback.dismiss(at: 3)?.event, .dismissed)
+        checkNil(feedback.show([], at: 4))
+        checkNil(feedback.show(["A", "B"], at: 5))
+        checkEqual(feedback.adopt("B", expectedDraft: "B", at: 6).event, .adopted)
+        checkNil(feedback.show(["A", "B", "C"], at: 7))
+        checkNil(feedback.show([], at: 8))
+        feedback = SuggestionFeedback()
         checkNil(feedback.show(["First full suggestion", "Second suggestion"], at: 0))
         checkNil(feedback.show(["First full suggestion", "Second suggestion"], at: 1))
         let replaced = feedback.show(["New suggestion"], at: 2)

@@ -37,6 +37,11 @@ package struct SuggestionFeedback {
 
     package mutating func show(_ prompts: [String], at now: TimeInterval) -> Observation? {
         guard (display?.prompts ?? []) != prompts else { return nil }
+        // Streamed rows extend the same choice. Nobody rejected the first row.
+        if let current = display, prompts.starts(with: current.prompts) {
+            display = Display(prompts: prompts, interacted: current.interacted)
+            return nil
+        }
         let ignored = display?.interacted == false ? finish(.ignored, at: now) : nil
         display = prompts.isEmpty ? nil : Display(prompts: prompts)
         return ignored

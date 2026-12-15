@@ -92,7 +92,9 @@ final class SettingsWindows {
 struct SettingsView: View {
     @ObservedObject var model: SettingsModel
     @State var page: SettingsPage
+    @Environment(\.colorScheme) private var colorScheme
     var text: AppText { model.text }
+    private var accent: Color { PromptTabColors.accent(for: colorScheme) }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -107,9 +109,9 @@ struct SettingsView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 8)
                             .padding(.horizontal, 9)
-                            .foregroundStyle(item == page ? Color.accentColor : Color.primary)
+                            .foregroundStyle(item == page ? accent : Color.primary)
                             .background {
-                                if item == page { RoundedRectangle(cornerRadius: 8).fill(Color.accentColor.opacity(0.14)) }
+                                if item == page { RoundedRectangle(cornerRadius: 8).fill(accent.opacity(0.14)) }
                             }
                             .contentShape(Rectangle())
                     }
@@ -249,6 +251,13 @@ struct SettingsView: View {
                 Detail(text(status.messageKey))
             }
             Detail(text("Your API key is stored in macOS Keychain."))
+            Divider()
+            Toggle(text("Use cross-conversation advisor"), isOn: Binding(
+                get: { model.portfolioAdvisorEnabled },
+                set: model.setPortfolioAdvisorEnabled))
+            Detail(text(model.hasKey
+                ? "When enabled, the advisor sends a small scrubbed selection of older decisions with the current request. Original conversations stay on your Mac."
+                : "Add an API key above to use cross-conversation advice. It stays off until you turn it on."))
         }
     }
 
@@ -268,7 +277,7 @@ struct SettingsView: View {
         if let result = model.connection {
             switch result {
             case .success(let ms):
-                Label(text.format(result.message, String(ms)), systemImage: "checkmark.circle").foregroundStyle(.green)
+                Label(text.format(result.message, String(ms)), systemImage: "checkmark.circle").foregroundStyle(accent)
             case .failed(let message, let ms):
                 Label([text(message), ms.map { text.format("%@ ms", String($0)) }].compactMap { $0 }.joined(separator: "  "),
                       systemImage: "exclamationmark.circle").foregroundStyle(.orange)
@@ -325,7 +334,7 @@ struct SettingsView: View {
     private var about: some View {
         SettingsCard {
             HStack(spacing: 13) {
-                Image(systemName: "text.bubble.fill").font(.system(size: 32)).foregroundStyle(Color.accentColor)
+                Image(systemName: "text.bubble.fill").font(.system(size: 32)).foregroundStyle(accent)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Prompt Tab").font(.title2.weight(.semibold))
                     Detail(text.format("Version %@", model.version))
@@ -373,11 +382,9 @@ private struct MainlineSettings: View {
                         Detail(text(activity.rawValue))
                     }
                 }
-                if let message = model.mainlineMessage {
+                if model.mainlineDraft == nil, let message = model.mainlineMessage {
                     Detail(text(message))
-                    if model.mainlineDraft == nil {
-                        Button(text("Retry loading mainline")) { model.selectMainline(model.mainlinePath) }
-                    }
+                    Button(text("Retry loading mainline")) { model.selectMainline(model.mainlinePath) }
                 }
             }
         }
@@ -387,6 +394,34 @@ private struct MainlineSettings: View {
 
     private func editor(_ draft: MainlineDraft) -> some View {
         VStack(alignment: .leading, spacing: 6) {
+            Text(text("Original roadmap")).font(.headline)
+            Detail(text("Paste text or a diagram. Extract steps to replace the list below. The original stays on this Mac."))
+            TextEditor(text: Binding(get: { model.projectMap.original }, set: {
+                model.projectMap.original = $0
+            }))
+                .font(.system(size: 15, design: .monospaced))
+                .frame(height: 132)
+                .overlay(RoundedRectangle(cornerRadius: 5).stroke(.secondary.opacity(0.4)))
+                .accessibilityLabel(text("Original roadmap"))
+            HStack {
+                Button(text("Extract steps"), action: model.importOutline)
+                    .disabled(model.projectMap.original.isEmpty)
+                Spacer()
+                Button(text("Save mainline"), action: model.saveMainline)
+            }
+            if let message = model.mainlineMessage {
+                Text(text(message))
+                    .font(.system(size: 15, weight: .medium))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Picker(text("Current stage"), selection: Binding(get: { model.projectMap.pinned ?? "" }, set: {
+                model.projectMap.pinned = $0.isEmpty ? nil : $0
+            })) {
+                Text(text("Automatic from conversation")).tag("")
+                ForEach(draft.steps) { step in
+                    if !step.label.isEmpty { Text(step.label).tag(step.label) }
+                }
+            }
             ForEach(Array(draft.steps.enumerated()), id: \.element.id) { index, step in
                 let title = text.format("Step %@", String(index + 1))
                 HStack(spacing: 6) {
@@ -408,9 +443,12 @@ private struct MainlineSettings: View {
                 }
             }
             HStack {
-                Button(text("Add step")) { model.editMainline { $0.add() } }
+                Button(text("Add step")) { model.editMainline { $0.add() } }.disabled(draft.steps.count >= 12)
                 Spacer()
-                Button(text("Save mainline"), action: model.saveMainline)
+                if draft.steps.count > 4 {
+                    if let message = model.mainlineMessage { Detail(text(message)) }
+                    Button(text("Save mainline"), action: model.saveMainline)
+                }
             }
         }
         .disabled(model.mainlineActivity != nil)
@@ -452,6 +490,8 @@ struct ShortcutOptions: View {
 
 struct PermissionRows: View {
     @ObservedObject var model: SettingsModel
+    @Environment(\.colorScheme) private var colorScheme
+    private var accent: Color { PromptTabColors.accent(for: colorScheme) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -460,7 +500,7 @@ struct PermissionRows: View {
                     let granted = kind.granted(model.permissions)
                     HStack(alignment: .top, spacing: 12) {
                         Image(systemName: granted ? "checkmark.circle.fill" : "circle.dashed")
-                            .foregroundStyle(granted ? Color.green : Color.secondary)
+                            .foregroundStyle(granted ? accent : Color.secondary)
                             .padding(.top, 2)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(model.text(kind.title)).font(.headline)

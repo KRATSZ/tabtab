@@ -254,7 +254,7 @@ test("BYOK requests longer distinct suggestions and validates JSON limits", asyn
     expect(payload.messages.map((message: { role: string }) => message.role)).toEqual(["system", "user"]);
     for (const constraint of ["简体中文", "大白话", "最近会话末尾几轮", "Git 当前改动、最近提交", "未完成待办",
       "严禁编造", "2–3 条", "不能只给同一句加几个字", "单行", "12–28", `${promptLimits.main} 个汉字`, `${promptLimits.total} 个汉字`,
-      "50–90 字", "40–80 字", `${promptLimits.anchor} 个汉字`, "交付形式", "每条以动词开头", "禁止回答腔", "viewport",
+      "首条紧接最新一句", "不设最低字数", `${promptLimits.anchor} 个汉字`, "交付形式", "切换话题后忽略旧任务", "禁止回答腔", "viewport",
       "80 个汉字", "300 个 UTF-8 字节", "roadmap", "opening_goal", "recap_note", "120 个汉字"]) {
       expect(payload.messages[0].content).toContain(constraint);
     }

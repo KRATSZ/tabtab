@@ -24,8 +24,8 @@ package struct DraftSnapshot {
     package static func editableText(
         _ text: String, selection: NSRange, bundle: String, hasEmptyParagraph: @autoclosure () -> Bool
     ) -> String {
-        // Harness exposes a lone empty contenteditable paragraph as one newline at caret zero.
-        guard bundle == TargetPolicy.deepSeekHarness, text == "\n", selection == NSRange(location: 0, length: 0),
+        // Codex and Harness expose a lone empty contenteditable paragraph as one newline at caret zero.
+        guard (bundle == TargetPolicy.deepSeekHarness || bundle == TargetPolicy.codex), text == "\n", selection == NSRange(location: 0, length: 0),
             hasEmptyParagraph() else { return text }
         return ""
     }
