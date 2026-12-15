@@ -284,15 +284,8 @@ struct AdvisorView: View {
         }
     }
 
-    @State private var pinnedHeight: CGFloat = 0
-    @State private var detailHeight: CGFloat = 0
-
-    private func measure(_ height: Binding<CGFloat>) -> some View {
-        GeometryReader { geo in
-            Color.clear.onAppear { height.wrappedValue = ceil(geo.size.height) }
-                .onChange(of: geo.size.height) { height.wrappedValue = ceil($0) }
-        }
-    }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private let panelPadding: CGFloat = 16
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -306,21 +299,21 @@ struct AdvisorView: View {
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: card)
                     .frame(maxWidth: .infinity, alignment: .leading).padding(12)
                     .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
                     header
-                }.background(measure($pinnedHeight))
-                // The top stays visible even when expanded advice exceeds the available screen.
-                ScrollView {
-                    details.background(measure($detailHeight))
-                }
-                .frame(height: min(detailHeight, max(60, state.panelHeightLimit - pinnedHeight - 42)))
+                }.fixedSize(horizontal: false, vertical: true)
+                // Use the scroll view's ideal height in the same layout pass as the card.
+                // Only the details shrink to fit when the panel reaches the screen limit.
+                ScrollView { details }
             } else {
                 header
                 details
             }
         }
-        .font(.system(size: 14)).buttonStyle(.plain).tint(ink).padding(16)
+        .frame(maxHeight: state.sessionCard == nil ? nil : state.panelHeightLimit - 2 * panelPadding)
+        .font(.system(size: 14)).buttonStyle(.plain).tint(ink).padding(panelPadding)
         .frame(maxWidth: .infinity, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 17))
@@ -425,32 +418,42 @@ struct AdvisorView: View {
         }
     }
 
+    private var outdatedButton: some View {
+        Button("资料已变 ›") { page(.chat) }.foregroundStyle(warning).fixedSize()
+    }
+
     @ViewBuilder private func summary(_ r: AdvisorReport) -> some View {
         let suggestion = visibleSuggestion
-        VStack(alignment: .leading, spacing: 5) {
-            Text("当初为什么做").font(.system(size: 13, weight: .semibold)).foregroundStyle(ink)
-            if r.vision.isEmpty {
-                Text("我还没找到这个项目的初衷。").foregroundStyle(.secondary)
-            } else {
-                Text(Self.summaryBody(r.vision)).font(.system(size: 17, weight: .medium)).lineLimit(3).help(r.vision)
+        if state.showsReportRecap {
+            VStack(alignment: .leading, spacing: 5) {
+                Text("当初为什么做").font(.system(size: 13, weight: .semibold)).foregroundStyle(ink)
+                if r.vision.isEmpty {
+                    Text("我还没找到这个项目的初衷。").foregroundStyle(.secondary)
+                } else {
+                    Text(Self.summaryBody(r.vision)).font(.system(size: 17, weight: .medium)).lineLimit(3).help(r.vision)
+                }
             }
         }
         sessionNote(r, suggestion: suggestion)
-        if let current = r.current, !current.isEmpty {
-            HStack(spacing: 6) {
-                Image(systemName: "circle.fill").font(.system(size: 7)).foregroundStyle(ink)
-                Text("当前阶段 · \(current)").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+        if state.showsReportRecap {
+            if let current = r.current, !current.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "circle.fill").font(.system(size: 7)).foregroundStyle(ink)
+                    Text("当前阶段 · \(current)").font(.system(size: 13, weight: .medium)).foregroundStyle(.secondary)
+                }
             }
-        }
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Image(systemName: "clock.arrow.circlepath").foregroundStyle(ink)
-            VStack(alignment: .leading, spacing: 3) {
-                Text("做到哪了").font(.system(size: 13, weight: .semibold)).foregroundStyle(ink)
-                Text(Self.summaryBody(r.progress)).font(.system(size: 16))
-                    .lineLimit(Self.progressLineLimit(r.progress)).help(r.progress)
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Image(systemName: "clock.arrow.circlepath").foregroundStyle(ink)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("做到哪了").font(.system(size: 13, weight: .semibold)).foregroundStyle(ink)
+                    Text(Self.summaryBody(r.progress)).font(.system(size: 16))
+                        .lineLimit(Self.progressLineLimit(r.progress)).help(r.progress)
+                }
+                Spacer(minLength: 0)
+                if state.outdated { outdatedButton }
             }
-            Spacer(minLength: 0)
-            if state.outdated { Button("资料已变 ›") { page(.chat) }.foregroundStyle(warning).fixedSize() }
+        } else if state.outdated {
+            outdatedButton
         }
         let readonlyNext = readOnlyNext(r, suggestion: suggestion)
         // With an empty composer the reply card is the next step.  A separate

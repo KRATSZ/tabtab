@@ -6,6 +6,9 @@ enum PromptTabSelfCheck {
     @MainActor
     static func main() {
         run("AdvisorTests.testSessionCardDisplay") { checkTrue(AdvisorRegression.sessionCardDisplay()) }
+        run("AdvisorTests.testReadyCardHidesReportRecap") { checkTrue(AdvisorRegression.readyCardHidesReportRecap()) }
+        run("AdvisorTests.testDegradedCardKeepsReportRecap") { checkTrue(AdvisorRegression.degradedCardKeepsReportRecap()) }
+        run("AdvisorTests.testAbsentCardKeepsReportRecap") { checkTrue(AdvisorRegression.absentCardKeepsReportRecap()) }
         run("AdvisorTests.testSessionCardIsolation") { checkTrue(AdvisorRegression.sessionCardIsolation()) }
         run("AdvisorTests.testMatchedThreadAtoBtoARestoresOnlyA",
             AdvisorChecks().testMatchedThreadAtoBtoARestoresOnlyA)

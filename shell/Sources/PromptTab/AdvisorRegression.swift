@@ -44,6 +44,45 @@ package enum AdvisorRegression {
             && SessionCardResult.display(decode("null")) == nil
     }
 
+    private static func recapModel(matched: Bool = true) -> AdvisorModel {
+        let model = AdvisorModel()
+        model.prepare(path: "/A", session: session("/A", "codex|A"))
+        model.attachedPath = "/A"
+        model.attachedIdentityKnown = true
+        model.report = report(status: matched ? "matched" : "unmatched", thread: matched ? "A" : nil,
+                              progress: "已读到第二十二节。")
+        return model
+    }
+
+    package static func readyCardHidesReportRecap() -> Bool {
+        let model = recapModel()
+        var finish: (@MainActor (SessionCardResult?) -> Void)?
+        model.updateCard { _, done in finish = done; return {} }
+        guard model.sessionCard == .loading, model.showsReportRecap, model.canFill else { return false }
+        let context = model.fillContextKey
+        finish?(.init(card: .init(title: "整理课程", why: "方便复习。", progress: "已完成22/40节。", degraded: nil)))
+        return !model.showsReportRecap && model.report?.progress == "已读到第二十二节。"
+            && model.suggestion == "先核对结果。" && model.canFill && model.fillContextKey == context
+    }
+
+    package static func degradedCardKeepsReportRecap() -> Bool {
+        let model = recapModel()
+        model.updateCard { _, done in
+            done(.init(card: .init(title: "旧标题", why: "旧原因", progress: "旧进度", degraded: true)))
+            return {}
+        }
+        return model.sessionCard == .failed && model.showsReportRecap && model.canFill
+            && model.report?.vision == "减少漏读" && model.report?.progress == "已读到第二十二节。"
+    }
+
+    package static func absentCardKeepsReportRecap() -> Bool {
+        let model = recapModel(matched: false)
+        var requested = false
+        model.updateCard { _, _ in requested = true; return {} }
+        return !requested && model.sessionCard == nil && model.showsReportRecap && !model.canFill
+            && model.report?.vision == "减少漏读" && model.report?.progress == "已读到第二十二节。"
+    }
+
     package static func sessionCardIsolation() -> Bool {
         let model = AdvisorModel()
         var requests = [AdvisorRequest]()

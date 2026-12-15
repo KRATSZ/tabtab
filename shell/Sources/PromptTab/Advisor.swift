@@ -656,6 +656,10 @@ final class AdvisorModel: ObservableObject {
         didSet { UserDefaults.standard.set(model, forKey: "advisorModel") }
     }
     @Published private(set) var sessionCard: SessionCardResult.Display?
+    var showsReportRecap: Bool {
+        if case .ready = sessionCard { return false }
+        return true
+    }
     @Published var panelHeightLimit: CGFloat = 720
     private var cardScope: String?
     private var cardToken = UUID()
