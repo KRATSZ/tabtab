@@ -1,22 +1,26 @@
 import Carbon
 import Foundation
 
-/// Registers the summon shortcut with the Carbon hot key API.
-///
-/// A Carbon hot key needs neither Accessibility nor Input Monitoring, and it
-/// still fires while an input method owns text composition. That is why the
-/// summon key is not handled by the session event tap: Chinese input methods
-/// would swallow an Option chord before Prompt Tab ever saw it.
+/// Carbon delivers Option-Tab even when an input method owns text composition.
 final class SummonHotkey {
     private var hotKey: EventHotKeyRef?
     private var handler: EventHandlerRef?
+
+    typealias RegisterKey = (UInt32, UInt32, EventHotKeyID, UnsafeMutablePointer<EventHotKeyRef?>) -> OSStatus
+    private let registerKey: RegisterKey
+
+    init(registerKey: @escaping RegisterKey = { code, modifiers, identifier, reference in
+        RegisterEventHotKey(code, modifiers, identifier, GetApplicationEventTarget(), 0, reference)
+    }) {
+        self.registerKey = registerKey
+    }
 
     /// Called on the main queue when the user presses the shortcut.
     var action: (() -> Void)?
 
     var isRegistered: Bool { hotKey != nil }
 
-    func register(keyCode: UInt32 = UInt32(kVK_Space), modifiers: UInt32 = UInt32(optionKey)) -> Bool {
+    func register(keyCode: UInt32 = UInt32(kVK_Tab), modifiers: UInt32 = UInt32(optionKey)) -> Bool {
         guard !isRegistered else { return true }
         var eventType = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
@@ -34,8 +38,7 @@ final class SummonHotkey {
             return false
         }
         let identifier = EventHotKeyID(signature: OSType(0x5054_4142), id: 1)
-        let registered = RegisterEventHotKey(
-            keyCode, modifiers, identifier, GetApplicationEventTarget(), 0, &hotKey)
+        let registered = registerKey(keyCode, modifiers, identifier, &hotKey)
         guard registered == noErr else {
             hotKey = nil
             if let handler { RemoveEventHandler(handler) }

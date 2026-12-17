@@ -2,23 +2,26 @@ import AppKit
 import ServiceManagement
 import SwiftUI
 
-struct SupportedApp: Identifiable {
-    let id: String
-    let name: String
-    let terminal: Bool
+import ApplicationServices
 
-    static let all = [
-        Self(id: "com.openai.codex", name: "Codex", terminal: false),
-        Self(id: "com.todesktop.230313mzl4w4u92", name: "Cursor", terminal: false),
-        Self(id: TargetPolicy.devin, name: "Devin", terminal: false),
-        Self(id: TargetPolicy.deepSeekHarness, name: "DeepSeek Harness", terminal: false),
-        Self(id: "com.apple.Terminal", name: "Terminal", terminal: true),
-        Self(id: "com.googlecode.iterm2", name: "iTerm2", terminal: true),
-        Self(id: "com.mitchellh.ghostty", name: "Ghostty", terminal: true),
-        Self(id: "com.github.wez.wezterm", name: "WezTerm", terminal: true),
-    ]
+struct AppPermissions {
+    struct Status: Equatable {
+        let accessibility: Bool
+        let inputMonitoring: Bool
+        var allGranted: Bool { accessibility && inputMonitoring }
+    }
 
-    var configKey: String { terminal ? "terminalBundleIDs" : "desktopBundleIDs" }
+    var accessibilityAllowed: () -> Bool = AXIsProcessTrusted
+    var inputMonitoringAllowed: () -> Bool = CGPreflightListenEventAccess
+    var requestAccessibility: () -> Void = {
+        let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true]
+        _ = AXIsProcessTrustedWithOptions(options as CFDictionary)
+    }
+    var requestInputMonitoring: () -> Void = { _ = CGRequestListenEventAccess() }
+
+    func check() -> Status {
+        Status(accessibility: accessibilityAllowed(), inputMonitoring: inputMonitoringAllowed())
+    }
 }
 
 enum PermissionKind: CaseIterable {
@@ -30,17 +33,17 @@ enum PermissionKind: CaseIterable {
 
     var explanation: String {
         self == .accessibility
-            ? "Finds the active AI input and pastes the draft you choose."
-            : "Recognizes typing and shortcuts in supported AI inputs."
+            ? "Identifies the DeepSeek Harness or Codex window and uses visible text to distinguish conversations."
+            : "Recognizes Esc when the conversation card is open."
     }
 
-    func granted(_ status: InputPermissions.Status) -> Bool {
+    func granted(_ status: AppPermissions.Status) -> Bool {
         self == .accessibility ? status.accessibility : status.inputMonitoring
     }
 
     @MainActor
     func open(
-        permissions: InputPermissions = InputPermissions(),
+        permissions: AppPermissions = AppPermissions(),
         openSettings: (URL) -> Void = { _ = NSWorkspace.shared.open($0) }
     ) {
         let page: String
@@ -57,93 +60,35 @@ enum PermissionKind: CaseIterable {
     }
 }
 
-package enum KeyReadStatus: String {
-    case waiting = "Allow access to the API key in the system prompt. Using offline suggestions for now."
-    case failed = "Couldn’t read the AI service key. Using offline suggestions. You can enter it again in Settings."
+enum KeyReadStatus: String {
+    case waiting = "Allow access to the AI service key in the system prompt."
+    case failed = "Couldn’t read the AI service key. Enter it again in Settings."
 
-    package var messageKey: String { rawValue }
+    var messageKey: String { rawValue }
 }
 
 @MainActor
-package final class SettingsModel: ObservableObject {
+final class SettingsModel: ObservableObject {
     let text: AppText
     let store: SettingsStore
     let environment: [String: String]
     let version: String
     @Published private(set) var migration: MigrationState
 
-    @Published private(set) var shortcut: ShortcutMode
-    @Published private(set) var trigger: HUDTriggerMode
-    @Published private(set) var paused: Bool
-    @Published private(set) var numberShortcuts: Bool
-    @Published private(set) var largeMainlineText: Bool
-    @Published private(set) var portfolioAdvisorEnabled: Bool
     @Published private(set) var preset: ServicePreset
     @Published private(set) var fields: ServiceFields
-    @Published package private(set) var key = ""
-    @Published package private(set) var keyReadStatus: KeyReadStatus?
+    @Published private(set) var key = ""
+    @Published private(set) var keyReadStatus: KeyReadStatus?
     @Published private var keyDraft: String?
-    @Published private(set) var repositories: [String]
-    @Published private(set) var recent: [RecentRepository]
-    @Published private(set) var mainlinePath = ""
-    @Published private(set) var mainlineDraft: MainlineDraft?
-    @Published private(set) var mainlineActivity: MainlineActivity?
-    @Published private(set) var mainlineMessage: String?
-    @Published var phrasesOpening = 0
-    @Published private(set) var permissions = InputPermissions.Status(accessibility: false, inputMonitoring: false)
+    @Published private(set) var permissions = AppPermissions.Status(accessibility: false, inputMonitoring: false)
     @Published private(set) var restartNeeded = false
     @Published private(set) var loginStatus: SMAppService.Status?
-    @Published private(set) var installed: [String: NSImage]
-    @Published package private(set) var issue: String?
+    @Published private(set) var issue: String?
     @Published private(set) var connection: ConnectionResult?
     @Published private(set) var testing = false
-    @Published private(set) var habitsMessage: String?
-    @Published private(set) var clearingHabits = false
-    @Published private(set) var exportMessage: String?
 
     private var connectionTask: Task<Void, Never>?
     private var document: [String: Any]
-    private var mainlineRevision = 0
-    @Published var projectMap = ProjectMap() {
-        didSet { mainlineMessage = nil }
-    }
-    private var savedMap = ProjectMap()
-    private var savedMainlineSteps: [String] = []
-    private var routes: [String: FixedRoute] = [:]
-    private var unsaved: [String: (MainlineDraft, ProjectMap)] = [:]
-
-    func route(for path: String) -> FixedRoute? { routes[path] }
-
-    func rememberRoute(_ value: MainlineResult, for path: String) {
-        routes[path] = value.source == .manual && !value.steps.isEmpty
-            ? FixedRoute(map: value.map ?? ProjectMap(), steps: value.steps) : nil
-    }
-
-    func importOutline() {
-        let outline = projectMap.outline()
-        guard !outline.isEmpty, outline.count <= 12 else {
-            mainlineMessage = "Use 1–12 named steps. The original is unchanged."
-            return
-        }
-        mainlineDraft = MainlineDraft(outline)
-        projectMap.pinned = nil
-        mainlineMessage = "Check the steps below, then save."
-    }
-
-    enum MainlineActivity: String {
-        case loading = "Loading project mainline…"
-        case saving = "Saving project mainline…"
-    }
-
-    var getMainline: (String, @escaping @MainActor (Result<MainlineResult, Error>) -> Void) -> Void = {
-        _, reply in reply(.failure(RPCProblem.unavailable))
-    }
-    var setMainline: (String, [String], ProjectMap, @escaping @MainActor (Result<MainlineSaveResult, Error>) -> Void) -> Void = {
-        _, _, _, reply in reply(.failure(RPCProblem.unavailable))
-    }
-    var requestPhrases: (PhraseRequest, @escaping @MainActor (Result<PhraseRPCResult, Error>) -> Void) -> Void = {
-        _, reply in reply(.failure(RPCProblem.unavailable))
-    }
 
     private struct KeyWrite {
         let value: String
@@ -156,58 +101,41 @@ package final class SettingsModel: ObservableObject {
     private var keyRevision = 0
     private var keyReadPending = false
     private var keyWrites: [KeyWrite] = []
-    var generalChanged: () -> Void = {}
-    package var configChanged: (Bool) -> Void = { _ in }
+    var configChanged: (Bool) -> Void = { _ in }
     var restart: () -> Void = {}
-    var clearHabits: (@escaping (Bool) -> Void) -> Void = { $0(false) }
-    var diagnosticState: () -> String = { "starting" }
-    package var engineEnvironment: [String: String] {
+    var engineEnvironment: [String: String] {
         var result = environment
         // An empty override keeps the child offline even before legacy config is cleaned up.
         if result["API_KEY"] == nil { result["API_KEY"] = key.trimmed }
+        if result["MODEL"] == nil, document["MODEL"] == nil, !fields.model.trimmed.isEmpty {
+            result["MODEL"] = fields.model.trimmed
+        }
         return result
     }
     var usesEnvironment: Bool {
-        ["BASE_URL", "API_KEY", "MODEL", "COMPLETION_MODEL"].contains { environment[$0] != nil }
+        ["BASE_URL", "API_KEY", "MODEL"].contains { environment[$0] != nil }
     }
 
-    package init(
+    init(
         store: SettingsStore, text: AppText = AppText(), environment: [String: String] = [:],
-        installed: [String: NSImage] = [:], version: String = "0.2.0", loginStatus: SMAppService.Status? = nil,
+        version: String = "0.9.0", loginStatus: SMAppService.Status? = nil,
         loadKeyOnInit: Bool = true
     ) {
         self.store = store
         self.text = text
         self.environment = environment
         self.version = version
-        self.installed = installed
         self.loginStatus = loginStatus
         migration = store.migrationState
         let config = (try? store.document()) ?? [:]
         document = config
         let selected = (config["servicePreset"] as? String).flatMap(ServicePreset.init)
-        let hasServiceFields = ["BASE_URL", "MODEL", "COMPLETION_MODEL"].contains { config[$0] != nil }
+        let hasServiceFields = ["BASE_URL", "MODEL"].contains { config[$0] != nil }
         let initialFields = selected == nil && !hasServiceFields ? ServicePreset.openAI.fields : store.fields(in: config)
         fields = initialFields
         preset = selected ?? (initialFields.base.isEmpty ? .openAI :
             ServicePreset.allCases.first { $0.fields.base == initialFields.base } ?? .custom)
-        shortcut = store.shortcut
-        trigger = store.trigger
-        paused = store.paused
-        numberShortcuts = store.numberShortcuts
-        largeMainlineText = store.largeMainlineText
-        portfolioAdvisorEnabled = store.portfolioAdvisorEnabled
-        repositories = config["repositories"] as? [String] ?? []
-        recent = RecentRepository.load(store.defaults)
         if loadKeyOnInit { refreshKey() }
-    }
-
-    func refreshPlatform() {
-        let workspace = NSWorkspace.shared
-        installed = Dictionary(uniqueKeysWithValues: SupportedApp.all.compactMap { app in
-            workspace.urlForApplication(withBundleIdentifier: app.id).map { (app.id, workspace.icon(forFile: $0.path)) }
-        })
-        refreshLoginStatus()
     }
 
     func refreshLoginStatus() {
@@ -229,7 +157,7 @@ package final class SettingsModel: ObservableObject {
         }
     }
 
-    func updatePermissions(_ status: InputPermissions.Status, initial: Bool = false) {
+    func updatePermissions(_ status: AppPermissions.Status, initial: Bool = false) {
         guard permissions != status else { return }
         if !initial, (!permissions.accessibility && status.accessibility) || (!permissions.inputMonitoring && status.inputMonitoring) {
             restartNeeded = true
@@ -237,160 +165,11 @@ package final class SettingsModel: ObservableObject {
         permissions = status
     }
 
-    func record(_ target: ActiveTarget) {
-        let item = RecentRepository(path: target.repo, source: target.repositorySource)
-        if recent.first != item { recent = RecentRepository.record(item, in: store.defaults) }
-    }
-
-    var mainlinePaths: [String] {
-        var seen: Set<String> = []
-        return (recent.map(\.path) + repositories).filter { seen.insert($0).inserted }
-    }
-
-    func openMainline(refresh: Bool = false) {
-        if !mainlinePaths.contains(mainlinePath) {
-            selectMainline(mainlinePaths.first ?? "")
-        } else if refresh, mainlineActivity == nil,
-                  mainlineDraft == nil || (mainlineDraft?.steps.map(\.label) == savedMainlineSteps && projectMap == savedMap) {
-            selectMainline(mainlinePath)
-        }
-    }
-
-    func selectMainline(_ path: String) {
-        guard mainlineActivity != .saving else { return }
-        if let draft = mainlineDraft, draft.steps.map(\.label) != savedMainlineSteps || projectMap != savedMap {
-            unsaved[mainlinePath] = (draft, projectMap)
-        }
-        mainlineRevision += 1
-        let revision = mainlineRevision
-        mainlinePath = path
-        mainlineDraft = nil
-        mainlineMessage = nil
-        mainlineActivity = path.isEmpty ? nil : .loading
-        guard !path.isEmpty else { return }
-        getMainline(path) { [weak self] result in
-            guard let self, self.mainlineRevision == revision else { return }
-            self.mainlineActivity = nil
-            switch result {
-            case .success(let value):
-                self.savedMainlineSteps = value.steps
-                self.rememberRoute(value, for: path)
-                self.savedMap = value.map ?? ProjectMap()
-                let edits = self.unsaved.removeValue(forKey: path)
-                self.projectMap = edits?.1 ?? self.savedMap
-                self.mainlineDraft = edits?.0 ?? MainlineDraft(value.steps)
-            case .failure:
-                self.mainlineMessage = "The project mainline is temporarily unavailable."
-            }
-        }
-    }
-
-    func editMainline(_ edit: (inout MainlineDraft) -> Void) {
-        guard mainlineActivity == nil, var draft = mainlineDraft else { return }
-        let pin = draft.steps.first { $0.label == projectMap.pinned }?.id
-        edit(&draft)
-        projectMap.pinned = draft.steps.first { $0.id == pin }?.label
-        mainlineDraft = draft
-        mainlineMessage = nil
-    }
-
-    func saveMainline() {
-        guard mainlineActivity == nil, let draft = mainlineDraft, !mainlinePath.isEmpty else { return }
-        do {
-            let steps = try draft.stepsForSave()
-            guard projectMap.original.utf16.count <= 16384 else {
-                mainlineMessage = "The diagram is too long. Shorten it to 16,384 characters."
-                return
-            }
-            guard steps.count <= 12, !steps.isEmpty || projectMap.original.isEmpty else {
-                mainlineMessage = "Use 1–12 named steps. The original is unchanged."
-                return
-            }
-            var map = projectMap
-            map.pinned = map.pinned?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let path = mainlinePath
-            mainlineActivity = .saving
-            mainlineMessage = nil
-            setMainline(path, steps, map) { [weak self] result in
-                guard let self else { return }
-                self.mainlineActivity = nil
-                switch result {
-                case .success(let value) where value.ok:
-                    self.savedMap = map
-                    self.projectMap = map
-                    self.routes[path] = value.steps.isEmpty ? nil : FixedRoute(map: map, steps: value.steps)
-                    self.savedMainlineSteps = value.steps
-                    self.mainlineDraft = MainlineDraft(value.steps)
-                    self.mainlineMessage = "Project mainline saved."
-                case .failure(let fault as RPCFault) where fault.code == -32601:
-                    self.mainlineMessage = "The project mainline is temporarily unavailable."
-                case .failure(let fault as RPCFault) where fault.code == -32602:
-                    self.mainlineMessage = "Check the project and step names, then try saving again."
-                default:
-                    self.mainlineMessage = "Couldn’t save the project mainline. Try again."
-                }
-            }
-        } catch let error as MainlineDraft.Validation {
-            mainlineMessage = error.rawValue
-        } catch {
-            mainlineMessage = "Couldn’t save the project mainline. Try again."
-        }
-    }
-
-    func setShortcut(_ selection: ShortcutMode) {
-        shortcut = selection
-        store.shortcut = selection
-        generalChanged()
-    }
-
-    func setTrigger(_ selection: HUDTriggerMode) {
-        trigger = selection
-        store.trigger = selection
-        generalChanged()
-    }
-
-    func setPaused(_ value: Bool) {
-        paused = value
-        store.paused = value
-        generalChanged()
-    }
-
-    func setNumberShortcuts(_ value: Bool) {
-        numberShortcuts = value
-        store.numberShortcuts = value
-        generalChanged()
-    }
-
-    func setLargeMainlineText(_ value: Bool) {
-        largeMainlineText = value
-        store.largeMainlineText = value
-        generalChanged()
-    }
-
-    func setPortfolioAdvisorEnabled(_ value: Bool) {
-        portfolioAdvisorEnabled = value
-        store.portfolioAdvisorEnabled = value
-        generalChanged()
-    }
-
-    func isEnabled(_ app: SupportedApp) -> Bool {
-        guard let list = document[app.configKey] as? [String] else { return true }
-        return list.contains(app.id)
-    }
-
-    func setEnabled(_ enabled: Bool, app: SupportedApp) {
-        guard save(reloadEngine: !app.terminal, { config in
-            let old = config[app.configKey] as? [String] ?? SupportedApp.all.filter { $0.terminal == app.terminal }.map(\.id)
-            config[app.configKey] = enabled ? old.filter { $0 != app.id } + [app.id] : old.filter { $0 != app.id }
-        }) else { return }
-        objectWillChange.send()
-    }
-
     func choosePreset(_ preset: ServicePreset) {
         updateFields(preset.fields, preset: preset)
     }
 
-    package func setField(_ field: WritableKeyPath<ServiceFields, String>, to value: String) {
+    func setField(_ field: WritableKeyPath<ServiceFields, String>, to value: String) {
         var edited = fields
         edited[keyPath: field] = value
         updateFields(edited, preset: field == \.base ? .custom : preset)
@@ -398,10 +177,9 @@ package final class SettingsModel: ObservableObject {
 
     private func updateFields(_ fields: ServiceFields, preset: ServicePreset) {
         let previous = effectiveFields
-        guard save(reloadEngine: true, notify: false, { config in
+        guard save({ config in
             config["BASE_URL"] = fields.base
-            config["MODEL"] = fields.brief
-            config["COMPLETION_MODEL"] = fields.continuation
+            config["MODEL"] = fields.model
             config["servicePreset"] = preset.rawValue
         }) else { return }
         self.fields = fields
@@ -420,11 +198,10 @@ package final class SettingsModel: ObservableObject {
 
     private var effectiveFields: ServiceFields {
         let base = environment["BASE_URL"] ?? (preset == .custom && fields.base.trimmed.isEmpty ? "https://" : fields.base)
-        return ServiceFields(base: base, brief: environment["MODEL"] ?? fields.brief,
-                      continuation: environment["COMPLETION_MODEL"] ?? fields.continuation)
+        return ServiceFields(base: base, model: environment["MODEL"] ?? fields.model)
     }
 
-    package func refreshKey() {
+    func refreshKey() {
         guard !keychainStopped, !savingKey, environment["API_KEY"] == nil else { return }
         keyRevision += 1
         keyReadPending = effectiveFields.account != nil
@@ -432,10 +209,10 @@ package final class SettingsModel: ObservableObject {
         runKeychainWork()
     }
 
-    package var savingKey: Bool { keyDraft != nil }
+    var savingKey: Bool { keyDraft != nil }
     var keyInput: String { keyDraft ?? key }
 
-    package func setKey(_ value: String) {
+    func setKey(_ value: String) {
         guard !keychainStopped, let account = effectiveFields.account, environment["API_KEY"] == nil else {
             issue = SettingsFailure.invalidAddress.message
             return
@@ -514,7 +291,7 @@ package final class SettingsModel: ObservableObject {
         }
     }
 
-    package func stopKeychainWork() {
+    func stopKeychainWork() {
         keychainStopped = true
         keyReadPending = false
         keyWrites.removeAll()
@@ -543,44 +320,11 @@ package final class SettingsModel: ObservableObject {
 
     var hasKey: Bool { !(environment["API_KEY"] ?? key).trimmed.isEmpty }
 
-    func addRepository(from window: NSWindow?) {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.message = text("Choose a folder in a Git repository.")
-        guard let window else { return }
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let url = panel.url else { return }
-            self?.addRepository(url)
-        }
-    }
-
-    func addRepository(_ url: URL) {
-        guard let root = ActiveTargetDetector.repoRoot(url.path) else {
-            issue = "No Git repository was found in that folder."
-            return
-        }
-        guard !repositories.contains(root) else { return }
-        setRepositories(repositories + [root])
-    }
-
-    func removeRepository(_ path: String) {
-        setRepositories(repositories.filter { $0 != path })
-    }
-
-    private func setRepositories(_ values: [String]) {
-        guard save(reloadEngine: false, { $0["repositories"] = values }) else { return }
-        repositories = values
-    }
-
-    private func save(
-        reloadEngine: Bool, notify: Bool = true, _ edit: (inout [String: Any]) -> Void
-    ) -> Bool {
+    private func save(_ edit: (inout [String: Any]) -> Void) -> Bool {
         do {
             try store.change(preservingLegacyKey: true, edit)
             document = try store.document()
             if issue != SettingsFailure.keychain.message { issue = nil }
-            if notify { configChanged(reloadEngine) }
             return true
         } catch {
             issue = (error as? SettingsFailure ?? .config).message
@@ -588,39 +332,4 @@ package final class SettingsModel: ObservableObject {
         }
     }
 
-    func clearUsage() {
-        guard !clearingHabits else { return }
-        clearingHabits = true
-        clearHabits { [weak self] success in
-            self?.clearingHabits = false
-            self?.habitsMessage = success ? "Habit history cleared." : "Couldn’t clear habit history. Try again when the engine is ready."
-        }
-    }
-
-    func diagnostics() throws -> Data {
-        try JSONSerialization.data(withJSONObject: [
-            "version": version,
-            "macOS": ProcessInfo.processInfo.operatingSystemVersionString,
-            "engine": diagnosticState(),
-            "paused": paused,
-            "shortcut": shortcut.rawValue,
-            "trigger": trigger.rawValue,
-            "accessibility": permissions.accessibility,
-            "inputMonitoring": permissions.inputMonitoring,
-            "cloudConfigured": hasKey,
-        ], options: [.prettyPrinted, .sortedKeys])
-    }
-
-    func exportDiagnostics(from window: NSWindow?) {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = "PromptTab-diagnostics.json"
-        guard let window else { return }
-        panel.beginSheetModal(for: window) { [weak self] response in
-            guard response == .OK, let path = panel.url, let self else { return }
-            do {
-                try self.diagnostics().write(to: path, options: .atomic)
-                self.exportMessage = "Diagnostics exported."
-            } catch { self.exportMessage = "Couldn’t export diagnostics. Choose a writable folder and try again." }
-        }
-    }
 }

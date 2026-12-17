@@ -1,564 +1,280 @@
 import AppKit
 import ApplicationServices
 import Carbon
-import ProcessProbe
-import os
 
-package enum RepositorySource: String, Codable {
-    case terminal, window, session, sessionUnlocated
+struct CardElements {
+    var selectedRow: AXUIElement?
+    var workspaceName: String?
+    var messageArea: AXUIElement?
+    var composer: AXUIElement?
 
-    var title: String {
-        switch self {
-        case .terminal: return "Terminal working directory"
-        case .window: return "Window title or document"
-        case .session: return "Session"
-        case .sessionUnlocated: return "Unresolved session, showing workspace"
-        }
+    var stillSelected: Bool {
+        guard let selectedRow else { return true }
+        AXUIElementSetMessagingTimeout(selectedRow, 0.04)
+        return AXRead.attribute(selectedRow, kAXSelectedAttribute) == true
     }
 }
 
-struct RecentRepository: Codable, Equatable, Identifiable {
-    let path: String
-    let source: RepositorySource
-    var id: String { path }
-
-    static let defaultsKey = "PromptTab.recentRepositories"
-
-    static func load(_ defaults: UserDefaults) -> [Self] {
-        guard let data = defaults.data(forKey: defaultsKey) else { return [] }
-        return (try? JSONDecoder().decode([Self].self, from: data)) ?? []
-    }
-
-    static func record(_ item: Self, in defaults: UserDefaults) -> [Self] {
-        let existing = load(defaults)
-        guard existing.first != item else { return existing }
-        let updated = [item] + existing.filter { $0.path != item.path }.prefix(11)
-        defaults.set(try? JSONEncoder().encode(updated), forKey: defaultsKey)
-        return updated
-    }
-}
-
-package struct ActiveTarget {
+// AX handles are immutable references. Cross-process reads run on a worker queue.
+struct ActiveTarget: @unchecked Sendable {
     let pid: pid_t
     let window: AXUIElement
-    let focus: AXUIElement?
-    package let repo: String
+    let repo: String?
     let frame: CGRect
-    /// Frame of the focused input element, in AX (top-left origin) coordinates.
-    /// Nil when the app does not expose one; the HUD then falls back to the window.
-    let inputFrame: CGRect?
-    let acceptsPaste: Bool
     let secureInput: Bool
-    let terminalSession: TTYSession?
-    package let repositorySource: RepositorySource
-    package let appBundle: String
-    package let windowTitle: String
-    /// Pure session title with the app suffix removed, when the title carries one.
-    package let sessionTitle: String?
-    package let sessionKey: String
+    let inputFrame: CGRect?
+    let appBundle: String
+    let windowTitle: String
+    let windowDocument: String?
+    let elements: CardElements
 
-    package init(
-        pid: pid_t, window: AXUIElement, focus: AXUIElement?, repo: String, frame: CGRect,
-        acceptsPaste: Bool, secureInput: Bool, terminalSession: TTYSession?, repositorySource: RepositorySource? = nil,
-        inputFrame: CGRect? = nil, appBundle: String = "", windowTitle: String = "", sessionTitle: String? = nil,
-        sessionKey: String? = nil
-    ) {
-        self.pid = pid
-        self.window = window
-        self.focus = focus
-        self.repo = repo
-        self.frame = frame
-        self.inputFrame = inputFrame
-        self.acceptsPaste = acceptsPaste
-        self.secureInput = secureInput
-        self.terminalSession = terminalSession
-        self.repositorySource = repositorySource ?? (terminalSession == nil ? .window : .terminal)
-        self.appBundle = appBundle
-        self.windowTitle = windowTitle
-        self.sessionTitle = sessionTitle
-        self.sessionKey =
-            sessionKey
-            ?? Self.makeSessionKey(
-                appBundle: appBundle, windowTitle: windowTitle, sessionTitle: sessionTitle,
-                terminalSession: terminalSession, windowIdentifier: Self.windowIdentifier(window))
-    }
+    var sessionTitle: String? { DesktopWorkspaces.sessionTitle(windowTitle: windowTitle, bundle: appBundle) }
 
-    package func projectLabel(_ text: AppText) -> String {
-        let repoName = URL(fileURLWithPath: repo).lastPathComponent
-        if repositorySource == .sessionUnlocated {
-            return "\(text("Session not identified")) · \(repoName)"
-        }
-        guard let sessionTitle, sessionTitle.caseInsensitiveCompare(repoName) != .orderedSame else { return repoName }
-        return "\(sessionTitle) · \(repoName)"
-    }
-
-    package var contextSessionKey: String? {
-        guard repositorySource == .sessionUnlocated else { return sessionKey }
-        guard appBundle == TargetPolicy.codex else { return nil }
-        // Keep a live draft scoped to its window and title even when the transcript couldn't be identified.
-        return "\(appBundle)|unresolved-\(pid)-\(Self.windowIdentifier(window))-\(String(windowTitle.hashValue, radix: 16))"
-    }
-
-    /// `bundle|session` — one repo can host many sessions, and one session exists in one app only.
-    package static func makeSessionKey(
-        appBundle: String, windowTitle: String, sessionTitle: String?, terminalSession: TTYSession?,
-        windowIdentifier: String
-    ) -> String {
-        let identity: String
-        if let sessionTitle, !sessionTitle.isEmpty {
-            identity = sessionTitle
-        } else if let terminalSession {
-            identity = terminalSession.fingerprint
-        } else if !windowTitle.isEmpty {
-            identity = windowTitle
-        } else {
-            identity = windowIdentifier
-        }
-        // The key travels to the engine as an opaque string, so it must survive its validation.
-        return sanitizedKeyPart(appBundle) + "|" + sanitizedKeyPart(identity)
-    }
-
-    private static func sanitizedKeyPart(_ value: String) -> String {
-        let controls = CharacterSet.controlCharacters
-        let cleaned = String(String.UnicodeScalarView(value.unicodeScalars.filter { !controls.contains($0) }))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return String(cleaned.prefix(DesktopWorkspaces.sessionTitleLimit))
-    }
-
-    /// Windows are compared with `CFEqual`, so `CFHash` gives a stable fallback identity.
-    package static func windowIdentifier(_ window: AXUIElement) -> String {
-        "window-" + String(CFHash(window), radix: 16)
-    }
-
-    package func sameSwitch(as other: ActiveTarget) -> Bool {
-        pid == other.pid && repo == other.repo && sessionKey == other.sessionKey && appBundle == other.appBundle
-            && contextSessionKey == other.contextSessionKey && CFEqual(window, other.window)
-            && terminalSession == other.terminalSession
-    }
-
-    package func sameDestination(as other: ActiveTarget) -> Bool {
-        sameSwitch(as: other) && sameFocus(as: other)
-    }
-
-    func precedingDraftText() -> (text: String, selecting: Bool)? {
-        // If the last UTF-16 unit is half of a surrogate pair, ask for both units.
-        textBeforeCursor(utf16Length: 1) ?? textBeforeCursor(utf16Length: 2)
-    }
-
-    // Terminal AX ranges can refer to scrollback, not the agent's composer.
-    func textBeforeCursor(utf16Length: Int) -> (text: String, selecting: Bool)? {
-        guard terminalSession == nil, let focus, let selection = AXRead.selectedRange(focus) else { return nil }
-        if selection.length > 0 { return ("", true) }
-        let length = min(utf16Length, selection.location)
-        return AXRead.text(focus, in: NSRange(location: selection.location - length, length: length)).map {
-            ($0, false)
-        }
-    }
-
-    private func sameFocus(as other: ActiveTarget) -> Bool {
-        guard let focus, let otherFocus = other.focus else { return focus == nil && other.focus == nil }
-        return CFEqual(focus, otherFocus)
+    func sameSwitch(as other: ActiveTarget) -> Bool {
+        pid == other.pid && appBundle == other.appBundle && CFEqual(window, other.window)
+            && repo == other.repo && windowTitle == other.windowTitle && windowDocument == other.windowDocument
     }
 }
 
-/// Hard limits for the optional viewport read: cheap, bounded, and never on the main thread.
 private enum ViewportLimits {
-    static let textLimit = 1200
-    static let refreshInterval: TimeInterval = 1.5
-    static let budget: TimeInterval = 0.5
-    static let messagingTimeout: Float = 0.15
-    static let elementLimit = 24
-    static let pieceLimit = 8
-}
-
-package enum SessionSwitch {
-    package static func isSwitch(from previous: ActiveTarget?, to current: ActiveTarget?) -> Bool {
-        previous?.pid != current?.pid || previous?.repo != current?.repo || previous?.sessionKey != current?.sessionKey
-            || previous?.appBundle != current?.appBundle || previous?.contextSessionKey != current?.contextSessionKey
-    }
+    static let budget: TimeInterval = 0.45
+    static let elementLimit = 640
 }
 
 @MainActor
-package final class ActiveTargetDetector {
-    private let summonLog = Logger(subsystem: "com.prompttab.app", category: "Summon")
-    private var policy: TargetPolicy
-    private var configuredRepos: [String]
-    private let defaults: UserDefaults
-    private var memory: [String: [String]] = [:]
-    private struct WorkspaceCacheEntry {
-        let updated: TimeInterval
-        let title: String?
-        let lastSynchronousRefresh: TimeInterval?
-        let storeSignature: String?
-        let values: [DesktopWorkspace]
-    }
-    private var desktopWorkspaces: [String: WorkspaceCacheEntry] = [:]
-    private var loadingWorkspaces: Set<String> = []
+final class ActiveTargetDetector {
     private let workspaceHome: URL
-    private let workspaceClock: () -> TimeInterval
 
-    init(
-        config: ShellConfig, defaults: UserDefaults = .standard,
-        workspaceHome: URL = FileManager.default.homeDirectoryForCurrentUser,
-        workspaceClock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
-    ) {
-        self.defaults = defaults
+    init(workspaceHome: URL = FileManager.default.homeDirectoryForCurrentUser) {
         self.workspaceHome = workspaceHome
-        self.workspaceClock = workspaceClock
-        policy = Self.policy(config)
-        configuredRepos = config.repositories ?? []
     }
 
-    package convenience init(workspaceHome: URL, workspaceClock: @escaping () -> TimeInterval) {
-        self.init(config: ShellConfig(), workspaceHome: workspaceHome, workspaceClock: workspaceClock)
-    }
-
-    package convenience init(configuredRepos: [String], workspaceHome: URL,
-                              workspaceClock: @escaping () -> TimeInterval) {
-        var config = ShellConfig()
-        config.repositories = configuredRepos
-        self.init(config: config, workspaceHome: workspaceHome, workspaceClock: workspaceClock)
-    }
-
-    private static func policy(_ config: ShellConfig) -> TargetPolicy {
-        TargetPolicy(desktopBundles: config.desktopBundleIDs.map(Set.init) ?? TargetPolicy.desktopDefaults,
-                     terminalBundles: config.terminalBundleIDs.map(Set.init) ?? TargetPolicy.terminalBundles)
-    }
-
-    func configure(_ config: ShellConfig) {
-        policy = Self.policy(config)
-        configuredRepos = config.repositories ?? []
-    }
-
-    func focusedWindowFrame(pid: pid_t) -> CGRect? {
-        guard AXIsProcessTrusted() else { return nil }
-        guard let window: AXUIElement = AXRead.attribute(AXRead.application(pid), kAXFocusedWindowAttribute) else { return nil }
-        return elementFrame(window)
-    }
-
-    func watchedApplication() -> NSRunningApplication? {
-        watchedApplication(in: NSWorkspace.shared.frontmostApplication)
-    }
-
-    func watchedApplication(in candidate: NSRunningApplication?) -> NSRunningApplication? {
-        guard AXIsProcessTrusted(), let app = candidate,
-            let bundle = app.bundleIdentifier,
-            policy.desktopBundles.contains(bundle) || policy.enabledTerminalBundles.contains(bundle)
-        else { return nil }
-        return app
-    }
-
-    private struct ViewportRead: @unchecked Sendable {
-        let pid: pid_t
-        let window: AXUIElement
-        let focus: AXUIElement?
-        let secure: Bool
-        let excludesComposer: Bool
-    }
-
-    private var viewportCache: (sessionKey: String, readAt: TimeInterval, value: String?)?
-    private var readingViewport = false
-
-    /// Cached tail of the readable text. A stale entry is refreshed on a background queue so the
-    /// 0.35 s UI tick never waits on another app, and reads happen at most once per 1.5 s per session.
-    func viewportText(for target: ActiveTarget) -> String? {
-        // Terminals expose scrollback, not a conversation; their context comes from the repo itself.
-        guard !target.secureInput, target.terminalSession == nil else { return nil }
-        let now = ProcessInfo.processInfo.systemUptime
-        let sessionKey = target.contextSessionKey ?? target.sessionKey
-        let cached = viewportCache.flatMap { $0.sessionKey == sessionKey ? $0 : nil }
-        guard cached.map({ now - $0.readAt >= ViewportLimits.refreshInterval }) ?? true else { return cached?.value }
-        guard !readingViewport else { return cached?.value }
-        readingViewport = true
-        let request = ViewportRead(
-            pid: target.pid, window: target.window, focus: target.focus, secure: target.secureInput,
-            excludesComposer: DesktopDraft.isTarget(target))
-        DispatchQueue.global(qos: .utility).async {
-            let value = Self.readViewportText(request)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.readingViewport = false
-                self.viewportCache = (sessionKey, ProcessInfo.processInfo.systemUptime, value)
-            }
-        }
-        return cached?.value
-    }
-
-    /// Reads the tail of the last text region exposed by the focused window.
-    /// Bounded by element count and a hard wall-clock budget, with a short AX messaging timeout.
-    nonisolated private static func readViewportText(_ request: ViewportRead) -> String? {
-        let limits = ViewportLimits.self
-        guard request.pid > 0, request.pid != getpid(), !request.secure, !IsSecureEventInputEnabled() else {
-            return nil
-        }
-        let budget = AXRead.Budget(deadline: ProcessInfo.processInfo.systemUptime + limits.budget, timeout: limits.messagingTimeout)
-        AXUIElementSetMessagingTimeout(request.window, limits.messagingTimeout)
-        var candidates: [AXUIElement] = []
-        if let focus = request.focus, !request.excludesComposer {
-            AXUIElementSetMessagingTimeout(focus, limits.messagingTimeout)
-            candidates.append(focus)
-        }
-        // One level below the window reaches a chat view's newest message without a deep AX walk.
-        if let children: [AXUIElement] = AXRead.attribute(request.window, kAXChildrenAttribute) {
-            candidates.append(contentsOf: children.prefix(limits.elementLimit))
-        }
-        if request.excludesComposer {
-            guard let focus = request.focus,
-                let chain = composerChain(from: focus, to: request.window, budget: budget)
-            else { return nil }
-            candidates = DesktopDraft.excludingComposer(from: candidates, chain: chain, equal: CFEqual)
-        }
-        var pieces: [String] = []
-        for element in candidates {
-            guard budget.prepare(element) else { break }
-            if let piece = viewportPiece(element) { pieces.append(piece) }
-        }
-        guard !pieces.isEmpty else { return nil }
-        let joined = pieces.suffix(limits.pieceLimit).joined(separator: "\n")
-        return String(joined.suffix(limits.textLimit))
-    }
-
-    nonisolated private static func viewportPiece(_ element: AXUIElement) -> String? {
-        guard let role: String = AXRead.attribute(element, kAXRoleAttribute),
-            [kAXTextAreaRole, kAXTextFieldRole, kAXStaticTextRole].contains(role),
-            (AXRead.attribute(element, kAXSubroleAttribute) as String?) != kAXSecureTextFieldSubrole,
-            let value: String = AXRead.attribute(element, kAXValueAttribute), !value.isEmpty
-        else { return nil }
-        let controls = CharacterSet.controlCharacters
-        let sanitized = String(String.UnicodeScalarView(value.unicodeScalars.filter {
-            !controls.contains($0) || $0.value == 0x0A || $0.value == 0x09
-        }))
-        let trimmed = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    /// Exclude aggregate text exposed by the composer's ancestor in the window's first level.
-    nonisolated private static func composerChain(
-        from focus: AXUIElement, to window: AXUIElement, budget: AXRead.Budget
-    ) -> [AXUIElement]? {
-        var chain = [focus]
-        var element = focus
-        for _ in 0..<ViewportLimits.elementLimit {
-            guard budget.prepare(element),
-                let parent: AXUIElement = AXRead.attribute(element, kAXParentAttribute) else { return nil }
-            if CFEqual(parent, window) { return chain }
-            chain.append(parent)
-            element = parent
-        }
-        return nil
-    }
-
-    private struct DraftRead: @unchecked Sendable {
-        let pid: pid_t
-        let focus: AXUIElement
-        let allowEditableGroup: Bool
-    }
-
-    func readDraft(for target: ActiveTarget, completion: @escaping @MainActor (String?, TimeInterval) -> Void) {
-        guard DesktopDraft.isTarget(target), let focus = target.focus
-        else { completion(nil, ProcessInfo.processInfo.systemUptime); return }
-        // Destination detection has already identified this element as a chat input.
-        let request = DraftRead(pid: target.pid, focus: focus,
-                                allowEditableGroup: target.appBundle == TargetPolicy.deepSeekHarness
-                                    || target.appBundle == TargetPolicy.devin)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let sampledAt = ProcessInfo.processInfo.systemUptime
-            let text = Self.readDraft(request, startedAt: sampledAt)
-            DispatchQueue.main.async { completion(text, sampledAt) }
-        }
-    }
-
-    nonisolated private static func readDraft(_ request: DraftRead, startedAt: TimeInterval) -> String? {
-        func isForeground() -> Bool {
-            DesktopDraft.isForeground(pid: request.pid,
-                frontmostPID: NSWorkspace.shared.frontmostApplication?.processIdentifier,
-                secureEventInput: IsSecureEventInputEnabled())
-        }
-        let budget = AXRead.Budget(deadline: startedAt + DesktopDraft.timeLimit, timeout: DesktopDraft.messagingTimeout)
-        func canRead() -> Bool { budget.hasTime && isForeground() }
-        func isFocused(_ element: AXUIElement) -> Bool {
-            canRead() && (AXRead.attribute(element, kAXFocusedAttribute) as Bool?) == true
-        }
-        var valueReadFailed = false
-        let text = DesktopDraft.read(
-            composer: request.focus, elementLimit: DesktopDraft.elementLimit, hasTime: canRead, isFocused: isFocused,
-            attribute: { element, attribute in
-                guard canRead(), budget.prepare(element) else { return nil }
-                switch attribute {
-                case .value:
-                    let result = AXRead.read(element, kAXValueAttribute)
-                    if ![.success, .attributeUnsupported, .noValue].contains(result.status) { valueReadFailed = true }
-                    return result.value as? String
-                case .placeholder: return AXRead.attribute(element, kAXPlaceholderValueAttribute)
-                case .role: return AXRead.attribute(element, kAXRoleAttribute)
-                }
-            }, children: { element, limit in
-                canRead() ? budget.children(of: element, limit: limit) : nil
-            }, isPlaceholder: { element in
-                guard canRead() else { return false }
-                return DesktopDraft.hasPlaceholderClass(AXRead.attribute(element, "AXDOMClassList") ?? [])
-            }, allowEditableGroup: request.allowEditableGroup)
-        // An AX error followed by an empty fallback is insufficient evidence of an empty composer.
-        guard let text, !text.isEmpty || !valueReadFailed, isFocused(request.focus), canRead() else { return nil }
-        return text
-    }
-
-    func current() -> ActiveTarget? {
-        current(in: watchedApplication())
-    }
-
-    func current(in app: NSRunningApplication?, tracingSummon: Bool = false, onSecureFocus: () -> Void = {}) -> ActiveTarget? {
-        guard let app, let bundle = app.bundleIdentifier else { return nil }
-        return current(in: app, bundle: bundle, tracingSummon: tracingSummon, onSecureFocus: onSecureFocus)
-    }
-
-    private struct Destination {
-        let repo: String
-        let source: RepositorySource
-        let acceptsPaste: Bool
-        var terminalSession: TTYSession?
-    }
-
-    private func current(
-        in app: NSRunningApplication, bundle: String, tracingSummon: Bool, onSecureFocus: () -> Void
-    ) -> ActiveTarget? {
+    // Obtain window and composer geometry without requiring keyboard focus in the composer.
+    func current(in app: NSRunningApplication?, matching previous: ActiveTarget? = nil,
+                 completion: @escaping @MainActor (ActiveTarget?) -> Void) {
+        guard AXIsProcessTrusted(), let app, let bundle = app.bundleIdentifier,
+              TargetPolicy.supportedCardBundles.contains(bundle),
+              !app.isTerminated else { completion(nil); return }
         let pid = app.processIdentifier
+        let home = workspaceHome
+        DispatchQueue.global(qos: .userInitiated).async {
+            let target = Self.cardTarget(pid: pid, bundle: bundle, previous: previous, home: home)
+            DispatchQueue.main.async { completion(target) }
+        }
+    }
+
+    nonisolated private static func cardTarget(
+        pid: pid_t, bundle: String, previous: ActiveTarget?, home: URL
+    ) -> ActiveTarget? {
         let root = AXRead.application(pid)
-        let codex = bundle == TargetPolicy.codex
-        guard let window: AXUIElement = AXRead.attribute(root, kAXFocusedWindowAttribute) else {
-            if tracingSummon { summonLog.notice("AX no focused window bundle=\(bundle, privacy: .public) pid=\(pid)") }
-            return nil
-        }
-        if codex { AXUIElementSetMessagingTimeout(window, 0.08) }
-        guard let frame = elementFrame(window) else {
-            if tracingSummon { summonLog.notice("AX no window frame bundle=\(bundle, privacy: .public) pid=\(pid)") }
-            return nil
-        }
-        let focus: AXUIElement? = AXRead.attribute(root, kAXFocusedUIElementAttribute)
-        if codex, let focus { AXUIElementSetMessagingTimeout(focus, 0.08) }
-        let role: String? = focus.flatMap { AXRead.attribute($0, kAXRoleAttribute) }
-        let secureFocus = IsSecureEventInputEnabled() ? true : isSecureFocus(focus, role: role)
-        if secureFocus == true { onSecureFocus() }
-        // Missing AX information still prevents insertion, but does not establish secure input.
-        let secure = secureFocus != false
+        guard let window: AXUIElement = AXRead.attribute(root, kAXFocusedWindowAttribute) else { return nil }
+        AXUIElementSetMessagingTimeout(window, 0.08)
+        guard let frame = elementFrame(window) else { return nil }
         let title: String = AXRead.attribute(window, kAXTitleAttribute) ?? ""
         let document: String? = AXRead.attribute(window, kAXDocumentAttribute)
-        let terminal = TargetPolicy.terminalBundles.contains(bundle)
-        let destination = terminal
-            ? terminalDestination(pid: pid, bundle: bundle, root: root, focus: focus, window: window, role: role, secure: secure)
-            : desktopDestination(bundle: bundle, document: document, title: title,
-                                 focus: focus, window: window, role: role, secure: secure, tracingSummon: tracingSummon)
-        if tracingSummon {
-            summonLog.notice("AX bundle=\(bundle, privacy: .public) pid=\(pid) focusNil=\(focus == nil) role=\(role ?? "-", privacy: .public) secure=\(secure) destinationNil=\(destination == nil) acceptsPaste=\(destination?.acceptsPaste == true) windowFrame=\(NSStringFromRect(frame), privacy: .public)")
+        let repo: String?
+        let elements = previous?.elements ?? (bundle == TargetPolicy.codex ? codexElements(window) : harnessElements(window))
+        if let previous {
+            // No index scan on the timer. A changed window, title or document invalidates the card.
+            guard previous.pid == pid, previous.appBundle == bundle, CFEqual(window, previous.window), title == previous.windowTitle,
+                  document == previous.windowDocument else { return nil }
+            repo = previous.repo
+        } else {
+            repo = cardRepo(document: document, title: title, bundle: bundle, workspaceName: elements.workspaceName) {
+                DesktopWorkspaces.read(bundle: bundle, home: home)
+            }
+            // The user may have switched while a large workspace index was being scanned.
+            guard let live: AXUIElement = AXRead.attribute(root, kAXFocusedWindowAttribute),
+                  CFEqual(window, live), (AXRead.attribute(window, kAXTitleAttribute) as String? ?? "") == title,
+                  (AXRead.attribute(window, kAXDocumentAttribute) as String?) == document else { return nil }
         }
-        guard let destination else { return nil }
-        let inputFrame = inputFrame(focus, role: role, within: frame, acceptsPaste: destination.acceptsPaste)
-        return ActiveTarget(
-            pid: pid, window: window, focus: focus, repo: destination.repo, frame: frame,
-            acceptsPaste: destination.acceptsPaste, secureInput: secure, terminalSession: destination.terminalSession,
-            repositorySource: destination.source, inputFrame: inputFrame, appBundle: bundle, windowTitle: title,
-            sessionTitle: terminal ? nil : DesktopWorkspaces.sessionTitle(windowTitle: title, bundle: bundle))
+        guard elements.stillSelected else { return nil }
+        let focus: AXUIElement? = AXRead.attribute(root, kAXFocusedUIElementAttribute)
+        if let focus { AXUIElementSetMessagingTimeout(focus, 0.08) }
+        let secure = IsSecureEventInputEnabled() || focus.map {
+            (AXRead.attribute($0, kAXSubroleAttribute) as String?) == kAXSecureTextFieldSubrole
+        } == true
+        let inputFrame: CGRect? = elements.composer.flatMap { composer in
+            guard let rect = elementFrame(composer), rect.intersects(frame),
+                  rect.width >= 80, rect.height >= 12, rect.height < frame.height * 0.6 else { return nil }
+            return rect
+        } ?? (secure ? nil : focus.flatMap { element in
+            let role: String? = AXRead.attribute(element, kAXRoleAttribute)
+            if bundle == TargetPolicy.codex {
+                let classes: [String] = AXRead.attribute(element, "AXDOMClassList") ?? []
+                guard role == kAXTextAreaRole, classes.contains("ProseMirror") else { return nil }
+            }
+            guard role == kAXTextAreaRole || role == kAXTextFieldRole ||
+                    (role == kAXGroupRole && AXRead.attribute(element, "AXEditable") == true),
+                  let rect = elementFrame(element), rect.intersects(frame),
+                  rect.width >= 80, rect.height >= 12, rect.height < frame.height * 0.6 else { return nil }
+            return rect
+        })
+        return ActiveTarget(pid: pid, window: window, repo: repo, frame: frame, secureInput: secure,
+                            inputFrame: inputFrame, appBundle: bundle, windowTitle: title,
+                            windowDocument: document, elements: elements)
     }
 
-    private func inputFrame(_ focus: AXUIElement?, role: String?, within window: CGRect, acceptsPaste: Bool) -> CGRect? {
-        guard let role, [kAXTextFieldRole, kAXTextAreaRole, kAXScrollAreaRole].contains(role)
-                || (role == kAXGroupRole && acceptsPaste),
-            let focus, let frame = elementFrame(focus),
-            window.intersects(frame), frame.width >= 80, frame.height >= 12 else { return nil }
-        return frame
-    }
-
-    private func desktopDestination(
-        bundle: String, document: String?, title: String, focus: AXUIElement?, window: AXUIElement,
-        role: String?, secure: Bool, tracingSummon: Bool
-    ) -> Destination? {
-        let chatOnly = DesktopInputPolicy.requiresChatFocus(bundle)
-        guard policy.kind(bundle: bundle, foregroundCommand: nil) == .desktop else { return nil }
-        let acceptsPaste = !secure && isAIInput(bundle, focus: focus, role: role, window: window)
-        if tracingSummon {
-            summonLog.notice("AX composer bundle=\(bundle, privacy: .public) chatOnly=\(chatOnly) accepted=\(acceptsPaste)")
+    // A project may be known even when the thread isn't. The engine alone resolves same-project
+    // duplicates using visible text. A title spanning projects still cannot select a repository.
+    nonisolated static func cardRepo(
+        document: String?, title: String, bundle: String, workspaceName: String? = nil,
+        workspaces: () -> [DesktopWorkspace]
+    ) -> String? {
+        guard TargetPolicy.supportedCardBundles.contains(bundle) else { return nil }
+        if let direct = DesktopWorkspaces.directRepo(document: document, title: title, bundle: bundle) { return direct }
+        let candidates = workspaces()
+        if bundle == TargetPolicy.codex {
+            return DesktopWorkspaces.codexCardWorkspace(title: title, candidates: candidates)
         }
-        guard !chatOnly || acceptsPaste,
-            let (repo, source) = desktopRepo(document: document, title: title, bundle: bundle)
-        else { return nil }
-        if !chatOnly { remember(repo, for: bundle) }
-        return Destination(repo: repo, source: source, acceptsPaste: acceptsPaste)
+        let match = DesktopWorkspaces.matchingRepo(title: title, candidates: candidates, bundle: bundle)
+        // A selected session's own project row can identify the directory for an untitled
+        // conversation. Never use recent folders or a guessed session ID to break a tie.
+        if let workspaceName {
+            let repos = Set(candidates.filter { $0.names.contains(workspaceName.trimmed.lowercased()) }.map(\.repo))
+            if repos.count == 1, let selected = repos.first {
+                guard match == nil || match == selected else { return nil }
+                return selected
+            }
+        }
+        return match
     }
 
-    private func terminalDestination(
-        pid: pid_t, bundle: String, root: AXUIElement, focus: AXUIElement?, window: AXUIElement,
-        role: String?, secure: Bool
-    ) -> Destination? {
-        let windows: [AXUIElement] = AXRead.attribute(root, kAXWindowsAttribute) ?? []
-        // Without an explicit TTY, selecting a session requires a single window and descendant TTY.
-        let tty = focusedTTY(focus, window: window) ?? focusedTTY(window, window: window)
-        guard let session = Self.foregroundSession(
-                hostPID: pid, bundle: bundle, windowCount: windows.count, focusedTTY: tty, policy: policy),
-            let cwd = Self.processString(pid_t(session.processGroup), pt_cwd),
-            let repo = Self.repoRoot(cwd), stillForeground(session)
-        else { return nil }
-        remember(repo, for: "terminal")
-        let acceptsPaste = !secure && (role == kAXTextAreaRole || role == kAXScrollAreaRole)
-        return Destination(repo: repo, source: .terminal, acceptsPaste: acceptsPaste, terminalSession: session)
+    // A Codex editor may be visible without owning keyboard focus. Look only for its geometry,
+    // never its value. A small traversal budget keeps a missing editor from blocking the card.
+    nonisolated private static func codexElements(_ window: AXUIElement) -> CardElements {
+        let budget = AXRead.Budget(deadline: ProcessInfo.processInfo.systemUptime + 0.16, timeout: 0.035)
+        var result = CardElements()
+        var stack = [window]
+        for _ in 0..<160 {
+            guard let element = stack.popLast(), budget.prepare(element) else { break }
+            guard let role: String = AXRead.attribute(element, kAXRoleAttribute),
+                  [kAXWindowRole, kAXGroupRole, kAXScrollAreaRole, "AXWebArea", kAXTextAreaRole, "AXSplitGroup"].contains(role)
+            else { continue }
+            let classes: [String] = AXRead.attribute(element, "AXDOMClassList") ?? []
+            if classes.contains(where: { $0.lowercased().contains("sidebar") }) { continue }
+            if classes.contains(where: { $0.hasPrefix("ComposerLayoutBody-") })
+                || (role == kAXTextAreaRole && classes.contains("ProseMirror")) {
+                result.composer = element
+                break
+            }
+            if role != kAXTextAreaRole, let children = budget.children(of: element, limit: 48) {
+                stack.append(contentsOf: children)
+            }
+        }
+        return result
     }
 
-    static func foregroundSession(
-        hostPID: pid_t, bundle: String, windowCount: Int, focusedTTY: UInt32?, policy: TargetPolicy
-    ) -> TTYSession? {
-        var buffer: UnsafeMutablePointer<PTProcess>?
-        let count = pt_processes(&buffer)
-        guard let buffer else { return nil }
-        defer { free(buffer) }
-        let processes = Array(UnsafeBufferPointer(start: buffer, count: count))
-        let parents = Dictionary(processes.map { ($0.pid, $0.parent) }, uniquingKeysWith: { first, _ in first })
-        let sessions = processes.compactMap { process -> TTYSession? in
-            guard process.tty != 0 && process.tty != UInt32.max else { return nil }
-            var ancestor = process.parent
-            var visited = Set<pid_t>()
-            while ancestor > 1 && visited.insert(ancestor).inserted {
-                if ancestor == hostPID {
-                    return TTYSession(device: process.tty, processGroup: process.foreground)
+    /// Harness exposes the selected sidebar row and the composer even when keyboard focus
+    /// is elsewhere. Avoid traversing message history during this short geometry lookup.
+    nonisolated private static func harnessElements(_ window: AXUIElement) -> CardElements {
+        let budget = AXRead.Budget(deadline: ProcessInfo.processInfo.systemUptime + 0.16, timeout: 0.04)
+        var result = CardElements()
+        var queue = [window]
+        var index = 0
+        while index < min(queue.count, 144), budget.hasTime {
+            let element = queue[index]
+            index += 1
+            guard budget.prepare(element), let role: String = AXRead.attribute(element, kAXRoleAttribute) else { continue }
+            if role == kAXOutlineRole {
+                if let selected: [AXUIElement] = AXRead.attribute(element, kAXSelectedRowsAttribute),
+                   selected.count == 1, let row = selected.first, budget.prepare(row),
+                   hasClass(row, suffix: "_sessionRow"), AXRead.attribute(row, kAXSelectedAttribute) == true {
+                    result.selectedRow = row
+                    if let group: AXUIElement = AXRead.attribute(row, kAXParentAttribute), budget.prepare(group),
+                       let project = budget.children(of: group, limit: 1)?.first, budget.prepare(project),
+                       hasClass(project, suffix: "_projectRow") {
+                        result.workspaceName = AXRead.attribute(project, kAXTitleAttribute)
+                    }
                 }
-                ancestor = parents[ancestor] ?? 0
+            } else if [kAXWindowRole, kAXGroupRole, "AXWebArea", kAXScrollAreaRole].contains(role) {
+                if hasClass(element, suffix: "_scrollBody") {
+                    result.messageArea = element
+                    result.composer = budget.children(of: element, limit: 8)?.first {
+                        budget.prepare($0) && hasClass($0, suffix: "_composerSeat")
+                    }
+                } else if let children = budget.children(of: element, limit: 32) {
+                    queue.append(contentsOf: children)
+                }
             }
-            return nil
+            if result.messageArea != nil && result.selectedRow != nil { break }
         }
-
-        guard let session = TTYSession.select(sessions, focusedTTY: focusedTTY, windowCount: windowCount) else {
-            return nil
-        }
-        let members = processes.filter { $0.group == session.processGroup && $0.tty == session.device }
-        guard members.contains(where: { $0.pid == pid_t(session.processGroup) }) else { return nil }
-        let commands = members.map { processString($0.pid, pt_command) }
-        return policy.acceptsForegroundGroup(bundle: bundle, commands: commands) ? session : nil
+        return result
     }
 
-    private func focusedTTY(_ element: AXUIElement?, window: AXUIElement) -> UInt32? {
-        var cursor = element
-        for _ in 0..<10 {
-            guard let current = cursor else { break }
-            for key in [kAXDocumentAttribute, kAXIdentifierAttribute] {
-                guard let value: String = AXRead.attribute(current, key) else { continue }
-                let path = URL(string: value).flatMap { $0.isFileURL ? $0.path : nil } ?? value
-                let device = path.withCString(pt_tty_device)
-                if device != 0 { return device }
+    nonisolated private static func hasClass(_ element: AXUIElement, suffix: String) -> Bool {
+        let names: [String] = AXRead.attribute(element, "AXDOMClassList") ?? []
+        return names.contains { $0.hasSuffix(suffix) }
+    }
+
+    /// Race the AX walk against a real deadline. A hung accessibility provider cannot delay
+    /// card.read or deliver a second result. Never reuse a viewport by title across openings.
+    func readViewport(for target: ActiveTarget, completion: @escaping @MainActor (String?) -> Void) {
+        guard TargetPolicy.supportedCardBundles.contains(target.appBundle), !target.secureInput else { completion(nil); return }
+        let deadline = ProcessInfo.processInfo.systemUptime + ViewportLimits.budget
+        var reply: (@MainActor (String?) -> Void)? = completion
+        let finish: @MainActor (String?) -> Void = { text in
+            let callback = reply
+            reply = nil
+            callback?(text)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + ViewportLimits.budget) { finish(nil) }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let value = Self.visibleText(target, deadline: deadline)
+            DispatchQueue.main.async { finish(value) }
+        }
+    }
+
+    nonisolated private static func visibleText(_ target: ActiveTarget, deadline: TimeInterval) -> String? {
+        guard target.pid > 0, target.pid != getpid(), !IsSecureEventInputEnabled() else { return nil }
+        let budget = AXRead.Budget(deadline: deadline, timeout: 0.05)
+        var visibleFrame = target.frame
+        if let area = target.elements.messageArea, let rect = elementFrame(area) {
+            visibleFrame = visibleFrame.intersection(rect)
+        }
+        if let composer = target.inputFrame, composer.minY > target.frame.midY {
+            visibleFrame.size.height = min(visibleFrame.height, composer.minY - visibleFrame.minY)
+        }
+        guard !visibleFrame.isNull, visibleFrame.size.height > 0 else { return nil }
+        var stack = [(target.elements.messageArea ?? target.window, 0)]
+        var pieces: [String] = []
+        var length = 0
+        // Electron nests messages many groups deep. Visit the tail first and only take
+        // visible static text, pruning controls and the entire editable composer subtree.
+        for _ in 0..<ViewportLimits.elementLimit {
+            guard ProcessInfo.processInfo.systemUptime < deadline - 0.06,
+                  let (element, depth) = stack.popLast(), budget.prepare(element) else { break }
+            guard let role: String = AXRead.attribute(element, kAXRoleAttribute) else { continue }
+            if [kAXTextFieldRole, kAXTextAreaRole, kAXComboBoxRole, kAXButtonRole, kAXToolbarRole,
+                kAXOutlineRole, kAXMenuRole, kAXPopUpButtonRole, kAXCheckBoxRole].contains(role) { continue }
+            if role == kAXStaticTextRole {
+                guard let rect = elementFrame(element), visibleFrame.intersects(rect),
+                      let value: String = AXRead.attribute(element, kAXValueAttribute) else { continue }
+                let clean = String(String.UnicodeScalarView(value.unicodeScalars.filter {
+                    !CharacterSet.controlCharacters.contains($0) || $0.value == 10 || $0.value == 9
+                })).trimmed
+                guard !clean.isEmpty else { continue }
+                pieces.append(clean)
+                length += clean.utf16.count
+                if length >= 4000 { break }
+                continue
             }
-            if CFEqual(current, window) { break }
-            cursor = AXRead.attribute(current, kAXParentAttribute)
+            guard depth < 24, (AXRead.attribute(element, "AXEditable") as Bool?) != true else { continue }
+            let classes: [String] = AXRead.attribute(element, "AXDOMClassList") ?? []
+            if classes.contains(where: {
+                let name = $0.lowercased()
+                return name.contains("composer") || name.contains("sidebar")
+                    || (target.appBundle == TargetPolicy.codex && (name.contains("prosemirror")
+                        || name.contains("monaco-editor") || name.contains("xterm")))
+            }) { continue }
+            let visible: [AXUIElement]? = AXRead.attribute(element, kAXVisibleChildrenAttribute)
+            let children = visible ?? budget.children(of: element, limit: ViewportLimits.elementLimit) ?? []
+            for child in children.suffix(ViewportLimits.elementLimit) { stack.append((child, depth + 1)) }
         }
-        return nil
-    }
-
-    private func stillForeground(_ session: TTYSession) -> Bool {
-        var process = PTProcess()
-        return pt_process(pid_t(session.processGroup), &process) != 0 && process.group == session.processGroup
-            && process.tty == session.device && process.foreground == session.processGroup
-    }
-
-    private static func processString(_ pid: pid_t, _ read: (pid_t, UnsafeMutablePointer<CChar>?, Int) -> Int32) -> String? {
-        var buffer = [CChar](repeating: 0, count: 4096)
-        let result = buffer.withUnsafeMutableBufferPointer { read(pid, $0.baseAddress, $0.count) }
-        return result != 0 ? String(validatingUTF8: buffer) : nil
+        guard budget.hasTime, !pieces.isEmpty, !IsSecureEventInputEnabled(), target.elements.stillSelected,
+              (AXRead.attribute(target.window, kAXTitleAttribute) as String? ?? "") == target.windowTitle
+        else { return nil }
+        return CardRequest.boundedViewport(pieces.reversed().joined(separator: "\n"))
     }
 
     nonisolated static func repoRoot(_ path: String) -> String? {
@@ -571,174 +287,7 @@ package final class ActiveTargetDetector {
         }
     }
 
-    private func cachedDesktopWorkspaces(for bundle: String, title: String? = nil) -> [DesktopWorkspace]? {
-        let cached = desktopWorkspaces[bundle]
-        let now = workspaceClock()
-        let signature = bundle == TargetPolicy.codex
-            ? DesktopWorkspaces.codexStoreSignature(home: workspaceHome)
-            : nil
-        let storeChanged = signature != cached?.storeSignature
-        if let title, (title != cached?.title || storeChanged),
-           (storeChanged || now - (cached?.lastSynchronousRefresh ?? -.infinity) >= 1) {
-            let values = DesktopWorkspaces.read(bundle: bundle, home: workspaceHome)
-            desktopWorkspaces[bundle] = WorkspaceCacheEntry(
-                updated: workspaceClock(), title: title, lastSynchronousRefresh: now,
-                storeSignature: signature, values: values)
-            return values
-        }
-        if (cached == nil || now - (cached?.updated ?? 0) > 5), loadingWorkspaces.insert(bundle).inserted {
-            let home = workspaceHome
-            let expectedSignature = signature
-            DispatchQueue.global(qos: .utility).async {
-                let values = DesktopWorkspaces.read(bundle: bundle, home: home)
-                let completedSignature = bundle == TargetPolicy.codex
-                    ? DesktopWorkspaces.codexStoreSignature(home: home)
-                    : nil
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    self.loadingWorkspaces.remove(bundle)
-                    // A synchronous refresh for a different title can finish while this read is in flight.
-                    let cacheStillMatches: Bool
-                    if let cached {
-                        cacheStillMatches = self.desktopWorkspaces[bundle]?.lastSynchronousRefresh == cached.lastSynchronousRefresh
-                            && self.desktopWorkspaces[bundle]?.storeSignature == expectedSignature
-                    } else {
-                        cacheStillMatches = self.desktopWorkspaces[bundle] == nil
-                    }
-                    guard cacheStillMatches, completedSignature == expectedSignature
-                    else { return }
-                    self.desktopWorkspaces[bundle] = WorkspaceCacheEntry(
-                        updated: self.workspaceClock(), title: cached?.title,
-                        lastSynchronousRefresh: cached?.lastSynchronousRefresh,
-                        storeSignature: expectedSignature, values: values)
-                }
-            }
-        }
-        return cached?.values
-    }
-
-    package func desktopRepo(
-        document: String?, title: String, bundle: String
-    ) -> (repo: String, repositorySource: RepositorySource)? {
-        if DesktopInputPolicy.requiresChatFocus(bundle) {
-            if let direct = DesktopWorkspaces.directRepo(document: document, title: title, bundle: bundle) {
-                if bundle == TargetPolicy.codex {
-                    // A document path proves the project, not the conversation.
-                    // Keep project-only context when the title is missing,
-                    // ambiguous, or belongs to another project.
-                    let sessions = cachedDesktopWorkspaces(for: bundle, title: title) ?? []
-                    let source: RepositorySource = DesktopWorkspaces.matchingRepo(
-                        title: title, candidates: sessions, bundle: bundle) == direct ? .window : .sessionUnlocated
-                    return (direct, source)
-                }
-                return (direct, .window)
-            }
-            if bundle == TargetPolicy.codex {
-                let sessions = cachedDesktopWorkspaces(for: bundle, title: title) ?? []
-                if let match = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions, bundle: bundle) {
-                    return (match, .window)
-                }
-                // A recent workspace is not evidence for the current Codex
-                // conversation.  Returning it here mixes projects when the
-                // title is new, empty, or stale.  Let the caller fail closed;
-                // an explicit project choice remains available from the menu.
-                return nil
-            }
-            guard let sessions = cachedDesktopWorkspaces(for: bundle, title: title) else { return nil }
-            let configured = DesktopWorkspaces.configured(configuredRepos)
-            guard let match = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions + configured, bundle: bundle)
-            else { return nil }
-            let source: RepositorySource = DesktopWorkspaces.matchingRepo(title: title, candidates: sessions, bundle: bundle) == match
-                ? .session : .window
-            return (match, source)
-        }
-        let segments = title.components(separatedBy: " — ").flatMap { $0.components(separatedBy: " - ") }
-        for value in [document].compactMap({ $0 }) + segments + [title] {
-            let raw = value.trimmingCharacters(in: .whitespacesAndNewlines)
-            let expanded = NSString(string: raw).expandingTildeInPath
-            let path = URL(string: expanded).flatMap { $0.isFileURL ? $0.path : nil } ?? expanded
-            if FileManager.default.fileExists(atPath: path), let repo = Self.repoRoot(path) { return (repo, .window) }
-        }
-        let history = recent(bundle)
-        let candidates = Set(
-            (configuredRepos + history + recent("terminal")).compactMap {
-                Self.repoRoot(NSString(string: $0).expandingTildeInPath)
-            })
-        let names = Set(segments.map { $0.trimmingCharacters(in: .whitespaces).lowercased() })
-        let matches = candidates.filter { names.contains(URL(fileURLWithPath: $0).lastPathComponent.lowercased()) }
-        if matches.count == 1, let match = matches.first { return (match, .window) }
-        // An unmatched named project may be a different repo. Reuse history only for generic titles.
-        let genericTitles = ["", "codex", "cursor", "new chat"]
-        if matches.isEmpty, genericTitles.contains(title.lowercased()), history.count == 1 {
-            return history.first.flatMap(Self.repoRoot).map { ($0, .session) }
-        }
-        return nil
-    }
-
-    private func recent(_ key: String) -> [String] {
-        if let value = memory[key] { return value }
-        let value = defaults.stringArray(forKey: "PromptTab.recent." + key) ?? []
-        memory[key] = value
-        return value
-    }
-
-    private func remember(_ repo: String, for key: String) {
-        let old = recent(key)
-        guard old.first != repo else { return }
-        let updated = Array(([repo] + old.filter { $0 != repo }).prefix(12))
-        memory[key] = updated
-        defaults.set(updated, forKey: "PromptTab.recent." + key)
-    }
-
-    private func isSecureFocus(_ focus: AXUIElement?, role: String?) -> Bool? {
-        guard let focus, let role else { return nil }
-        if role == kAXSecureTextFieldSubrole { return true }
-        let (status, value) = AXRead.read(focus, kAXSubroleAttribute)
-        switch status {
-        case .success:
-            return (value as? String).map { $0 == kAXSecureTextFieldSubrole }
-        case .attributeUnsupported, .noValue: return false
-        default: return nil
-        }
-    }
-
-    private func isAIInput(_ bundle: String, focus: AXUIElement?, role: String?, window: AXUIElement) -> Bool {
-        let strict = DesktopInputPolicy.requiresChatFocus(bundle)
-        let codex = bundle == TargetPolicy.codex
-        guard let focus, let role, DesktopInputPolicy.textRoles.contains(role)
-                || (strict && !codex && role == kAXGroupRole) else { return false }
-        var cursor: AXUIElement? = focus
-        var remaining = codex ? 12 : DesktopInputPolicy.composerAncestorLimit + 1
-        let chain = AnySequence<DesktopFocus> {
-            AnyIterator {
-                guard remaining > 0, let element = cursor, !CFEqual(element, window) else { return nil }
-                remaining -= 1
-                if strict { AXUIElementSetMessagingTimeout(element, 0.08) }
-                let isFocus = CFEqual(element, focus)
-                let elementRole: String? = isFocus ? role : (strict ? AXRead.attribute(element, kAXRoleAttribute) : nil)
-                if strict && !codex && elementRole == "AXWebArea" { return nil }
-                cursor = AXRead.attribute(element, kAXParentAttribute)
-                if codex {
-                    return DesktopFocus(
-                        role: elementRole, subrole: isFocus ? AXRead.attribute(element, kAXSubroleAttribute) : nil,
-                        domClasses: AXRead.attribute(element, "AXDOMClassList") ?? [])
-                }
-                return DesktopFocus(
-                    role: elementRole, subrole: strict ? AXRead.attribute(element, kAXSubroleAttribute) : nil,
-                    identifier: AXRead.attribute(element, kAXIdentifierAttribute),
-                    description: AXRead.attribute(element, kAXDescriptionAttribute),
-                    placeholder: AXRead.attribute(element, kAXPlaceholderValueAttribute),
-                    title: AXRead.attribute(element, kAXTitleAttribute),
-                    domClasses: strict ? AXRead.attribute(element, "AXDOMClassList") ?? [] : [],
-                    domIdentifier: strict ? AXRead.attribute(element, "AXDOMIdentifier") : nil,
-                    editableGroup: isFocus && role == kAXGroupRole && (
-                        (AXRead.attribute(element, "AXEditable") as Bool?) == true || AXRead.selectedRange(element) != nil))
-            }
-        }
-        return DesktopInputPolicy.accepts(bundle, chain: chain)
-    }
-
-    private func elementFrame(_ element: AXUIElement) -> CGRect? {
+    nonisolated private static func elementFrame(_ element: AXUIElement) -> CGRect? {
         guard let position: CFTypeRef = AXRead.attribute(element, kAXPositionAttribute),
             let size: CFTypeRef = AXRead.attribute(element, kAXSizeAttribute),
             CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID()

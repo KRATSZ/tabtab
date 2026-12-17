@@ -1,434 +1,94 @@
 import Darwin
-import PromptTab
+import Foundation
 
 @main
 enum PromptTabSelfCheck {
     @MainActor
     static func main() {
-        run("AdvisorTests.testSessionCardDisplay") { checkTrue(AdvisorRegression.sessionCardDisplay()) }
-        run("AdvisorTests.testReadyCardHidesReportRecap") { checkTrue(AdvisorRegression.readyCardHidesReportRecap()) }
-        run("AdvisorTests.testDegradedCardKeepsReportRecap") { checkTrue(AdvisorRegression.degradedCardKeepsReportRecap()) }
-        run("AdvisorTests.testAbsentCardKeepsReportRecap") { checkTrue(AdvisorRegression.absentCardKeepsReportRecap()) }
-        run("AdvisorTests.testSessionCardIsolation") { checkTrue(AdvisorRegression.sessionCardIsolation()) }
-        run("AdvisorTests.testMatchedThreadAtoBtoARestoresOnlyA",
-            AdvisorChecks().testMatchedThreadAtoBtoARestoresOnlyA)
-        run("AdvisorTests.testSameNameDifferentThreadDoesNotRestore",
-            AdvisorChecks().testSameNameDifferentThreadDoesNotRestore)
-        run("AdvisorTests.testUnmatchedThreadCanContinueInWindowButNeverAcrossReopen",
-            AdvisorChecks().testUnmatchedThreadCanContinueInWindowButNeverAcrossReopen)
-        run("AdvisorTests.testPurePunctuationCannotBeSuggested",
-            AdvisorChecks().testPurePunctuationCannotBeSuggested)
-        run("AdvisorTests.testSuggestionSafetySeparatesCopyFromFill",
-            AdvisorChecks().testSuggestionSafetySeparatesCopyFromFill)
-        run("AdvisorTests.testPreparingAnotherThreadInvalidatesOldTurn",
-            AdvisorChecks().testPreparingAnotherThreadInvalidatesOldTurn)
-        run("AdvisorTests.testSameNameRoundTripRestoresByThreadId",
-            AdvisorChecks().testSameNameRoundTripRestoresByThreadId)
-        run("AdvisorTests.testSuspendedJudgmentRestoresReplyWithoutOldSummary",
-            AdvisorChecks().testSuspendedJudgmentRestoresReplyWithoutOldSummary)
-        run("AdvisorTests.testCloudJudgmentRestoresOneDecision",
-            AdvisorChecks().testCloudJudgmentRestoresOneDecision)
-        run("AdvisorTests.testChangedEvidenceDoesNotRestoreStaleReply",
-            AdvisorChecks().testChangedEvidenceDoesNotRestoreStaleReply)
-        run("AdvisorTests.testStaleExchangesStayOutOfNewHistory",
-            AdvisorChecks().testStaleExchangesStayOutOfNewHistory)
-        run("AdvisorTests.testCurrentQuestionWinsOverCachedJudgment",
-            AdvisorChecks().testCurrentQuestionWinsOverCachedJudgment)
-        run("AdvisorTests.testAdvisorRequestCarriesDraftFlagOnly",
-            AdvisorChecks().testAdvisorRequestCarriesDraftFlagOnly)
-        run("AdvisorTests.testAdvisorRequestPortfolioIsExplicit",
-            AdvisorChecks().testAdvisorRequestPortfolioIsExplicit)
-        run("AdvisorTests.testManualSwitchRestoresAfterProjectBrief",
-            AdvisorChecks().testManualSwitchRestoresAfterProjectBrief)
-        run("AdvisorTests.testStaleFillOffersAreRejected",
-            AdvisorChecks().testStaleFillOffersAreRejected)
-        run("AdvisorTests.testFillCoordinatorGuardsStartAndText",
-            AdvisorChecks().testFillCoordinatorGuardsStartAndText)
-        run("AdvisorTests.testFillCoordinatorGuardsReadback",
-            AdvisorChecks().testFillCoordinatorGuardsReadback)
-        run("AdvisorTests.testCodexUnmatchedIsCopyOnly",
-            AdvisorChecks().testCodexUnmatchedIsCopyOnly)
-        run("AdvisorTests.testSummaryHidesGenericReasonButKeepsConcreteHold",
-            AdvisorChecks().testSummaryHidesGenericReasonButKeepsConcreteHold)
-        run("AdvisorTests.testThreadFingerprintGuardsRestoration",
-            AdvisorChecks().testThreadFingerprintGuardsRestoration)
-        run("AdvisorTests.testAdvisorReportDecodesThreadFingerprint",
-            AdvisorChecks().testAdvisorReportDecodesThreadFingerprint)
-        run("AdvisorTests.testAdvisorReportDecodesPortfolioFingerprint",
-            AdvisorChecks().testAdvisorReportDecodesPortfolioFingerprint)
-        run("AdvisorTests.testSameThreadIdAcrossHostsDoesNotRestore",
-            AdvisorChecks().testSameThreadIdAcrossHostsDoesNotRestore)
-        run("AdvisorTests.testDeepSeekFingerprintGuardsRestoration",
-            AdvisorChecks().testDeepSeekFingerprintGuardsRestoration)
-        run("AdvisorTests.testChangedPortfolioFingerprintDropsOldJudgmentAndHistory",
-            AdvisorChecks().testChangedPortfolioFingerprintDropsOldJudgmentAndHistory)
-        run("AdvisorTests.testSamePortfolioFingerprintReusesJudgment",
-            AdvisorChecks().testSamePortfolioFingerprintReusesJudgment)
-        run("AdvisorTests.testPortfolioHistoryStaysLocalWhenDisabled",
-            AdvisorChecks().testPortfolioHistoryStaysLocalWhenDisabled)
-        run("AdvisorTests.testPortfolioAnswerWithoutBasisDoesNotRestoreWhenDisabled",
-            AdvisorChecks().testPortfolioAnswerWithoutBasisDoesNotRestoreWhenDisabled)
-        run("AdvisorTests.testQuickAcceptPastesSuggestionOnce",
-            AdvisorChecks().testQuickAcceptPastesSuggestionOnce)
-        run(
-            "ClipboardTests.testRestoresAllItemsAndTypesAfterPaste",
-            ClipboardChecks().testRestoresAllItemsAndTypesAfterPaste)
-        run(
-            "ClipboardTests.testRevalidatesDestinationAfterWritingClipboardForPlainPaste",
-            ClipboardChecks().testRevalidatesDestinationAfterWritingClipboardForPlainPaste)
-        run(
-            "ClipboardTests.testDoesNotOverwriteClipboardChangedByAnotherApp",
-            ClipboardChecks().testDoesNotOverwriteClipboardChangedByAnotherApp)
-        run(
-            "ClipboardTests.testRejectsControlCharactersOrUnreadableClipboardAndRestoresWhenPasteFails",
-            ClipboardChecks().testRejectsControlCharactersOrUnreadableClipboardAndRestoresWhenPasteFails)
-        run("ClipboardTests.testSeparatesSuggestionsOnlyAfterReadableNonWhitespace",
-            ClipboardChecks().testSeparatesSuggestionsOnlyAfterReadableNonWhitespace)
-        run("ClipboardTests.testPastesOnlyTheSuggestionAndSeparatorAfterValidatingTheCursor",
-            ClipboardChecks().testPastesOnlyTheSuggestionAndSeparatorAfterValidatingTheCursor)
-        run(
-            "InputRingBufferTests.testJoinedGraphemesAreTrackedAndDeletedAsOneCharacter",
-            InputRingBufferChecks().testJoinedGraphemesAreTrackedAndDeletedAsOneCharacter)
-        run("RPCTests.testRequestIsAJSONRPCLine", RPCChecks().testRequestIsAJSONRPCLine)
-        run("RPCTests.testDecodesEngineBriefAndRejectsWrongID", RPCChecks().testDecodesEngineBriefAndRejectsWrongID)
-        run("RPCTests.testDecodesErrorEnvelope", RPCChecks().testDecodesErrorEnvelope)
-        run("RPCTests.testLibrarySearchAndFeedbackWireFields", RPCChecks().testLibrarySearchAndFeedbackWireFields)
-        run(
-            "RPCTests.testFramerHandlesFragmentedAndBatchedResponses",
-            RPCChecks().testFramerHandlesFragmentedAndBatchedResponses)
-        run(
-            "RPCTests.testContextParamsCarrySessionFieldsAndStayBackwardCompatible",
-            RPCChecks().testContextParamsCarrySessionFieldsAndStayBackwardCompatible)
-        run(
-            "RPCTests.testForcedParamsAddForceWithoutDroppingFields",
-            RPCChecks().testForcedParamsAddForceWithoutDroppingFields)
-        run(
-            "RPCTests.testDraftTextEncodingPreservesNewlinesAndBoundsUTF16Length",
-            RPCChecks().testDraftTextEncodingPreservesNewlinesAndBoundsUTF16Length)
-        run(
-            "CodexComposerTests.testEnhancedAccessibilityTracksLaunchResetExitAndRestore",
-            CodexComposerChecks().testEnhancedAccessibilityTracksLaunchResetExitAndRestore)
-        run("TargetPolicyTests.testHarnessComposerFromLiveFocusSamples",
-            TargetPolicyChecks().testHarnessComposerFromLiveFocusSamples)
-        run("SummonPresentationTests.testSummonOnlyAppendsSuggestionRows",
-            SummonPresentationChecks().testSummonOnlyAppendsSuggestionRows)
-        run("SummonPresentationTests.testSummonShowsAuthorizationNoticeForSecurityAgentOrSecureInput",
-            SummonPresentationChecks().testSummonShowsAuthorizationNoticeForSecurityAgentOrSecureInput)
-        run("SummonPresentationTests.testSummonShowsFocusNoticeWhenNoInputIsAvailable",
-            SummonPresentationChecks().testSummonShowsFocusNoticeWhenNoInputIsAvailable)
-        run("SummonPresentationTests.testSummonWatchdogReportsEveryInvisibleHUDAtOneAndAHalfSeconds",
-            SummonPresentationChecks().testSummonWatchdogReportsEveryInvisibleHUDAtOneAndAHalfSeconds)
-        run("SummonPresentationTests.testVerificationChoicesDisappearDuringRefreshAndAfterAnswer",
-            SummonPresentationChecks().testVerificationChoicesDisappearDuringRefreshAndAfterAnswer)
-        run("SummonPresentationTests.testTransientPanelFocusKeepsTheOriginalSummon",
-            SummonPresentationChecks().testTransientPanelFocusKeepsTheOriginalSummon)
-        run("SummonPresentationTests.testRepeatedNoticeKeepsItsLifetimeAndFollowsTheWindowBottom",
-            SummonPresentationChecks().testRepeatedNoticeKeepsItsLifetimeAndFollowsTheWindowBottom)
-        run("HUDShortcutTests.testOutsideMouseDownDismissesWithoutSwallowingTheClick",
-            HUDShortcutChecks().testOutsideMouseDownDismissesWithoutSwallowingTheClick)
-        run("SuggestionUndoTests.testHarnessEmptyParagraphDoesNotShiftUndoRange",
-            SuggestionUndoChecks().testHarnessEmptyParagraphDoesNotShiftUndoRange)
-        run("SuggestionUndoTests.testUndoOfferExpiresEightSecondsAfterAdoption",
-            SuggestionUndoChecks().testUndoOfferExpiresEightSecondsAfterAdoption)
-        run("SummonPresentationTests.testFirstPressWaitsForFocusThatArrivesAfter300Milliseconds",
-            SummonPresentationChecks().testFirstPressWaitsForFocusThatArrivesAfter300Milliseconds)
-        run("SummonPresentationTests.testPendingSummonTimesOutAndCancelsOnFrontmostChange",
-            SummonPresentationChecks().testPendingSummonTimesOutAndCancelsOnFrontmostChange)
-        run("SummonPresentationTests.testFirstPressOnNewInputRevealsWithoutHidingForTheSwitch",
-            SummonPresentationChecks().testFirstPressOnNewInputRevealsWithoutHidingForTheSwitch)
-        run("SummonPresentationTests.testExplicitSummonClearsDismissalAndKeepsVisibleHUDOpen",
-            SummonPresentationChecks().testExplicitSummonClearsDismissalAndKeepsVisibleHUDOpen)
-        run("SummonPresentationTests.testAccessibilityGrantRetriesOnceInTheOriginalApplication",
-            SummonPresentationChecks().testAccessibilityGrantRetriesOnceInTheOriginalApplication)
-        run("SummonPresentationTests.testStarterCardsAppearOnlyOnTheFirstEmptyHUD",
-            SummonPresentationChecks().testStarterCardsAppearOnlyOnTheFirstEmptyHUD)
-        run(
-            "CodexComposerTests.testDraftPrefersValueAndFallsBackToOrderedStaticText",
-            CodexComposerChecks().testDraftPrefersValueAndFallsBackToOrderedStaticText)
-        run(
-            "CodexComposerTests.testEmptyComposerIsExcludedFromViewportAlongWithItsAncestors",
-            CodexComposerChecks().testEmptyComposerIsExcludedFromViewportAlongWithItsAncestors)
-        run(
-            "CodexComposerTests.testDebounceWaitsForTheLatestAXValueAndReportsClearOnce",
-            CodexComposerChecks().testDebounceWaitsForTheLatestAXValueAndReportsClearOnce)
-        run(
-            "CodexComposerTests.testUnlocatedCodexDraftKeepsItsOwnContextKey",
-            CodexComposerChecks().testUnlocatedCodexDraftKeepsItsOwnContextKey)
-        run(
-            "DesktopDraftTests.testSupportedDesktopComposersReadFocusedAXValueWithNewlines",
-            DesktopDraftChecks().testSupportedDesktopComposersReadFocusedAXValueWithNewlines)
-        run(
-            "DesktopDraftTests.testFallbackPreservesOrderAndNewlinesAndFiltersPlaceholders",
-            DesktopDraftChecks().testFallbackPreservesOrderAndNewlinesAndFiltersPlaceholders)
-        run(
-            "DesktopDraftTests.testLongDraftKeepsMultipleLinesWithinUTF16Limit",
-            DesktopDraftChecks().testLongDraftKeepsMultipleLinesWithinUTF16Limit)
-        run(
-            "DesktopDraftTests.testAdjustKeepsLongSuggestionsAfterRemovingOverlap",
-            DesktopDraftChecks().testAdjustKeepsLongSuggestionsAfterRemovingOverlap)
-        run(
-            "DesktopDraftTests.testRejectsNonChatUnfocusedBackgroundAndSecureInput",
-            DesktopDraftChecks().testRejectsNonChatUnfocusedBackgroundAndSecureInput)
-        run(
-            "DesktopDraftTests.testDebouncedChangesBypassPollAndRefreshOnce",
-            DesktopDraftChecks().testDebouncedChangesBypassPollAndRefreshOnce)
-        run(
-            "DesktopDraftTests.testSessionAndAppSwitchDropDraftAndInFlightSamples",
-            DesktopDraftChecks().testSessionAndAppSwitchDropDraftAndInFlightSamples)
-        run(
-            "DesktopDraftTests.testOptionalEnhancedAccessibilityNeedsAnEmptyTreeAndRestoresOnlyOwnedPIDs",
-            DesktopDraftChecks().testOptionalEnhancedAccessibilityNeedsAnEmptyTreeAndRestoresOnlyOwnedPIDs)
-        run("SuggestionFeedbackTests.testRefreshAndHideCountEachUnansweredDisplayOnce",
-            SuggestionFeedbackChecks().testRefreshAndHideCountEachUnansweredDisplayOnce)
-        run("SuggestionFeedbackTests.testDismissalRecordsOnlyLatestDraftOnEmpty",
-            SuggestionFeedbackChecks().testDismissalRecordsOnlyLatestDraftOnEmpty)
-        run("SuggestionFeedbackTests.testIgnoredCorrectionRequiresSameTargetSixCharactersAnd120Seconds",
-            SuggestionFeedbackChecks().testIgnoredCorrectionRequiresSameTargetSixCharactersAnd120Seconds)
-        run("SuggestionFeedbackTests.testAdoptionComparesAgainstWholePastedDraftAndSurvivesRefresh",
-            SuggestionFeedbackChecks().testAdoptionComparesAgainstWholePastedDraftAndSurvivesRefresh)
-        run("SuggestionFeedbackTests.testUnverifiedPasteNeedsAnObservedBaseline",
-            SuggestionFeedbackChecks().testUnverifiedPasteNeedsAnObservedBaseline)
-        run("RPCTests.testDecodesBriefFreshnessAndSessionKey", RPCChecks().testDecodesBriefFreshnessAndSessionKey)
-        run(
-            "ActiveTargetSessionTests.testHarnessSessionsInOneRepoGetDistinctKeysAndAreASwitch",
-            ActiveTargetSessionChecks().testHarnessSessionsInOneRepoGetDistinctKeysAndAreASwitch)
-        run(
-            "ActiveTargetSessionTests.testSameAppSameSessionStaysOneSwitch",
-            ActiveTargetSessionChecks().testSameAppSameSessionStaysOneSwitch)
-        run(
-            "ActiveTargetSessionTests.testTheSameTitleInTwoAppsIsTwoDifferentSessions",
-            ActiveTargetSessionChecks().testTheSameTitleInTwoAppsIsTwoDifferentSessions)
-        run(
-            "ActiveTargetSessionTests.testPureAppNamesAreNotSessionTitles",
-            ActiveTargetSessionChecks().testPureAppNamesAreNotSessionTitles)
-        run(
-            "DesktopWorkspacesTests.testCodexFindsAnOrdinaryWorkspaceAndRejectsBroadDirectories",
-            ActiveTargetSessionChecks().testCodexFindsAnOrdinaryWorkspaceAndRejectsBroadDirectories)
-        run(
-            "DesktopWorkspacesTests.testCodexResolvesSessionTitlesToDifferentRepositories",
-            ActiveTargetSessionChecks().testCodexResolvesSessionTitlesToDifferentRepositories)
-        run(
-            "DesktopWorkspacesTests.testCodexResolvesMultipleSessionsInTheSameRepository",
-            ActiveTargetSessionChecks().testCodexResolvesMultipleSessionsInTheSameRepository)
-        run(
-            "DesktopWorkspacesTests.testCodexUnknownSessionFailsClosedInsteadOfUsingLatestWorkspace",
-            ActiveTargetSessionChecks().testCodexUnknownSessionFailsClosedInsteadOfUsingLatestWorkspace)
-        run(
-            "DesktopWorkspacesTests.testCodexHUDProjectLabelDoesNotRepeatRepositoryName",
-            ActiveTargetSessionChecks().testCodexHUDProjectLabelDoesNotRepeatRepositoryName)
-        run(
-            "DesktopWorkspacesTests.testCodexTitleChangeRefreshesCacheWithoutWaitingForBackgroundPoll",
-            ActiveTargetSessionChecks().testCodexTitleChangeRefreshesCacheWithoutWaitingForBackgroundPoll)
-        run(
-            "DesktopWorkspacesTests.testCodexSameTitleRefreshesWhenTheSessionIndexMovesToAnotherProject",
-            ActiveTargetSessionChecks().testCodexSameTitleRefreshesWhenTheSessionIndexMovesToAnotherProject)
-        run(
-            "DesktopWorkspacesTests.testExplicitPlainDirectoryDoesNotRequireGit",
-            ActiveTargetSessionChecks().testExplicitPlainDirectoryDoesNotRequireGit)
-        run(
-            "DesktopWorkspacesTests.testCodexConfiguredFolderCannotOverrideAmbiguousSessionTitle",
-            ActiveTargetSessionChecks().testCodexConfiguredFolderCannotOverrideAmbiguousSessionTitle)
-        run(
-            "DesktopWorkspacesTests.testCodexDuplicateSessionTitleInOneProjectFailsClosed",
-            ActiveTargetSessionChecks().testCodexDuplicateSessionTitleInOneProjectFailsClosed)
-        run(
-            "AdvisorTests.testAdvisorSessionDropsUnlocatedConversationHints",
-            ActiveTargetSessionChecks().testAdvisorSessionDropsUnlocatedConversationHints)
-        run("DesktopWorkspacesTests.testHarnessMapsSessionTitlesToDirectoriesWithoutGit",
-            HarnessWorkspaceChecks().testHarnessMapsSessionTitlesToDirectoriesWithoutGit)
-        run("DesktopWorkspacesTests.testHarnessKeepsTwoTitlesInOneWorkspaceOnTheSameRepository",
-            HarnessWorkspaceChecks().testHarnessKeepsTwoTitlesInOneWorkspaceOnTheSameRepository)
-        run("DesktopWorkspacesTests.testHarnessMatchesSessionsMissingFromSessionIdsThroughNestedDirectories",
-            HarnessWorkspaceChecks().testHarnessMatchesSessionsMissingFromSessionIdsThroughNestedDirectories)
-        run("DesktopWorkspacesTests.testHarnessDoesNotGuessTitlesWithoutSidecars",
-            HarnessWorkspaceChecks().testHarnessDoesNotGuessTitlesWithoutSidecars)
-        run("DesktopWorkspacesTests.testHarnessRejectsBroadWorkingDirectories",
-            HarnessWorkspaceChecks().testHarnessRejectsBroadWorkingDirectories)
-        run("DesktopWorkspacesTests.testHarnessTreatsOneTitleInTwoWorkspacesAsAmbiguous",
-            HarnessWorkspaceChecks().testHarnessTreatsOneTitleInTwoWorkspacesAsAmbiguous)
-        run("DesktopWorkspacesTests.testHarnessSessionTitleIsSilentForConflictingWorkingDirectories",
-            HarnessWorkspaceChecks().testHarnessSessionTitleIsSilentForConflictingWorkingDirectories)
-        run("DesktopWorkspacesTests.testHarnessTitleChangeRefreshesCacheWithoutWaitingForBackgroundPoll",
-            HarnessWorkspaceChecks().testHarnessTitleChangeRefreshesCacheWithoutWaitingForBackgroundPoll)
-        run(
-            "DesktopWorkspacesTests.testCodexIgnoresArchivedSubagentExecAndAttachedThreads",
-            ActiveTargetSessionChecks().testCodexIgnoresArchivedSubagentExecAndAttachedThreads)
-        run(
-            "ActiveTargetSessionTests.testTerminalSessionsFallBackToTheTTYFingerprint",
-            ActiveTargetSessionChecks().testTerminalSessionsFallBackToTheTTYFingerprint)
-        run(
-            "ActiveTargetSessionTests.testAWindowWithoutTitleOrSessionStillGetsAStableDistinctKey",
-            ActiveTargetSessionChecks().testAWindowWithoutTitleOrSessionStillGetsAStableDistinctKey)
-        run(
-            "ActiveTargetSessionTests.testSessionSwitchDropsSuggestionsForEveryKindOfChange",
-            ActiveTargetSessionChecks().testSessionSwitchDropsSuggestionsForEveryKindOfChange)
-        run(
-            "ActiveTargetSessionTests.testSessionKeyAndTitleStayEngineSafe",
-            ActiveTargetSessionChecks().testSessionKeyAndTitleStayEngineSafe)
-        run(
-            "ActiveTargetSessionTests.testExplicitSessionKeyOverridesTheDerivedOne",
-            ActiveTargetSessionChecks().testExplicitSessionKeyOverridesTheDerivedOne)
-        run(
-            "ActiveTargetSessionTests.testLegacyInitializerKeepsDerivingTheSameKey",
-            ActiveTargetSessionChecks().testLegacyInitializerKeepsDerivingTheSameKey)
-        run(
-            "HUDSuggestionTextTests.testFullWidthBracketsBecomeTheDetail",
-            HUDSuggestionTextChecks().testFullWidthBracketsBecomeTheDetail)
-        run(
-            "HUDSuggestionTextTests.testHalfWidthBracketsKeepWordBoundaries",
-            HUDSuggestionTextChecks().testHalfWidthBracketsKeepWordBoundaries)
-        run(
-            "HUDSuggestionTextTests.testTextWithoutBracketsIsAllHeadline",
-            HUDSuggestionTextChecks().testTextWithoutBracketsIsAllHeadline)
-        run(
-            "HUDSuggestionTextTests.testMultipleBracketsAreJoinedIntoOneDetail",
-            HUDSuggestionTextChecks().testMultipleBracketsAreJoinedIntoOneDetail)
-        run(
-            "HUDSuggestionTextTests.testEmptyInputAndEmptyBrackets",
-            HUDSuggestionTextChecks().testEmptyInputAndEmptyBrackets)
-        run(
-            "HUDSuggestionTextTests.testUnbalancedOrMismatchedBracketsKeepTheOriginalText",
-            HUDSuggestionTextChecks().testUnbalancedOrMismatchedBracketsKeepTheOriginalText)
-        run(
-            "HUDSuggestionTextTests.testTextThatIsOnlyBracketsStaysReadable",
-            HUDSuggestionTextChecks().testTextThatIsOnlyBracketsStaysReadable)
-        run(
-            "HUDSuggestionTextTests.testGuideExampleCopyUsesTheHeadlineAndDetailShape",
-            HUDSuggestionTextChecks().testGuideExampleCopyUsesTheHeadlineAndDetailShape)
-        run(
-            "HUDSuggestionTextTests.testEveryRenderedSuggestionStillPastesTheCompleteSentence",
-            HUDSuggestionTextChecks().testEveryRenderedSuggestionStillPastesTheCompleteSentence)
-        run(
-            "HUDSuggestionTextTests.testContinuationShowsDraftTailAndKeepsInsertionSeparate",
-            HUDSuggestionTextChecks().testContinuationShowsDraftTailAndKeepsInsertionSeparate)
-        run("HUDFreshnessTests.testFreshnessBuckets", HUDFreshnessChecks().testFreshnessBuckets)
-        run("HUDSuggestionContentTests.testOnlyStatusAndPromptsAffectSuggestionEquality",
-            HUDSuggestionContentChecks().testOnlyStatusAndPromptsAffectSuggestionEquality)
-        run(
-            "HUDFreshnessTests.testMissingOrInvalidFreshnessShowsNothing",
-            HUDFreshnessChecks().testMissingOrInvalidFreshnessShowsNothing)
-        run("HUDFreshnessTests.testFreshnessLabelsAreLocalized", HUDFreshnessChecks().testFreshnessLabelsAreLocalized)
-        run(
-            "HUDFreshnessTests.testFreshnessKeysStayStableForTheHUD",
-            HUDFreshnessChecks().testFreshnessKeysStayStableForTheHUD)
-        run("HUDHeaderCopyTests.testHeaderCopyExistsInEveryLanguage", HUDHeaderCopyChecks().testHeaderCopyExistsInEveryLanguage)
-        run("TargetPolicyTests.testDesktopWhitelistAndOverride", TargetPolicyChecks().testDesktopWhitelistAndOverride)
-        run(
-            "TargetPolicyTests.testTerminalsOnlyAcceptExactForegroundAgents",
-            TargetPolicyChecks().testTerminalsOnlyAcceptExactForegroundAgents)
-        run(
-            "TargetPolicyTests.testTTYSelectionFailsClosedForAmbiguousWindowsTabsAndGroups",
-            TargetPolicyChecks().testTTYSelectionFailsClosedForAmbiguousWindowsTabsAndGroups)
-        run(
-            "TargetPolicyTests.testTerminalGroupWithVimOrShellIsSilentEvenWithAnAgent",
-            TargetPolicyChecks().testTerminalGroupWithVimOrShellIsSilentEvenWithAnAgent)
-        run(
-            "ContinuationTests.testRingBufferWrapsDeletesAndClearsSingleLine",
-            ContinuationChecks().testRingBufferWrapsDeletesAndClearsSingleLine)
-        run(
-            "ContinuationTests.testSilentShellsAndSecureFocusNeverRecordOrInterceptTab",
-            ContinuationChecks().testSilentShellsAndSecureFocusNeverRecordOrInterceptTab)
-        run(
-            "ContinuationTests.testReturnEscapeBackspaceAndDestinationChanges",
-            ContinuationChecks().testReturnEscapeBackspaceAndDestinationChanges)
-        run(
-            "ContinuationTests.testDebouncesCancelsAndIgnoresStaleReplies",
-            ContinuationChecks().testDebouncesCancelsAndIgnoresStaleReplies)
-        run(
-            "ContinuationTests.testInputMethodAndDisabledTapsPassThroughAndDiscardTrackedInput",
-            ContinuationChecks().testInputMethodAndDisabledTapsPassThroughAndDiscardTrackedInput)
-        run("HUDShortcutChecks.testOptionArrowsCycleVisibleSuggestions",
-            HUDShortcutChecks().testOptionArrowsCycleVisibleSuggestions)
-        run("HUDShortcutChecks.testOptionTabPrefersHighlightedSuggestion",
-            HUDShortcutChecks().testOptionTabPrefersHighlightedSuggestion)
-        run("HUDShortcutChecks.testQuickAcceptRespectsInputMethodsAndOwnsOnlyItsPhysicalRepeat",
-            HUDShortcutChecks().testQuickAcceptRespectsInputMethodsAndOwnsOnlyItsPhysicalRepeat)
-        run("HUDShortcutChecks.testInputMethodShortcutsAndSecureTarget",
-            HUDShortcutChecks().testInputMethodShortcutsAndSecureTarget)
-        run("HUDShortcutChecks.testEmptyHUDOwnsOnlyTheCurrentTargetsOptionChords",
-            HUDShortcutChecks().testEmptyHUDOwnsOnlyTheCurrentTargetsOptionChords)
-        run("HUDShortcutChecks.testOptionZActsOnceAndPassesThroughOutsideTheUndoHUD",
-            HUDShortcutChecks().testOptionZActsOnceAndPassesThroughOutsideTheUndoHUD)
-        run("SuggestionUndoTests.testUndoMatchesOnlyExactPasteAndRestoresMiddleOfDraft",
-            SuggestionUndoChecks().testUndoMatchesOnlyExactPasteAndRestoresMiddleOfDraft)
-        run("SuggestionUndoTests.testUndoRejectsNewTextMovedCursorAndPartialGrapheme",
-            SuggestionUndoChecks().testUndoRejectsNewTextMovedCursorAndPartialGrapheme)
-        run("SuggestionUndoTests.testDraftPollingDropsSamplesFromPreviousFocus",
-            SuggestionUndoChecks().testDraftPollingDropsSamplesFromPreviousFocus)
-        run("SuggestionUndoTests.testNarrowHUDHitsWholeRowsAndUndoWithoutStealingControls",
-            SuggestionUndoChecks().testNarrowHUDHitsWholeRowsAndUndoWithoutStealingControls)
-        run("SuggestionUndoTests.testUndoCopyExistsInAllLanguages",
-            SuggestionUndoChecks().testUndoCopyExistsInAllLanguages)
-        run("SuggestionApplyModeTests.testUndoRemovesOnlyTheContinuation",
-            SuggestionApplyModeChecks().testUndoRemovesOnlyTheContinuation)
-        run("SuggestionApplyModeTests.testContextWireCarriesContinuationMetadataAndAcceptsLegacyReplies",
-            SuggestionApplyModeChecks().testContextWireCarriesContinuationMetadataAndAcceptsLegacyReplies)
-        run("SuggestionApplyModeTests.testSuggestionStatusAndAppendUndoAreLocalized",
-            SuggestionApplyModeChecks().testSuggestionStatusAndAppendUndoAreLocalized)
-        run("HUDPlacementTests.testHUDAnchorsAboveFocusedInput",
-            HUDAnchorChecks().testHUDAnchorsAboveFocusedInput)
-        run("HUDPlacementTests.testHUDFlipsBelowInputWhenThereIsNoRoomAbove",
-            HUDAnchorChecks().testHUDFlipsBelowInputWhenThereIsNoRoomAbove)
-        run("HUDPlacementTests.testMissingAnchorKeepsWindowBottomPlacement",
-            HUDAnchorChecks().testMissingAnchorKeepsWindowBottomPlacement)
-        run("HUDPlacementTests.testNarrowWindowKeepsTheInputClear",
-            HUDAnchorChecks().testNarrowWindowKeepsTheInputClear)
-        run("SuggestionExperienceTests.testGuideMenuAndSummonCopyExistsInThreeLanguages",
-            SuggestionExperienceChecks().testGuideMenuAndSummonCopyExistsInThreeLanguages)
-        run("SuggestionExperienceTests.testSummonFailureGuidesPausedMissingPermissionsAndReloading",
-            SuggestionExperienceChecks().testSummonFailureGuidesPausedMissingPermissionsAndReloading)
-        run("LibraryTests.testTriggersOnlyAtStartOrAfterSpace", LibraryChecks().testTriggersOnlyAtStartOrAfterSpace)
-        run(
-            "LibraryTests.testListSwallowsNavigationOnlyWhenDisplayedAndRecordsDismissal",
-            LibraryChecks().testListSwallowsNavigationOnlyWhenDisplayedAndRecordsDismissal)
-        run(
-            "LibraryTests.testReplacementCountsRingCharactersAndRecordsAdoptionAndEdit",
-            LibraryChecks().testReplacementCountsRingCharactersAndRecordsAdoptionAndEdit)
-        run(
-            "LibraryTests.testInactiveTerminalsAndSecureFieldsStaySilentEvenWithAStaleReply",
-            LibraryChecks().testInactiveTerminalsAndSecureFieldsStaySilentEvenWithAStaleReply)
-        run(
-            "LibraryTests.testReplacementWritesClipboardBeforeDeletingAndRejectsStaleDestination",
-            LibraryChecks().testReplacementWritesClipboardBeforeDeletingAndRejectsStaleDestination)
-        run("SettingsKeychainTests.testBlockedStartupReturnsOfflineAndOnlyChangedKeyRequestsRestart",
-            SettingsKeychainChecks().testBlockedStartupReturnsOfflineAndOnlyChangedKeyRequestsRestart)
-        run("SettingsKeychainTests.testReadFailureShowsOfflineStatusAndSettingsIssue",
-            SettingsKeychainChecks().testReadFailureShowsOfflineStatusAndSettingsIssue)
-        run("SettingsKeychainTests.testAddressChangeDropsBlockedResultAndKeepsReadsSerial",
-            SettingsKeychainChecks().testAddressChangeDropsBlockedResultAndKeepsReadsSerial)
-        run("SettingsKeychainTests.testEnvironmentKeySkipsReadingAndMigration",
-            SettingsKeychainChecks().testEnvironmentKeySkipsReadingAndMigration)
-        run("SettingsKeychainTests.testInvalidAddressSkipsReadingAndMigration",
-            SettingsKeychainChecks().testInvalidAddressSkipsReadingAndMigration)
-        run("SettingsKeychainTests.testLegacyMigrationRunsInBackgroundAndUsesTheSameRead",
-            SettingsKeychainChecks().testLegacyMigrationRunsInBackgroundAndUsesTheSameRead)
-        run("SettingsKeychainTests.testKeySaveReturnsWhileBlockedAndCanReplacePendingRead",
-            SettingsKeychainChecks().testKeySaveReturnsWhileBlockedAndCanReplacePendingRead)
-        run("SettingsKeychainTests.testStoppingDropsPendingCredentialWorkWithoutWaiting",
-            SettingsKeychainChecks().testStoppingDropsPendingCredentialWorkWithoutWaiting)
-        run("SettingsKeychainTests.testKeychainStatusCopyExistsInAllThreeLanguages",
-            SettingsKeychainChecks().testKeychainStatusCopyExistsInAllThreeLanguages)
-        run("MainlineTests.testFixedRouteKeepsParallelBranchesAndOriginal", MainlineChecks().testFixedRouteKeepsParallelBranchesAndOriginal)
-        run("MainlineTests.testMissingMalformedAndAmbiguousChainsKeepTheBrief", MainlineChecks().testMissingMalformedAndAmbiguousChainsKeepTheBrief)
-        run("MainlineTests.testInvalidItemsAreSkippedAndOversizedChainsKeepCurrent", MainlineChecks().testInvalidItemsAreSkippedAndOversizedChainsKeepCurrent)
-        run("MainlineTests.testWindowShowsOnlyTheNeighborsThatExist", MainlineChecks().testWindowShowsOnlyTheNeighborsThatExist)
-        run("MainlineTests.testTruncationCountsCharactersAndFitsMeasuredWidth", MainlineChecks().testTruncationCountsCharactersAndFitsMeasuredWidth)
-        run("MainlineTests.testPlacementDropsNextThenHidesChainWithoutLosingRecommendations", MainlineChecks().testPlacementDropsNextThenHidesChainWithoutLosingRecommendations)
-        run("MainlineTests.testProgressDoesNotStealCloseUndoOrSuggestionClicks", MainlineChecks().testProgressDoesNotStealCloseUndoOrSuggestionClicks)
-        run("MainlineTests.testExpandedRecapFitsAFullGridOrUsesAScrollableArea", MainlineChecks().testExpandedRecapFitsAFullGridOrUsesAScrollableArea)
-        run("MainlineTests.testLateChainReplacesPlaceholderAndSessionSwitchClearsIt", MainlineChecks().testLateChainReplacesPlaceholderAndSessionSwitchClearsIt)
-        run("MainlineTests.testDraftAddsDeletesMovesAndPreparesASaveWithoutRPC", MainlineChecks().testDraftAddsDeletesMovesAndPreparesASaveWithoutRPC)
-        run("MainlineTests.testMainlineRPCRequestAndResponseFields", MainlineChecks().testMainlineRPCRequestAndResponseFields)
-        run("MainlineTests.testMainlineCopyIsCompleteInAllThreeLanguages", MainlineChecks().testMainlineCopyIsCompleteInAllThreeLanguages)
-        run("PhraseSettingsTests.testListKeepsPreviewsSourcesAndMovesSavedEntries",
-            PhraseSettingsChecks().testListKeepsPreviewsSourcesAndMovesSavedEntries)
-        run("PhraseSettingsTests.testCandidatesHideUntilTheNextVisitAndIgnoreStaleProjects",
-            PhraseSettingsChecks().testCandidatesHideUntilTheNextVisitAndIgnoreStaleProjects)
-        run("PhraseSettingsTests.testDraftValidationUsesUnicodeScalarsAndKeepsParagraphs",
-            PhraseSettingsChecks().testDraftValidationUsesUnicodeScalarsAndKeepsParagraphs)
-        run("PhraseSettingsTests.testWireParametersAndLocalizedLabels",
-            PhraseSettingsChecks().testWireParametersAndLocalizedLabels)
+        // AppLifecycleTests
+        run("testPermissionPollingNeverRequestsAccess", AppLifecycleTests().testPermissionPollingNeverRequestsAccess)
+        run("testOpeningSettingsRequestsOnlyTheSelectedMissingPermissionFirst", AppLifecycleTests().testOpeningSettingsRequestsOnlyTheSelectedMissingPermissionFirst)
+        run("testOpeningSettingsWithGrantedPermissionSkipsRequestAndStillOpensPane", AppLifecycleTests().testOpeningSettingsWithGrantedPermissionSkipsRequestAndStillOpensPane)
+        runAsync("testMainMenuHasAppOnlySettingsAndWindowCloseShortcuts", AppLifecycleTests().testMainMenuHasAppOnlySettingsAndWindowCloseShortcuts)
+        runAsync("testMainMenuHandlesCommandQ", AppLifecycleTests().testMainMenuHandlesCommandQ)
+        runAsync("testConfigurationSyntaxErrorAppearsInMenuWithRepairAction", AppLifecycleTests().testConfigurationSyntaxErrorAppearsInMenuWithRepairAction)
+        runAsync("testChineseMenuOnlyOffersTheCardPermissionsSettingsAndQuit", AppLifecycleTests().testChineseMenuOnlyOffersTheCardPermissionsSettingsAndQuit)
+        // CardTests
+        run("testSummonDefaultsToOptionTab", CardTests().testSummonDefaultsToOptionTab)
+        run("testCardsAndNotesStayInTheirOwnAppWithoutInputFocus", CardTests().testCardsAndNotesStayInTheirOwnAppWithoutInputFocus)
+        run("testCodexWorkspaceIndex", CardTests().testCodexWorkspaceIndex)
+        run("testSessionCardDisplay", CardTests().testSessionCardDisplay)
+        run("testRequestContract", CardTests().testRequestContract)
+        run("testSessionCardIsolation", CardTests().testSessionCardIsolation)
+        run("testUnavailableKeepsMatchedNote", CardTests().testUnavailableKeepsMatchedNote)
+        run("testWrongSessionCannotReplaceLockedNote", CardTests().testWrongSessionCannotReplaceLockedNote)
+        run("testSwitchFlushesOldNote", CardTests().testSwitchFlushesOldNote)
+        run("testLateReadIsIgnored", CardTests().testLateReadIsIgnored)
+        run("testRefreshWaitsForLatestSave", CardTests().testRefreshWaitsForLatestSave)
+        run("testEditWinsAfterSaveDuringRefresh", CardTests().testEditWinsAfterSaveDuringRefresh)
+        run("testRapidReopenKeepsNewerWrite", CardTests().testRapidReopenKeepsNewerWrite)
+        run("testFailedSavePreventsRefreshAndCanRetry", CardTests().testFailedSavePreventsRefreshAndCanRetry)
+        run("testQuitDrainsHiddenAndVisibleWrites", CardTests().testQuitDrainsHiddenAndVisibleWrites)
+        run("testNoteByteLimit", CardTests().testNoteByteLimit)
+        run("testDebouncedNoteSave", CardTests().testDebouncedNoteSave)
+        run("testNoteRoundTripWithLocalEngine", CardTests().testNoteRoundTripWithLocalEngine)
+        run("testPlacementUsesInputOrLowerRight", CardTests().testPlacementUsesInputOrLowerRight)
+        run("testEscapeProtectsComposition", CardTests().testEscapeProtectsComposition)
+        // DesktopWorkspacesTests
+        runWorkspace("testDirectRepoAcceptsAnExplicitPlainDirectoryWithoutGit") { try $0.testDirectRepoAcceptsAnExplicitPlainDirectoryWithoutGit() }
+        runWorkspace("testCodexUsesNamesInsideOneWorkspaceButNeverGuessesBetweenProjects") { try $0.testCodexUsesNamesInsideOneWorkspaceButNeverGuessesBetweenProjects() }
+        runWorkspace("testCodexIgnoresArchivedSubagentExecAndAttachedThreads") { try $0.testCodexIgnoresArchivedSubagentExecAndAttachedThreads() }
+        runWorkspace("testHarnessResolvesTheWholeSessionTitleThroughWorkspaceMembership") { try $0.testHarnessResolvesTheWholeSessionTitleThroughWorkspaceMembership() }
+        runWorkspace("testHarnessSessionTitleIsSilentForConflictingWorkingDirectories") { try $0.testHarnessSessionTitleIsSilentForConflictingWorkingDirectories() }
+        runWorkspace("testHarnessSkipsArchivedSessionsAndDamagedSidecars") { try $0.testHarnessSkipsArchivedSessionsAndDamagedSidecars() }
+        runWorkspace("testHarnessMapsSessionTitlesToDirectoriesWithoutGit") { try $0.testHarnessMapsSessionTitlesToDirectoriesWithoutGit() }
+        runWorkspace("testHarnessKeepsTwoTitlesInOneWorkspaceOnTheSameRepository") { try $0.testHarnessKeepsTwoTitlesInOneWorkspaceOnTheSameRepository() }
+        runWorkspace("testHarnessMatchesSessionsMissingFromSessionIdsThroughNestedDirectories") { try $0.testHarnessMatchesSessionsMissingFromSessionIdsThroughNestedDirectories() }
+        runWorkspace("testHarnessDoesNotGuessTitlesWithoutSidecars") { try $0.testHarnessDoesNotGuessTitlesWithoutSidecars() }
+        runWorkspace("testHarnessRejectsBroadWorkingDirectories") { try $0.testHarnessRejectsBroadWorkingDirectories() }
+        runWorkspace("testHarnessTreatsOneTitleInTwoWorkspacesAsAmbiguous") { try $0.testHarnessTreatsOneTitleInTwoWorkspacesAsAmbiguous() }
+        // ElectronAccessibilityTests
+        run("testEnhancedAccessibilityTracksLaunchResetExitAndRestore", ElectronAccessibilityTests().testEnhancedAccessibilityTracksLaunchResetExitAndRestore)
+        // EngineIntegrationTests
+        runAsync("testSettingsConnectionWithLocalHTTPMock", EngineIntegrationTests().testSettingsConnectionWithLocalHTTPMock)
+        runAsync("testHealthDistinguishesEngineStartupFromFailure", EngineIntegrationTests().testHealthDistinguishesEngineStartupFromFailure)
+        runAsync("testStopCancelsPendingRestart", EngineIntegrationTests().testStopCancelsPendingRestart)
+        runAsync("testMenuQuitKeepsMainRunLoopResponsiveAndForcesStalledEngineToExit", EngineIntegrationTests().testMenuQuitKeepsMainRunLoopResponsiveAndForcesStalledEngineToExit)
+        runAsync("testEngineAutomaticallyRestartsAfterSIGKILLWithoutAnRPCRequest", EngineIntegrationTests().testEngineAutomaticallyRestartsAfterSIGKILLWithoutAnRPCRequest)
+        runAsync("testIncompleteSwiftResponseHasATotalDeadline", EngineIntegrationTests().testIncompleteSwiftResponseHasATotalDeadline)
+        // RPCTests
+        run("testRequestIsAJSONRPCLine", RPCTests().testRequestIsAJSONRPCLine)
+        run("testDecodesHealthAndRejectsWrongID", RPCTests().testDecodesHealthAndRejectsWrongID)
+        run("testDecodesErrorEnvelope", RPCTests().testDecodesErrorEnvelope)
+        run("testFramerHandlesFragmentedAndBatchedResponses", RPCTests().testFramerHandlesFragmentedAndBatchedResponses)
+        // SettingsKeychainTests
+        run("testBlockedStartupReturnsOfflineAndOnlyChangedKeyRequestsRestart", SettingsKeychainTests().testBlockedStartupReturnsOfflineAndOnlyChangedKeyRequestsRestart)
+        run("testReadFailureShowsOfflineStatusAndSettingsIssue", SettingsKeychainTests().testReadFailureShowsOfflineStatusAndSettingsIssue)
+        run("testAddressChangeDropsBlockedResultAndKeepsReadsSerial", SettingsKeychainTests().testAddressChangeDropsBlockedResultAndKeepsReadsSerial)
+        run("testEnvironmentKeySkipsReadingAndMigration", SettingsKeychainTests().testEnvironmentKeySkipsReadingAndMigration)
+        run("testInvalidAddressSkipsReadingAndMigration", SettingsKeychainTests().testInvalidAddressSkipsReadingAndMigration)
+        run("testLegacyMigrationRunsInBackgroundAndUsesTheSameRead", SettingsKeychainTests().testLegacyMigrationRunsInBackgroundAndUsesTheSameRead)
+        run("testKeySaveReturnsWhileBlockedAndCanReplacePendingRead", SettingsKeychainTests().testKeySaveReturnsWhileBlockedAndCanReplacePendingRead)
+        run("testStoppingDropsPendingCredentialWorkWithoutWaiting", SettingsKeychainTests().testStoppingDropsPendingCredentialWorkWithoutWaiting)
+        run("testKeychainStatusCopyExistsInAllThreeLanguages", SettingsKeychainTests().testKeychainStatusCopyExistsInAllThreeLanguages)
+        // SettingsTests
+        run("testSettingsPersistAndKeepExistingConfigFields", SettingsTests().testSettingsPersistAndKeepExistingConfigFields)
+        run("testKeyMigrationCreatesRedactedBackupBeforeWritingAndIsIdempotent", SettingsTests().testKeyMigrationCreatesRedactedBackupBeforeWritingAndIsIdempotent)
+        run("testMigrationFailurePreservesTheOriginalAndRetries", SettingsTests().testMigrationFailurePreservesTheOriginalAndRetries)
+        run("testProviderPresetsSelectOneModelAndSeparateKeys", SettingsTests().testProviderPresetsSelectOneModelAndSeparateKeys)
+        run("testGuideIsClaimedOnceAcrossStoreInstances", SettingsTests().testGuideIsClaimedOnceAcrossStoreInstances)
+        run("testEveryLocalizedKeyAndFormatExistsInAllThreeLanguages", SettingsTests().testEveryLocalizedKeyAndFormatExistsInAllThreeLanguages)
+        run("testPermissionInstructionsAndActionsAreLocalized", SettingsTests().testPermissionInstructionsAndActionsAreLocalized)
         print("\(passedCases) passed, \(failedCases) failed")
         if failedCases != 0 { exit(EXIT_FAILURE) }
+    }
+
+    private static func runWorkspace(_ name: String, _ body: (DesktopWorkspacesTests) throws -> Void) {
+        run(name) {
+            let fixture = DesktopWorkspacesTests()
+            try fixture.setUpWithError()
+            defer { try? fixture.tearDownWithError() }
+            try body(fixture)
+        }
     }
 }

@@ -2,22 +2,22 @@
 
 macOS 上的私人项目参谋。目标是切回任意对话后，10 秒内想起当初要解决什么、做到哪了、现在最值得做什么。
 
-**目前的难点**　用户反馈找不到初衷、同项目不同对话容易混淆、建议太抽象。只有其他对话里的证据能改变眼前的判断时，才值得提起。没有新行动时可以不建议。最终由用户判断是否更省心、决定是否更好。
-
 ## 使用
 
-在 Codex 或 DeepSeek Harness 的空白输入框按 **⌥ 空格**。0.8.2 起，认出当前对话后，顶部固定显示主题、为什么做和做到哪了。下方建议可独立使用。可查看依据或点「聊一聊」。需要回复时，点击建议或按 **⌥ Tab** 填入，由你发送。**Esc** 收起。已有草稿时优先续写。
+在 **DeepSeek Harness 或 Codex** 的对话窗口按 **⌥Tab**，无需先点输入框。卡片显示主题、初衷、进度和此刻提醒。再按 **⌥Tab** 或 **Esc** 收起。中文组词时，第一次按 Esc 只取消组词。
+
+每段对话有自己的便签。停止编辑 500 毫秒后自动保存，切换对话、收起卡片或退出时立即保存。已识别但还没有用户消息的对话也能记便签。
 
 ## 技术与隐私
 
-- Swift 宿主负责识别窗口、显示浮窗和填入。入口在 [Advisor.swift](shell/Sources/PromptTab/Advisor.swift)。填入会短暂使用系统剪贴板。
-- Bun / TypeScript 引擎通过本机套接字接收请求。[advisor.ts](engine/src/advisor.ts) 组织判断，[advisor-purpose.ts](engine/src/advisor-purpose.ts) 提取初衷，[portfolio-history.ts](engine/src/portfolio-history.ts) 和 [portfolio.ts](engine/src/portfolio.ts) 读取并筛选跨对话记录。本地靠规则和关键词，不运行本地大模型。
-- 云端可选。会话卡片优先读本机缓存，内容或提示词版本变化时，已配置的模型会收到脱敏后的当前对话节选。生成限时 8 秒，失败不缓存。在「设置 → AI 服务」配置后，讨论和续写可能发送脱敏的对话、项目或草稿片段。「云端判断时参考其他对话」默认关闭，开启后可能额外发送最多四条历史摘录并产生费用。脱敏无法保证清除全部敏感信息。
+- [Swift 宿主](shell/Sources/PromptTab/ActiveTargetDetector.swift)识别前台窗口和工作区。能定位输入框时，卡片贴近输入框，其他情况放在窗口右下方。卡片不修改草稿或剪贴板。
+- [本机引擎](engine/src/precompute.ts)按应用和项目定位对话。Codex 只读主对话，结合最新名称、数据库标题和必要的可见文字消歧。无法确认时不猜最近一条，也不展示别的对话的便签。
+- 便签按对话 ID 保存在 `~/.tabtab/notes/`。配置 AI 服务后，生成卡片时会向所选模型发送脱敏后的当前对话和便签节选。脱敏无法保证清除全部敏感信息。卡片优先读取本机缓存，生成超时或失败时不缓存失败结果。
 
 ## 构建与验证
 
-需要 macOS 13+、Git、Swift 5.9+ 和 Bun 1.3+。首次运行 `./scripts/quickstart.sh --install-bun` 可补装 Bun、准备本机签名并启动应用。按引导授权辅助功能和输入监控后重启。
+需要 macOS 13+、Git、Swift 5.9+ 和 Bun 1.3+。首次运行 `./scripts/quickstart.sh --install-bun` 可补装 Bun、准备本机签名并启动应用。按引导授权辅助功能。
 
-日常开发用 `make run`，测试用 `make test`，打包用 `make app`。0.8.2 的 `card.read` 按项目、应用和已匹配的会话标识查找对话。仅安装 Apple 命令行工具且缺少 XCTest 时，`make test` 会改跑 `PromptTabSelfCheck`。实际切换、读懂所需时间、填入安全和建议采纳率仍需用户验证。
+日常开发用 `make run`，测试用 `make test`，打包和查看签名用 `make app && make sign-status`。仅安装 Apple 命令行工具且缺少 XCTest 时，`make test` 会改跑 `PromptTabSelfCheck`。
 
 [人工验收](docs/MANUAL_TEST.md) · [配置示例](config.example.json) · [MIT 许可](LICENSE)

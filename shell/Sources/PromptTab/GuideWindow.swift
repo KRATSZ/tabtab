@@ -4,7 +4,6 @@ struct GuideView: View {
     @ObservedObject var model: SettingsModel
     @State private var step: Int
     @State private var configureService = false
-    @State private var demoSelection: Int?
     @Environment(\.colorScheme) private var colorScheme
     let finish: (Bool) -> Void
     var text: AppText { model.text }
@@ -28,15 +27,15 @@ struct GuideView: View {
             case 0:
                 demo
             case 1:
-                WindowHeading(text("Allow keyboard shortcuts"),
-                              subtitle: text("Open System Settings and turn on both permissions for Prompt Tab."))
+                WindowHeading(text("Permissions"), subtitle: text("Allow access to identify the active conversation in DeepSeek Harness or Codex."))
                 ScrollView { PermissionRows(model: model) }
             default:
-                WindowHeading(text("Make it yours"),
-                              subtitle: text("Choose your shortcut and decide whether to connect an AI service."))
-                SettingsCard { ShortcutOptions(model: model) }
+                WindowHeading(text("AI Service"))
+                SettingsCard {
+                    Detail(text(GuideCopy.cloud))
+                    Detail(text(GuideCopy.local))
+                }
                 Toggle(text("Open AI Service settings when I finish"), isOn: $configureService)
-                Detail(text("You can skip setup and use local suggestions without internet."))
             }
             Spacer(minLength: 0)
             HStack {
@@ -54,55 +53,24 @@ struct GuideView: View {
     }
 
     private var demo: some View {
-        let example = HUDExample.brief(text)
-        return VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 16) {
             WindowHeading(text(GuideCopy.title))
-            VStack(alignment: .leading, spacing: 6) {
-                ForEach(GuideCopy.steps(for: model.trigger, numberShortcuts: model.numberShortcuts), id: \.self) { key in
-                    Text(text(key)).font(.system(size: 14)).fixedSize(horizontal: false, vertical: true)
+            SettingsCard(spacing: 14) {
+                ForEach(GuideCopy.steps, id: \.self) { key in
+                    Text(text(key)).font(.system(size: 16)).fixedSize(horizontal: false, vertical: true)
                 }
             }
-            SettingsCard(spacing: 0) {
-                HUDContent(brief: example, continuation: nil, library: nil, project: text("Demo Project"),
-                           loading: false, pasteEnabled: true, mode: model.shortcut, numberShortcuts: model.numberShortcuts,
-                           selectedIndex: demoSelection ?? 0, rowHeight: HUDLayout.expandedRowHeight, hoveringClose: false,
-                           text: text, select: { demoSelection = $0 }, dismiss: nil, usesViewHover: true)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let demoSelection {
-                let draft = example.nextPrompts[demoSelection]
-                LabeledContent(text("Demo draft")) { Text(draft).lineLimit(1).help(draft) }
-                    .font(.callout)
-            }
         }
     }
 }
 
-package enum GuideCopy {
-    package static let title = "How to add a suggestion"
-
-    package static func steps(for trigger: HUDTriggerMode, numberShortcuts: Bool) -> [String] {
-        let start = switch trigger {
-        case .manual: ["First, click the AI chat input.", "Press Option + Space to open suggestions."]
-        case .automatic: ["Click the AI chat input to see suggestions automatically."]
-        }
-        let add = numberShortcuts
-            ? "Press Option + 1 or click a suggestion to add it to your draft."
-            : "Click a suggestion to add it to your draft."
-        return start + [add, "Check your draft before sending it yourself. Prompt Tab never sends it for you."]
-    }
-}
-
-package enum HUDExample {
-    package static let promptKeys = [
-        "Review the export flow and list its edge cases (edge cases only, no code changes).",
-        "Run the export tests and summarize the results (paste failures verbatim).",
-        "Draft a short release note for this change (three sentences at most).",
+enum GuideCopy {
+    static let title = "Conversation cards for DeepSeek Harness and Codex"
+    static let steps = [
+        "In DeepSeek Harness or Codex, press ⌥Tab anywhere in a conversation.",
+        "Read the recap and reminder. Notes save automatically for this conversation only.",
+        "Press ⌥Tab again or Esc to close the card.",
     ]
-
-    static func brief(_ text: AppText) -> Brief {
-        Brief(
-            statusLine: text("The export flow is ready for review."),
-            nextPrompts: promptKeys.map { text($0) }, compactBrief: "")
-    }
+    static let cloud = "To generate a recap and reminder, the configured AI service receives redacted excerpts from this conversation and its note."
+    static let local = "Without an AI service, you can still save notes on this Mac."
 }

@@ -6,7 +6,8 @@
 /shell/.swiftpm/
 node_modules/
 /engine/test/.fixture-*/
-/engine/test/.watch-*/
+/engine/test/.session-card-*/
+/engine/test/.card-rpc-*/
 /engine/test/.rpc-*/
 *.sqlite
 *.sqlite-*

@@ -16,19 +16,18 @@ enum ServicePreset: String, CaseIterable {
 
     var fields: ServiceFields {
         switch self {
-        case .deepSeek: return .init(base: "https://api.deepseek.com", brief: "deepseek-flash", continuation: "deepseek-flash")
-        case .openAI: return .init(base: ServiceFields.defaultBase, brief: "gpt-4o-mini", continuation: "gpt-4o-mini")
-        case .openRouter: return .init(base: "https://openrouter.ai/api/v1", brief: "openai/gpt-4o-mini", continuation: "openai/gpt-4o-mini")
+        case .deepSeek: return .init(base: "https://api.deepseek.com", model: "deepseek-flash")
+        case .openAI: return .init(base: ServiceFields.defaultBase, model: "gpt-4o-mini")
+        case .openRouter: return .init(base: "https://openrouter.ai/api/v1", model: "openai/gpt-4o-mini")
         case .custom: return .init()
         }
     }
 }
 
-package struct ServiceFields: Equatable {
+struct ServiceFields: Equatable {
     static let defaultBase = "https://api.openai.com/v1"
-    package var base = ""
-    var brief = ""
-    var continuation = ""
+    var base = ""
+    var model = ""
 
     var endpoint: URL? {
         let base = base.trimmed
@@ -55,7 +54,7 @@ extension String {
     var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
 }
 
-package protocol ServiceKeychain: Sendable {
+protocol ServiceKeychain: Sendable {
     func read(account: String) throws -> String?
     func write(_ key: String?, account: String) throws
 }
@@ -96,10 +95,10 @@ struct MacServiceKeychain: ServiceKeychain {
     }
 }
 
-package enum SettingsFailure: Error {
+enum SettingsFailure: Error {
     case config, keychain, invalidAddress, migration
 
-    package var message: String {
+    var message: String {
         switch self {
         case .config: return "Couldn’t save settings. Check access to the Prompt Tab settings folder."
         case .keychain: return "Couldn’t access Keychain. Unlock your login keychain and try again."
@@ -109,27 +108,19 @@ package enum SettingsFailure: Error {
     }
 }
 
-/// How the suggestion HUD appears.
-package enum HUDTriggerMode: String, CaseIterable {
-    /// Hidden until the user presses the summon shortcut.
-    case manual
-    /// Shown as soon as a supported AI input has focus.
-    case automatic
-}
-
 enum MigrationState {
     case none, completed, failed
 }
 
 // UserDefaults is thread-safe. File changes share a lock that is released
 // before any Keychain operation, since those calls can wait for user input.
-package struct SettingsStore: @unchecked Sendable {
+struct SettingsStore: @unchecked Sendable {
     let file: URL
     let defaults: UserDefaults
     let keychain: ServiceKeychain
     private let fileLock = NSLock()
 
-    package init(file: URL, defaults: UserDefaults, keychain: ServiceKeychain) {
+    init(file: URL, defaults: UserDefaults, keychain: ServiceKeychain) {
         self.file = file
         self.defaults = defaults
         self.keychain = keychain
@@ -142,38 +133,6 @@ package struct SettingsStore: @unchecked Sendable {
         guard !defaults.bool(forKey: Self.guideKey) else { return false }
         defaults.set(true, forKey: Self.guideKey)
         return true
-    }
-
-    var shortcut: ShortcutMode {
-        get { defaults.string(forKey: "PromptTab.shortcut").flatMap(ShortcutMode.init) ?? .coexist }
-        nonmutating set { defaults.set(newValue.rawValue, forKey: "PromptTab.shortcut") }
-    }
-
-    var trigger: HUDTriggerMode {
-        get { defaults.string(forKey: "PromptTab.trigger").flatMap(HUDTriggerMode.init) ?? .manual }
-        nonmutating set { defaults.set(newValue.rawValue, forKey: "PromptTab.trigger") }
-    }
-
-    var paused: Bool {
-        get { defaults.bool(forKey: "PromptTab.paused") }
-        nonmutating set { defaults.set(newValue, forKey: "PromptTab.paused") }
-    }
-
-    var numberShortcuts: Bool {
-        get { defaults.object(forKey: "PromptTab.numberShortcuts") as? Bool ?? true }
-        nonmutating set { defaults.set(newValue, forKey: "PromptTab.numberShortcuts") }
-    }
-
-    var largeMainlineText: Bool {
-        get { defaults.bool(forKey: "PromptTab.largeMainlineText") }
-        nonmutating set { defaults.set(newValue, forKey: "PromptTab.largeMainlineText") }
-    }
-
-    /// When enabled, the advisor may send a small, scrubbed portfolio context
-    /// with its normal cloud request. The default stays off for old installs.
-    var portfolioAdvisorEnabled: Bool {
-        get { defaults.bool(forKey: "PromptTab.portfolioAdvisorEnabled") }
-        nonmutating set { defaults.set(newValue, forKey: "PromptTab.portfolioAdvisorEnabled") }
     }
 
     func document() throws -> [String: Any] {
@@ -205,12 +164,7 @@ package struct SettingsStore: @unchecked Sendable {
     }
 
     func fields(in object: [String: Any]) -> ServiceFields {
-        ServiceFields(base: object["BASE_URL"] as? String ?? "", brief: object["MODEL"] as? String ?? "",
-                      continuation: object["COMPLETION_MODEL"] as? String ?? "")
-    }
-
-    func migrate() -> MigrationState {
-        migrateCredential().state
+        ServiceFields(base: object["BASE_URL"] as? String ?? "", model: object["MODEL"] as? String ?? "")
     }
 
     // Keychain operations here and in writeKey belong on the credential queue.

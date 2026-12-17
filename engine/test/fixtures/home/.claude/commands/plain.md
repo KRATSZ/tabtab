@@ -1,1 +1,0 @@
-Command with no frontmatter.

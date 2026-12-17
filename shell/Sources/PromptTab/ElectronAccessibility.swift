@@ -2,15 +2,15 @@ import ApplicationServices
 import Foundation
 
 /// Keeps track of the Electron processes whose accessibility mode Prompt Tab enabled.
-package struct ElectronAccessibility {
-    package static let bundles = DesktopInputPolicy.chatFocusBundles
+struct ElectronAccessibility {
+    static let bundles = TargetPolicy.supportedCardBundles
     private static let attribute = "AXEnhancedUserInterface" as CFString
     private let read: (pid_t) -> Bool?
     private let write: (pid_t, Bool) -> Void
     private let needsEnhancement: (pid_t) -> Bool
     private var enabledPIDs: Set<pid_t> = []
 
-    package init(read: @escaping (pid_t) -> Bool?, write: @escaping (pid_t, Bool) -> Void,
+    init(read: @escaping (pid_t) -> Bool?, write: @escaping (pid_t, Bool) -> Void,
                  needsEnhancement: @escaping (pid_t) -> Bool = { _ in false }) {
         self.read = read
         self.write = write
@@ -30,10 +30,10 @@ package struct ElectronAccessibility {
         }, needsEnhancement: Self.hasEmptyTree)
     }
 
-    package mutating func ensureEnabled(pid: pid_t, bundle: String, available: Bool, retryIfUnreadable: Bool = false) {
+    mutating func ensureEnabled(pid: pid_t, bundle: String, available: Bool, retryIfUnreadable: Bool = false) {
         guard available, pid > 0, Self.bundles.contains(bundle) else { return }
         if bundle != TargetPolicy.codex {
-            // An empty draft or focus outside chat is normal in an otherwise readable tree.
+            // Only request enhancement for an unreadable Harness window.
             guard needsEnhancement(pid) else { return }
             if !enabledPIDs.contains(pid), read(pid) == true { return }
         }
@@ -45,11 +45,11 @@ package struct ElectronAccessibility {
         }
     }
 
-    package mutating func processExited(_ pid: pid_t) {
+    mutating func processExited(_ pid: pid_t) {
         enabledPIDs.remove(pid)
     }
 
-    package mutating func restore(isRunning: (pid_t) -> Bool) {
+    mutating func restore(isRunning: (pid_t) -> Bool) {
         for pid in enabledPIDs.sorted() where isRunning(pid) { write(pid, false) }
         enabledPIDs.removeAll()
     }

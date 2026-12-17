@@ -1,5 +1,7 @@
 import AppKit
+#if !SELF_CHECK
 import XCTest
+#endif
 
 @testable import PromptTab
 
@@ -46,56 +48,19 @@ final class SettingsTests: XCTestCase {
 
     @MainActor
     func testSettingsPersistAndKeepExistingConfigFields() throws {
-        try withStore { store, keychain in
-            try store.change { $0["bunPath"] = "/fixture/bun"; $0["customField"] = ["keep": true] }
-            let model = SettingsModel(store: store)
-            var changed: [Bool] = []
-            model.configChanged = { changed.append($0) }
-            model.setShortcut(.exclusive)
-            model.setPaused(true)
-            model.setNumberShortcuts(false)
-            let terminal = try XCTUnwrap(SupportedApp.all.first { $0.name == "Terminal" })
-            let devin = try XCTUnwrap(SupportedApp.all.first { $0.name == "Devin" })
-            model.setEnabled(false, app: terminal)
-            model.setEnabled(false, app: devin)
-            let fixture = store.file.deletingLastPathComponent().appendingPathComponent("demo")
-            try FileManager.default.createDirectory(at: fixture.appendingPathComponent(".git"), withIntermediateDirectories: true)
-            model.addRepository(fixture)
-            model.choosePreset(.openRouter)
-            model.setKey("fixture-key")
-            waitForKeychain(model)
-            let restored = SettingsModel(store: store)
-            waitForKeychain(restored)
-            XCTAssertEqual(restored.shortcut, .exclusive)
-            XCTAssertTrue(restored.paused)
-            XCTAssertFalse(restored.numberShortcuts)
-            XCTAssertFalse(restored.isEnabled(terminal))
-            XCTAssertFalse(restored.isEnabled(devin))
-            XCTAssertEqual(restored.repositories, [fixture.resolvingSymlinksInPath().path])
-            XCTAssertEqual(restored.preset, .openRouter)
-            XCTAssertEqual(restored.key, "fixture-key")
-            XCTAssertEqual(keychain.values.count, 1)
-            XCTAssertEqual(changed, [false, true, false, true, true])
-            let config = try store.document()
-            XCTAssertNil(config["API_KEY"])
-            XCTAssertEqual(config["bunPath"] as? String, "/fixture/bun")
-            XCTAssertEqual(config["customField"] as? [String: Bool], ["keep": true])
-            XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: store.file.path)[.posixPermissions] as? Int, 0o600)
-            restored.removeRepository(fixture.resolvingSymlinksInPath().path)
-            XCTAssertTrue(SettingsModel(store: store).repositories.isEmpty)
-        }
-    }
-
-    @MainActor
-    func testPortfolioAdvisorIsOffByDefaultAndPersistsOptIn() throws {
         try withStore { store, _ in
-            let initial = SettingsModel(store: store, loadKeyOnInit: false)
-            XCTAssertFalse(initial.portfolioAdvisorEnabled)
-            initial.setPortfolioAdvisorEnabled(true)
-            let restored = SettingsModel(store: store, loadKeyOnInit: false)
-            XCTAssertTrue(restored.portfolioAdvisorEnabled)
-            restored.setPortfolioAdvisorEnabled(false)
-            XCTAssertFalse(SettingsModel(store: store, loadKeyOnInit: false).portfolioAdvisorEnabled)
+            try store.change { $0["unrelated"] = 42 }
+            let model = SettingsModel(store: store)
+            model.choosePreset(.deepSeek)
+            model.setField(\.model, to: "my-card-model")
+            waitForKeychain(model)
+            let saved = try store.document()
+            XCTAssertEqual(saved["unrelated"] as? Int, 42)
+            XCTAssertEqual(saved["MODEL"] as? String, "my-card-model")
+            XCTAssertEqual(Set(saved.keys), ["unrelated", "BASE_URL", "MODEL", "servicePreset"])
+            XCTAssertEqual(SettingsModel(store: store, loadKeyOnInit: false).fields, model.fields)
+            model.updatePermissions(.init(accessibility: true, inputMonitoring: false))
+            XCTAssertTrue(model.restartNeeded)
         }
     }
 
@@ -110,7 +75,7 @@ final class SettingsTests: XCTestCase {
                 XCTAssertTrue(FileManager.default.fileExists(atPath: backup.path))
                 XCTAssertEqual((try? store.document())?["API_KEY"] as? String, "fixture-legacy")
             }
-            XCTAssertEqual(store.migrate(), .completed)
+            XCTAssertEqual(store.migrateCredential().state, .completed)
             XCTAssertEqual(keychain.values.values.first, "fixture-legacy")
             XCTAssertNil(try store.document()["API_KEY"])
             let copied = try String(contentsOf: backup, encoding: .utf8)
@@ -118,27 +83,27 @@ final class SettingsTests: XCTestCase {
             XCTAssertTrue(copied.contains("unknown"))
             XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: backup.path)[.posixPermissions] as? Int, 0o600)
             keychain.beforeWrite = { XCTFail("The key should only be migrated once") }
-            XCTAssertEqual(store.migrate(), .completed)
+            XCTAssertEqual(store.migrateCredential().state, .completed)
         }
     }
 
     func testMigrationFailurePreservesTheOriginalAndRetries() throws {
         try withStore { store, keychain in
-            let original = Data(#"{"API_KEY":"fixture-legacy","repositories":["/demo"]}"#.utf8)
+            let original = Data(#"{"API_KEY":"fixture-legacy","custom":["/demo"]}"#.utf8)
             try original.write(to: store.file)
             keychain.failWrite = true
-            XCTAssertEqual(store.migrate(), .failed)
+            XCTAssertEqual(store.migrateCredential().state, .failed)
             XCTAssertEqual(try Data(contentsOf: store.file), original)
             XCTAssertThrowsError(try store.change { $0["MODEL"] = "retry-later" })
             keychain.failWrite = false
-            XCTAssertEqual(store.migrate(), .completed)
+            XCTAssertEqual(store.migrateCredential().state, .completed)
             XCTAssertNil(try store.document()["API_KEY"])
-            XCTAssertEqual(try store.document()["repositories"] as? [String], ["/demo"])
+            XCTAssertEqual(try store.document()["custom"] as? [String], ["/demo"])
         }
     }
 
     @MainActor
-    func testProviderPresetsFillBothModelsAndSeparateKeys() throws {
+    func testProviderPresetsSelectOneModelAndSeparateKeys() throws {
         try withStore { store, _ in
             let model = SettingsModel(store: store)
             XCTAssertEqual(model.fields, ServicePreset.openAI.fields)
@@ -149,7 +114,7 @@ final class SettingsTests: XCTestCase {
             ]
             for (preset, base, name) in presets {
                 model.choosePreset(preset)
-                XCTAssertEqual(model.fields, ServiceFields(base: base, brief: name, continuation: name))
+                XCTAssertEqual(model.fields, ServiceFields(base: base, model: name))
                 XCTAssertFalse(model.hasKey)
                 model.setKey("key-" + preset.rawValue)
                 waitForKeychain(model)
@@ -157,9 +122,8 @@ final class SettingsTests: XCTestCase {
             model.choosePreset(.deepSeek)
             waitForKeychain(model)
             XCTAssertEqual(model.key, "key-deepSeek")
-            model.setField(\.continuation, to: "different-model")
-            XCTAssertEqual(model.fields.brief, "deepseek-flash")
-            XCTAssertEqual(model.fields.continuation, "different-model")
+            model.setField(\.model, to: "different-model")
+            XCTAssertEqual(model.fields.model, "different-model")
             model.choosePreset(.custom)
             XCTAssertEqual(model.fields, ServiceFields())
             model.setField(\.base, to: "https://custom.example.test/v1")
@@ -182,39 +146,6 @@ final class SettingsTests: XCTestCase {
         }
     }
 
-    @MainActor
-    func testPermissionChangeAndDiagnosticsExportUseSafeFields() throws {
-        try withStore { store, _ in
-            let model = SettingsModel(store: store)
-            model.setKey("private-fixture-key")
-            waitForKeychain(model)
-            model.setField(\.brief, to: "private-fixture-model")
-            model.updatePermissions(.init(accessibility: true, inputMonitoring: false), initial: true)
-            XCTAssertFalse(model.restartNeeded)
-            model.updatePermissions(.init(accessibility: true, inputMonitoring: true))
-            XCTAssertTrue(model.restartNeeded)
-            let report = try model.diagnostics()
-            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: report) as? [String: Any])
-            XCTAssertEqual(Set(object.keys), ["version", "macOS", "engine", "paused", "shortcut", "trigger", "accessibility", "inputMonitoring", "cloudConfigured"])
-            XCTAssertEqual(object["trigger"] as? String, model.trigger.rawValue)
-            XCTAssertFalse(String(decoding: report, as: UTF8.self).contains("private-fixture"))
-        }
-    }
-
-    func testSupportedTerminalCanBeDisabledAndRepositorySourcePersists() throws {
-        let policy = TargetPolicy(desktopBundles: TargetPolicy.desktopDefaults, terminalBundles: [])
-        XCTAssertNil(policy.kind(bundle: "com.apple.Terminal", foregroundCommand: "codex"))
-        XCTAssertEqual(policy.kind(bundle: TargetPolicy.devin, foregroundCommand: nil), .desktop)
-        try withStore { store, _ in
-            _ = RecentRepository.record(.init(path: "/fixture/alpha", source: .terminal), in: store.defaults)
-            _ = RecentRepository.record(.init(path: "/fixture/beta", source: .session), in: store.defaults)
-            _ = RecentRepository.record(.init(path: "/fixture/alpha", source: .window), in: store.defaults)
-            XCTAssertEqual(RecentRepository.load(store.defaults), [
-                .init(path: "/fixture/alpha", source: .window), .init(path: "/fixture/beta", source: .session),
-            ])
-        }
-    }
-
     func testEveryLocalizedKeyAndFormatExistsInAllThreeLanguages() throws {
         for table in ["Localizable", "InfoPlist"] {
             let translations = try ["en", "zh-Hans", "zh-Hant"].map { try AppText.strings(language: $0, table: table) }
@@ -233,7 +164,7 @@ final class SettingsTests: XCTestCase {
 
     func testPermissionInstructionsAndActionsAreLocalized() throws {
         let keys = [
-            "Open System Settings and turn on both permissions for Prompt Tab.",
+            "Allow access to identify the active conversation in DeepSeek Harness or Codex.",
             "After turning on permissions, click Restart Now. Input Monitoring usually takes effect after a restart.",
             "If Prompt Tab is missing, use + to add the app you opened. If a switch is on but access is still missing after a restart, an update may have left an old entry. Select Prompt Tab, click −, then add it again and click Restart Now.",
             "Open System Settings",

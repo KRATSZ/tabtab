@@ -27,8 +27,11 @@ cert:
 	@scripts/local-signing.sh "$(CERT_NAME)"
 
 sign-status:
-	@printf 'identity: %s\n' "$(SIGN_IDENTITY)"
-	@printf 'requirement: '; codesign -d -r- "$(APP)" 2>/dev/null | sed -n 's/^designated => //p' || printf '(not built)\n'
+	@set -eu; \
+	codesign --verify --deep --strict "$(APP)"; \
+	identity=$$(codesign -dvv "$(APP)" 2>&1 | sed -n 's/^Authority=//p' | head -n 1); \
+	printf 'identity: %s\n' "$${identity:-ad-hoc}"; \
+	codesign -d -r- "$(APP)" 2>&1 | sed -n 's/^designated => /requirement: /p'
 
 unlock-signing:
 	@if test "$(SIGN_IDENTITY)" != "-" && test -f "$(SIGNING_PASSWORD_FILE)"; then \
@@ -43,7 +46,7 @@ test: require-bun
 	PROMPT_TAB_TEST_BUN="$$bun" "$(SWIFT)" test $(SWIFT_FLAGS); \
 	else \
 	echo 'XCTest unavailable, running PromptTabSelfCheck'; \
-	"$(SWIFT)" run $(SWIFT_FLAGS) PromptTabSelfCheck; \
+	PROMPT_TAB_SELF_CHECK=1 PROMPT_TAB_TEST_BUN="$$bun" "$(SWIFT)" run $(SWIFT_FLAGS) PromptTabSelfCheck; \
 	fi) || result=1; exit $$result
 
 run: require-bun

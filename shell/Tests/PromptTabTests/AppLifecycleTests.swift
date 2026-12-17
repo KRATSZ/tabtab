@@ -1,11 +1,13 @@
 import AppKit
+#if !SELF_CHECK
 import XCTest
+#endif
 
 @testable import PromptTab
 
 final class AppLifecycleTests: XCTestCase {
     func testPermissionPollingNeverRequestsAccess() {
-        var permissions = InputPermissions()
+        var permissions = AppPermissions()
         var checks = 0
         permissions.accessibilityAllowed = { checks += 1; return false }
         permissions.inputMonitoringAllowed = { checks += 1; return false }
@@ -19,7 +21,7 @@ final class AppLifecycleTests: XCTestCase {
     @MainActor
     func testOpeningSettingsRequestsOnlyTheSelectedMissingPermissionFirst() {
         var actions: [String] = []
-        let permissions = InputPermissions(
+        let permissions = AppPermissions(
             accessibilityAllowed: { actions.append("check accessibility"); return false },
             inputMonitoringAllowed: { actions.append("check input monitoring"); return false },
             requestAccessibility: { actions.append("request accessibility") },
@@ -39,7 +41,7 @@ final class AppLifecycleTests: XCTestCase {
 
     @MainActor
     func testOpeningSettingsWithGrantedPermissionSkipsRequestAndStillOpensPane() {
-        let permissions = InputPermissions(
+        let permissions = AppPermissions(
             accessibilityAllowed: { true }, inputMonitoringAllowed: { true },
             requestAccessibility: { XCTFail("Already has Accessibility access") },
             requestInputMonitoring: { XCTFail("Already has Input Monitoring access") })
@@ -99,13 +101,16 @@ extension AppLifecycleTests {
     }
 
     @MainActor
-    func testChineseMenuExplainsPermissionsAndKeepsQuitAvailable() async {
+    func testChineseMenuOnlyOffersTheCardPermissionsSettingsAndQuit() async {
         let controller = AppController(config: ShellConfig(), text: AppText(language: "zh-Hans"))
         let menu = NSMenu()
         controller.menuNeedsUpdate(menu)
         XCTAssertEqual(menu.item(withTitle: "授权辅助功能…")?.isEnabled, true)
         XCTAssertEqual(menu.item(withTitle: "授权输入监控…")?.isEnabled, true)
         XCTAssertEqual(menu.item(withTitle: "退出 Prompt Tab")?.isEnabled, true)
-        XCTAssertTrue(menu.items.contains { $0.title.contains("显示建议") && $0.title.contains("快捷键") })
+        XCTAssertEqual(menu.items.first?.title, "打开当前对话卡片 (⌥Tab)")
+        XCTAssertFalse(menu.items.contains { $0.title.contains("建议") })
+        XCTAssertEqual(menu.items.filter { $0.title.contains("⌥Tab") }.count, 1)
+        XCTAssertEqual(menu.items.first?.keyEquivalent, "")
     }
 }

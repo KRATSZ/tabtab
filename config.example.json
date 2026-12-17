@@ -1,20 +1,10 @@
 {
   "_help": [
-    "All settings are optional. Add an API key in Settings → AI Service to enable cloud suggestions.",
-    "BASE_URL is the API root. Prompt Tab adds /chat/completions.",
-    "MODEL is for project briefs. COMPLETION_MODEL is for draft continuations.",
-    "各字段均可省略。可在「设置 → AI 服务」添加密钥以启用云端建议。",
-    "BASE_URL 填 API 根地址，Prompt Tab 会追加 /chat/completions。",
-    "MODEL 用于项目简报，COMPLETION_MODEL 用于草稿续写。"
+    "Set the API key in Settings → AI Service. The app stores it in macOS Keychain.",
+    "BASE_URL is the API root. Prompt Tab adds /chat/completions. MODEL generates the four-part conversation card.",
+    "请在「设置 → AI 服务」填写密钥，应用会将它保存在 macOS 钥匙串。",
+    "BASE_URL 填 API 根地址，应用会追加 /chat/completions。MODEL 用于生成四段对话卡片。"
   ],
   "BASE_URL": "https://api.openai.com/v1",
-  "MODEL": "gpt-4o-mini",
-  "COMPLETION_MODEL": "gpt-4o-mini",
-  "desktopBundleIDs": [
-    "com.openai.codex",
-    "com.todesktop.230313mzl4w4u92",
-    "com.exafunction.windsurf",
-    "com.deepseek.dsh"
-  ],
-  "repositories": []
+  "MODEL": "gpt-4o-mini"
 }

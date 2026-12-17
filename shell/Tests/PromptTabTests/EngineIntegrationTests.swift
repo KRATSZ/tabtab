@@ -1,7 +1,9 @@
 import AppKit
 import Darwin
 import Foundation
+#if !SELF_CHECK
 import XCTest
+#endif
 
 @testable import PromptTab
 
@@ -10,7 +12,6 @@ final class EngineIntegrationTests: XCTestCase {
         enum Engine { case live, gated, unresponsive }
 
         let root: URL
-        let repo: URL
         let support: URL
         let entry: URL
         let mock: Process
@@ -19,26 +20,18 @@ final class EngineIntegrationTests: XCTestCase {
 
         init(engineKind: Engine = .live) async throws {
             guard let bun = ProcessInfo.processInfo.environment["PROMPT_TAB_TEST_BUN"] else {
-                throw XCTSkip("Use make test to provide the Bun executable for process integration tests")
+                throw POSIXError(.ENOENT)
             }
             let engine = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
                 .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("engine")
             let root = URL(fileURLWithPath: try XCTUnwrap(mkdtempPath()), isDirectory: true)
-            let repo = root.appendingPathComponent("repo", isDirectory: true)
             let support = root.appendingPathComponent("Library/Application Support/PromptTab", isDirectory: true)
             let engineEntry = engine.appendingPathComponent("src/index.ts")
             let entry = engineKind == .live ? engineEntry : root.appendingPathComponent("fixture-engine.ts")
             let readiness = root.appendingPathComponent("mock-url")
             let mock = Process()
             do {
-                let templates = support.appendingPathComponent("templates", isDirectory: true)
-                try FileManager.default.createDirectory(at: templates, withIntermediateDirectories: true)
-                try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
-                for name in ["Alpha", "Beta"] {
-                    try "Fixture draft \(name)".write(
-                        to: templates.appendingPathComponent(name + ".md"),
-                        atomically: true, encoding: .utf8)
-                }
+                try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
                 func literal(_ url: URL) throws -> String {
                     String(decoding: try JSONEncoder().encode(url.path), as: UTF8.self)
                 }
@@ -83,10 +76,9 @@ final class EngineIntegrationTests: XCTestCase {
                 environment["HOME"] = root.path
                 environment["BASE_URL"] = baseURL
                 environment["API_KEY"] = "fixture-swift-key"
-                environment["MODEL"] = "fixture-brief"
-                environment["COMPLETION_MODEL"] = "fixture-continuation"
+                environment["MODEL"] = "fixture-card"
+                environment["PROMPT_TAB_HOME"] = root.path
                 self.root = root
-                self.repo = repo
                 self.support = support
                 self.entry = entry
                 self.mock = mock
@@ -125,34 +117,14 @@ final class EngineIntegrationTests: XCTestCase {
             }
         }
 
-        func rpc<T: Decodable>(_ method: String, repo: String? = nil, as type: T.Type) async throws -> T {
+        func health() async throws -> HealthResult {
             try await withCheckedThrowingContinuation { reply in
-                client.request(method, repo: repo, as: type) { reply.resume(with: $0) }
+                client.health { reply.resume(with: $0) }
             }
         }
 
         func start() async throws {
-            _ = try await waitFor { (try? await self.rpc("health", as: HealthResult.self))?.ok == true ? true : nil }
-        }
-
-        func search() async -> [LibraryPrompt] {
-            await withCheckedContinuation { continuation in
-                _ = client.search(LibraryQuery("/", startsAtBoundary: true)!, repo: repo.path) {
-                    continuation.resume(returning: $0)
-                }
-            }
-        }
-
-        struct Observations: Decodable {
-            let count: Int
-            let cancellations: Int
-        }
-
-        func observations() async throws -> Observations {
-            let url = try XCTUnwrap(
-                URL(string: baseURL)?.deletingLastPathComponent().appendingPathComponent("observations"))
-            let (data, _) = try await URLSession.shared.data(from: url)
-            return try JSONDecoder().decode(Observations.self, from: data)
+            _ = try await waitFor { (try? await self.health())?.ok == true ? true : nil }
         }
     }
 
@@ -179,16 +151,12 @@ final class EngineIntegrationTests: XCTestCase {
     func testSettingsConnectionWithLocalHTTPMock() async throws {
         let fixture = try await Fixture()
         defer { fixture.cleanUp() }
-        var fields = ServiceFields(base: fixture.baseURL, brief: "test-brief", continuation: "test-continuation")
+        var fields = ServiceFields(base: fixture.baseURL, model: "test-card")
         let empty = await ServiceConnection.test(fields, key: "")
         XCTAssertEqual(empty, .failed("Enter an API key to test the connection.", nil))
-        let before = try await fixture.observations()
-        XCTAssertEqual(before.count, 0)
         let success = await ServiceConnection.test(fields, key: "test-connection")
-        guard case .success(let duration) = success else { return XCTFail("Expected both models to connect") }
+        guard case .success(let duration) = success else { return XCTFail("Expected the card model to connect") }
         XCTAssertGreaterThanOrEqual(duration, 0)
-        let after = try await fixture.observations()
-        XCTAssertEqual(after.count, 2)
 
         let denied = await ServiceConnection.test(fields, key: "test-denied")
         guard case .failed(let message, .some) = denied else { return XCTFail("Expected a timed key error") }
@@ -196,9 +164,9 @@ final class EngineIntegrationTests: XCTestCase {
         let quota = await ServiceConnection.test(fields, key: "test-quota")
         XCTAssertEqual(quota.message, "The AI service is limiting requests. Check your quota or try again shortly.")
 
-        fields.continuation = "missing-model"
+        fields.model = "missing-model"
         let wrongModel = await ServiceConnection.test(fields, key: "test-connection")
-        XCTAssertEqual(wrongModel.message, "The service rejected the continuation model. Check that it supports streaming.")
+        XCTAssertEqual(wrongModel.message, "The service rejected the card model. Check that it supports JSON output.")
         fields.base += "/chat/completions"
         let invalid = await ServiceConnection.test(fields, key: "test-connection")
         XCTAssertEqual(invalid, .failed(SettingsFailure.invalidAddress.message, nil))
@@ -208,10 +176,10 @@ final class EngineIntegrationTests: XCTestCase {
         let fixture = try await Fixture(engineKind: .gated)
         defer { fixture.cleanUp() }
         do {
-            _ = try await fixture.rpc("health", as: HealthResult.self)
+            _ = try await fixture.health()
             XCTFail("Health succeeded before the test engine was allowed to start")
         } catch {
-            XCTAssertEqual(error.localizedDescription, "Engine starting…")
+            XCTAssertEqual(error as? RPCProblem, .starting)
         }
         try Data().write(to: fixture.root.appendingPathComponent("engine-gate"))
         try await fixture.start()
@@ -229,7 +197,7 @@ final class EngineIntegrationTests: XCTestCase {
         XCTAssertTrue(fixture.enginePIDs().isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.support.appendingPathComponent("engine.sock").path))
         do {
-            _ = try await fixture.rpc("health", as: HealthResult.self)
+            _ = try await fixture.health()
             XCTFail("RPC restarted the engine after shutdown")
         } catch {
             XCTAssertEqual(error as? RPCProblem, .unavailable)
@@ -244,8 +212,7 @@ final class EngineIntegrationTests: XCTestCase {
         try await fixture.start()
         let pid = try XCTUnwrap(fixture.enginePIDs().first)
         let app = NSApplication.shared
-        let mainResponded = expectation(description: "main queue stays responsive")
-        let terminated = expectation(description: "termination reply")
+        var mainResponded = false
         var start = ContinuousClock.now
         var replied = false
         let controller = AppController(config: ShellConfig(), engine: fixture.client, text: AppText(language: "en")) { controller in
@@ -255,13 +222,12 @@ final class EngineIntegrationTests: XCTestCase {
                 XCTAssertLessThan(elapsed, .seconds(2))
                 print("Menu Quit through app shutdown = \(elapsed)")
                 replied = true
-                terminated.fulfill()
             })
             XCTAssertFalse(controller.beginTermination { XCTFail("Duplicate termination reply") })
             DispatchQueue.main.async {
                 XCTAssertFalse(replied)
                 XCTAssertLessThan(start.duration(to: .now), .milliseconds(400))
-                mainResponded.fulfill()
+                mainResponded = true
             }
         }
         let menu = NSMenu()
@@ -269,63 +235,26 @@ final class EngineIntegrationTests: XCTestCase {
         let quit = try XCTUnwrap(menu.item(withTitle: "Quit Prompt Tab"))
 
         try Data().write(to: fixture.root.appendingPathComponent("stall"))
-        let rpcCancelled = expectation(description: "socket exchange cancelled")
-        fixture.client.request("health", as: HealthResult.self) { result in
+        var rpcCancelled = false
+        fixture.client.health { result in
             switch result {
             case .failure(let error): XCTAssertEqual(error as? RPCProblem, .unavailable)
             case .success: XCTFail("The stalled exchange returned a response")
             }
-            rpcCancelled.fulfill()
+            rpcCancelled = true
         }
         _ = try await waitFor {
             FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("stalled").path) ? true : nil
         }
 
         XCTAssertTrue(app.sendAction(try XCTUnwrap(quit.action), to: quit.target, from: quit))
-        await fulfillment(of: [mainResponded, rpcCancelled, terminated], timeout: 2)
+        _ = try await waitFor { mainResponded && rpcCancelled && replied ? true : nil }
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.root.appendingPathComponent("term").path))
         XCTAssertEqual(kill(pid, 0), -1)
         XCTAssertEqual(errno, ESRCH)
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.support.appendingPathComponent("engine.sock").path))
         try await Task.sleep(nanoseconds: 600_000_000)
         XCTAssertTrue(fixture.enginePIDs().isEmpty)
-    }
-
-    func testHealthContextContinuationLibraryFeedbackAndCachedLatency() async throws {
-        let fixture = try await Fixture()
-        defer { fixture.cleanUp() }
-        try await fixture.start()
-        let pending = try await fixture.rpc("context.get", repo: fixture.repo.path, as: ContextResult.self)
-        XCTAssertEqual(pending.state, "pending")
-        let brief = try await waitFor {
-            try await fixture.rpc("context.get", repo: fixture.repo.path, as: ContextResult.self).brief
-        }
-        XCTAssertEqual(brief.statusLine, "Mock brief ready")
-        let suffix: String = await withCheckedContinuation { continuation in
-            _ = fixture.client.suggest(prefix: "Run checks", repo: fixture.repo.path) {
-                continuation.resume(returning: $0)
-            }
-        }
-        XCTAssertEqual(suffix, " then verify ✅")
-        let entries = await fixture.search()
-        XCTAssertEqual(entries.map(\.name), ["Alpha", "Beta"])
-        let beta = try XCTUnwrap(entries.last)
-        fixture.client.record(beta, event: .adopted, repo: fixture.repo.path, text: beta.text)
-        _ = try await fixture.rpc("health", as: HealthResult.self)
-        let ranked = await fixture.search()
-        XCTAssertEqual(ranked.map(\.name), ["Beta", "Alpha"])
-
-        let clock = ContinuousClock()
-        var measurements: [Duration] = []
-        for _ in 0..<200 {
-            let start = clock.now
-            let result = try await fixture.rpc("context.get", repo: fixture.repo.path, as: ContextResult.self)
-            measurements.append(start.duration(to: clock.now))
-            XCTAssertEqual(result.brief, brief)
-        }
-        let p95 = measurements.sorted()[189]
-        print("Cached context.get over Swift UDS p95 = \(p95)")
-        XCTAssertLessThan(p95, .milliseconds(5))
     }
 
     func testEngineAutomaticallyRestartsAfterSIGKILLWithoutAnRPCRequest() async throws {
@@ -357,7 +286,7 @@ final class EngineIntegrationTests: XCTestCase {
 
     func testIncompleteSwiftResponseHasATotalDeadline() async throws {
         guard let bun = ProcessInfo.processInfo.environment["PROMPT_TAB_TEST_BUN"] else {
-            throw XCTSkip("Use make test to provide Bun")
+            throw POSIXError(.ENOENT)
         }
         let root = URL(fileURLWithPath: try XCTUnwrap(mkdtempPath()), isDirectory: true)
         let socket = root.appendingPathComponent("drip.sock").path
@@ -399,21 +328,6 @@ final class EngineIntegrationTests: XCTestCase {
         XCTAssertLessThan(start.duration(to: .now), .milliseconds(1_600))
     }
 
-    func testCancellingSwiftSocketAbortsARealProviderStream() async throws {
-        let fixture = try await Fixture()
-        defer { fixture.cleanUp() }
-        try await fixture.start()
-        let response = expectation(description: "cancelled continuation")
-        let cancel = fixture.client.suggest(prefix: "fixture-slow", repo: fixture.repo.path) { suffix in
-            XCTAssertEqual(suffix, "")
-            response.fulfill()
-        }
-        defer { cancel() }
-        _ = try await waitFor { try await fixture.observations().count == 1 ? true : nil }
-        cancel()
-        await fulfillment(of: [response], timeout: 1)
-        _ = try await waitFor { try await fixture.observations().cancellations == 1 ? true : nil }
-    }
 }
 
 private func waitFor<T>(_ condition: () async throws -> T?) async throws -> T {

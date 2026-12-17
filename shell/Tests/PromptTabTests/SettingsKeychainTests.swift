@@ -1,5 +1,7 @@
 import Foundation
+#if !SELF_CHECK
 import XCTest
+#endif
 
 @testable import PromptTab
 
@@ -109,7 +111,7 @@ final class SettingsKeychainTests: XCTestCase {
             waitUntil { model.keyReadStatus == .failed }
             let status = try XCTUnwrap(model.keyReadStatus)
             XCTAssertEqual(AppText(language: "zh-Hans")(status.messageKey),
-                "没能读到 AI 服务密钥，先用离线建议。可在设置里重新填写。")
+                "无法读取 AI 服务密钥，请在设置里重新填写。")
             XCTAssertEqual(model.issue, SettingsFailure.keychain.message)
             XCTAssertEqual(model.engineEnvironment["API_KEY"], "")
             XCTAssertEqual(restarts, 0)

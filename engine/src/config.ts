@@ -2,10 +2,9 @@ export interface CloudConfig {
   BASE_URL?: string;
   API_KEY?: string;
   MODEL?: string;
-  COMPLETION_MODEL?: string;
 }
 
-const cloudKeys = ["BASE_URL", "API_KEY", "MODEL", "COMPLETION_MODEL"] as const;
+const cloudKeys = ["BASE_URL", "API_KEY", "MODEL"] as const;
 
 export function chatCompletionsURL(base = "https://api.openai.com/v1"): URL | undefined {
   if (!/^https?:\/\//i.test(base)) return;
@@ -29,9 +28,8 @@ export function cloudConfig(file: unknown, environment: NodeJS.ProcessEnv) {
   }
   if (!chatCompletionsURL(cloud.BASE_URL)) configurationIssue ??= "base_url";
   if (configurationIssue) cloud.BASE_URL = "";
-  return { cloud, configurationIssue, cloudEnabled: Boolean(cloud.API_KEY && !configurationIssue) };
+  return { cloud, configurationIssue, cloudEnabled: Boolean(cloud.API_KEY && cloud.MODEL && !configurationIssue) };
 }
-
 
 export function modelRequest(endpoint: URL, key: string, body: object, signal: AbortSignal): RequestInit {
   return {

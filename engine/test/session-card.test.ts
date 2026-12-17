@@ -1,15 +1,15 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { zstdCompressSync } from "node:zlib";
-import { relativeTime, renderHTML, renderTerminal } from "../src/card-cli";
 import { SecretScrubber } from "../src/scrubber";
 import {
-  HAN_LIMIT, PROMPT_VERSION, countHan, findRecentSessions, buildCardMessages, buildTranscript, cachePath, capHan, cleanInjectedText,
-  countUserMessages, filterMessages, generateCard, parseCardJSON, readSessionMessages,
-  selectWindow, sessionIdOf, sessionKind, type CardMessage,
+  HAN_LIMIT, PROMPT_VERSION, countHan, buildCardMessages, buildTranscript, cachePath, capHan, cleanInjectedText,
+  countUserMessages, filterMessages, generateCard, parseCardJSON, readCodexTranscript, readDshTranscript,
+  selectWindow, sessionIdOf, type CardMessage,
 } from "../src/session-card";
 import type { CloudAccess } from "../src/session-card";
+import { noteContentHash } from "../src/session-notes";
 
 let scratch: string | undefined;
 afterEach(async () => {
@@ -163,8 +163,8 @@ test("no secret reaches the model: the transcript is scrubbed before it is sent"
   expect(transcript).not.toContain("sk-abcdefghijklmnopqrstuvwxyz0123456789");
   const body = buildCardMessages(transcript);
   expect(body.some(message => message.content.includes("sk-abcdefghijklmnopqrstuvwxyz0123456789"))).toBe(false);
-  expect(body[0].content).toContain("主线不明");
-  expect(body[0].content).toContain("未卡住");
+  expect(body[0].content).toContain("用户的本对话笔记");
+  expect(body[0].content).toContain("不要代写发给 AI 的命令");
 });
 
 test("a malformed model reply degrades to an explicit 不确定 card instead of throwing", () => {
@@ -179,16 +179,17 @@ test("a malformed model reply degrades to an explicit 不确定 card instead of 
 
 test("a valid reply is accepted even when wrapped in a code fence", () => {
   const parsed = parseCardJSON(
-    "```json\n{\"title\":\"真机取液·换执行者\",\"why\":\"做 Flexagent 真机协议，服务具身智能系统工程主线\",\"progress\":\"协议已对齐，卡在真机授权\"}\n```");
+    "```json\n{\"title\":\"真机取液·换执行者\",\"why\":\"做 Flexagent 真机协议，服务具身智能系统工程主线\",\"progress\":\"协议已对齐，卡在真机授权\",\"remind\":\"先确认是否已获授权。\"}\n```");
   expect(parsed.degraded).toBeUndefined();
   expect(parsed.title).toBe("真机取液·换执行者");
   expect(parsed.why).toBe("做 Flexagent 真机协议，服务具身智能系统工程主线");
   expect(parsed.progress).toBe("协议已对齐，卡在真机授权");
+  expect(parsed.remind).toBe("先确认是否已获授权。");
 });
 
-test("each line is capped at 50 Chinese characters", () => {
+test("each line is capped at 85 Chinese characters", () => {
   const long = "把三维数字孪生和真实相机对齐".repeat(10);
-  expect(HAN_LIMIT).toBe(50);
+  expect(HAN_LIMIT).toBe(85);
   expect(capHan(long)).toContain("…");
   const han = (capHan(long).match(/\p{Script=Han}/gu) ?? []).length;
   expect(han).toBeLessThanOrEqual(HAN_LIMIT);
@@ -249,12 +250,10 @@ test("reads Codex and Harness rows into user/assistant body text only", async ()
   const dshPath = join(dshDir, "session.v4.jsonl.zstd");
   await writeFile(dshPath, zstdCompressSync(Buffer.from(dshSession())));
 
-  expect(sessionKind(codexPath)).toBe("codex");
-  expect(sessionKind(dshPath)).toBe("dsh");
   expect(sessionIdOf(codexPath)).toBe("01a22bb7-67cb-78e1-983c-1f260aa9816d");
   expect(sessionIdOf(dshPath)).toBe("session-9248901b-de94-4f0d-862f-a655d24b9c6e");
 
-  const codex = filterMessages(await readSessionMessages(codexPath));
+  const codex = filterMessages((await readCodexTranscript(codexPath))!.messages);
   expect(codex.map(message => message.text)).toEqual([
     "帮我把 Blender 数字孪生和真机摄像头对齐。",
     "我先看相机标定，再动三维场景。",
@@ -262,7 +261,7 @@ test("reads Codex and Harness rows into user/assistant body text only", async ()
     "单相机位已跑通，等第二个位。",
   ]);
 
-  const dsh = filterMessages(await readSessionMessages(dshPath));
+  const dsh = filterMessages((await readDshTranscript(dshPath))!.messages);
   expect(dsh.map(message => message.text)).toEqual([
     "把 virtual-lab 的 Blender 导出接到 Autoresearch 论文图里。",
     "导出脚本已定位，先修坐标系。",
@@ -283,21 +282,32 @@ test("a subagent Harness transcript is not treated as a real session", async () 
     { type: "user/message", seq: 1, data: { role: "user", content: [{ type: "text", text: "子代理任务" }] } },
   ];
   await writeFile(dshPath, zstdCompressSync(Buffer.from(rows.map(row => JSON.stringify(row)).join("\n"))));
-  expect(await readSessionMessages(dshPath)).toEqual([]);
+  expect(await readDshTranscript(dshPath)).toBeUndefined();
 });
 
 /* ------------------------------------------------------------------ */
 /* Cache                                                               */
 /* ------------------------------------------------------------------ */
 
+async function generateFixture(path: string, options: {
+  home: string; access: CloudAccess; fetcher: typeof fetch; note?: string;
+}) {
+  const log = await readCodexTranscript(path);
+  if (!log) throw new Error("Invalid fixture");
+  return generateCard({
+    status: "matched", home: options.home, path, sessionId: sessionIdOf(path),
+    mtimeMs: log.mtimeMs, messages: filterMessages(log.messages),
+  }, { note: "", signal: new AbortController().signal, ...options });
+}
+
 function fakeAccess(): CloudAccess {
   const endpoint = new URL("https://api.deepseek.com/chat/completions");
-  return { cloud: { BASE_URL: "https://api.deepseek.com", MODEL: "deepseek-flash" }, endpoint,
+  return { endpoint,
     key: "sk-test-configured-key-000000", model: "deepseek-flash" };
 }
 
 function fakeFetcher(calls: { count: number; lastBody?: unknown; lastAuth?: string }) {
-  return (async (input: string | URL | Request, init?: RequestInit) => {
+  return (async (_input: string | URL | Request, init?: RequestInit) => {
     calls.count++;
     calls.lastBody = JSON.parse(String(init?.body ?? "{}"));
     calls.lastAuth = (init?.headers as Record<string, string>)?.Authorization;
@@ -306,8 +316,8 @@ function fakeFetcher(calls: { count: number; lastBody?: unknown; lastAuth?: stri
         title: "相机画面对齐",
         why: "把 Blender 数字孪生和真机摄像头对齐，服务具身智能系统工程主线。",
         progress: "单相机位已跑通，卡在第二个机位。",
+        remind: "先核对第二个机位的位置。",
       }) } }],
-      usage: { prompt_tokens: 512, completion_tokens: 48, total_tokens: 560 },
     }), { status: 200, headers: { "content-type": "application/json" } });
   }) as unknown as typeof fetch;
 }
@@ -323,22 +333,19 @@ test("the second call for an unchanged session is served from the cache without 
   const calls = { count: 0 } as { count: number; lastBody?: unknown; lastAuth?: string };
   const fetcher = fakeFetcher(calls);
   const access = fakeAccess();
-  const options = { home, access, fetcher, scrubber: new SecretScrubber(access.key) };
+  const options = { home, access, fetcher };
 
-  const first = await generateCard(sessionPath, options);
-  expect(first.cached).toBe(false);
-  expect(first.card.why).toContain("具身智能系统工程");
-  expect(first.card.progress).toContain("卡在第二个机位");
-  expect(first.usage?.promptTokens).toBe(512);
+  const first = await generateFixture(sessionPath, options);
+  expect(first.why).toContain("具身智能系统工程");
+  expect(first.progress).toContain("卡在第二个机位");
   expect(calls.count).toBe(1);
   expect(calls.lastAuth).toBe("Bearer sk-test-configured-key-000000");
   expect((calls.lastBody as { model: string }).model).toBe("deepseek-flash");
   expect((calls.lastBody as { response_format: unknown }).response_format).toEqual({ type: "json_object" });
 
-  const second = await generateCard(sessionPath, options);
-  expect(second.cached).toBe(true);
-  expect(second.card.why).toBe(first.card.why);
-  expect(second.card.progress).toBe(first.card.progress);
+  const second = await generateFixture(sessionPath, options);
+  expect(second.why).toBe(first.why);
+  expect(second.progress).toBe(first.progress);
   expect(calls.count).toBe(1);
 
   const cachedFile = JSON.parse(await Bun.file(cachePath(home, sessionIdOf(sessionPath))).text());
@@ -350,7 +357,7 @@ test("the second call for an unchanged session is served from the cache without 
   const info = await stat(sessionPath);
   expect(cachedFile.mtimeMs).toBe(info.mtimeMs);
   expect(Object.keys(cachedFile).sort()).toEqual(
-    ["generatedAt", "model", "mtimeMs", "progress", "promptVersion", "session", "title", "why"]);
+    ["generatedAt", "model", "mtimeMs", "noteHash", "progress", "promptVersion", "remind", "session", "title", "why"]);
 });
 
 test("a changed source file invalidates the cache", async () => {
@@ -363,14 +370,13 @@ test("a changed source file invalidates the cache", async () => {
 
   const calls = { count: 0 } as { count: number; lastBody?: unknown; lastAuth?: string };
   const access = fakeAccess();
-  const options = { home, access, fetcher: fakeFetcher(calls), scrubber: new SecretScrubber(access.key) };
-  await generateCard(sessionPath, options);
+  const options = { home, access, fetcher: fakeFetcher(calls) };
+  await generateFixture(sessionPath, options);
   expect(calls.count).toBe(1);
 
   // Append a new turn: the source mtime moves, so the cached card must not be reused.
   await writeFile(sessionPath, codexRollout() + "\n" + codexLine("user", [{ type: "input_text", text: "再加一个机位。" }]));
-  const after = await generateCard(sessionPath, options);
-  expect(after.cached).toBe(false);
+  await generateFixture(sessionPath, options);
   expect(calls.count).toBe(2);
 });
 
@@ -389,18 +395,16 @@ test("a degraded reply is reported but never cached, so a later run can retry", 
       { status: 200, headers: { "content-type": "application/json" } });
   }) as unknown as typeof fetch;
   const access = fakeAccess();
-  const options = { home, access, fetcher: brokenFetcher, scrubber: new SecretScrubber(access.key) };
+  const options = { home, access, fetcher: brokenFetcher };
 
-  const first = await generateCard(sessionPath, options);
-  expect(first.cached).toBe(false);
-  expect(first.card.degraded).toBe(true);
-  expect(first.card.title).toBe("未能生成");
+  const first = await generateFixture(sessionPath, options);
+  expect(first.degraded).toBe(true);
+  expect(first.title).toBe("未能生成");
   expect(await Bun.file(cachePath(home, sessionIdOf(sessionPath))).exists()).toBe(false);
-  expect(first.card.why.startsWith("不确定：")).toBe(true);
-  expect(first.card.progress.startsWith("不确定：")).toBe(true);
+  expect(first.why.startsWith("不确定：")).toBe(true);
+  expect(first.progress.startsWith("不确定：")).toBe(true);
 
-  const second = await generateCard(sessionPath, options);
-  expect(second.cached).toBe(false);
+  await generateFixture(sessionPath, options);
   expect(count).toBe(2);
 });
 
@@ -414,8 +418,8 @@ test("a model error surfaces as a thrown error carrying the HTTP status", async 
 
   const failing = (async () => new Response("rate limited", { status: 429 })) as unknown as typeof fetch;
   const access = fakeAccess();
-  await expect(generateCard(sessionPath, {
-    home, access, fetcher: failing, scrubber: new SecretScrubber(access.key),
+  await expect(generateFixture(sessionPath, {
+    home, access, fetcher: failing,
   })).rejects.toThrow("HTTP 429");
 });
 
@@ -435,40 +439,24 @@ test("the last three user requests survive long replies, including in short conv
   }
 });
 
-test("a Chinese title is required and capped independently of the two lines", () => {
-  const body = { why: "找出取液不准的原因。", progress: "已换模型。".repeat(20) };
+test("a Chinese title is required and capped independently of the three lines", () => {
+  const body = { why: "找出取液不准的原因。", progress: "已换模型。".repeat(30), remind: "先试用一次。" };
   for (const title of [undefined, null, 42, "", "  ", "abc"]) {
     expect(parseCardJSON(JSON.stringify({ ...body, title })).title).toBe("未能生成");
   }
   const parsed = parseCardJSON(JSON.stringify({ ...body, title: "真机取液·换执行者".repeat(4) }));
-  expect(countHan(parsed.title)).toBe(12);
-  expect(parsed.progress).toBe("已换模型。".repeat(12));
-  expect(countHan(parsed.progress)).toBeLessThanOrEqual(50);
+  expect(countHan(parsed.title)).toBe(14);
+  expect(parsed.progress).toBe("已换模型。".repeat(21));
+  expect(countHan(parsed.progress)).toBeLessThanOrEqual(85);
 });
 
 const rootId = "01a22bb7-67cb-78e1-983c-1f260aa9816d";
 const childId = "12345678-1234-4321-abcd-123456789012";
 const rollout = `rollout-2026-12-01T10-00-00-${rootId}_${childId}.jsonl`;
 
-test("rollouts share the first UUID across timestamps, and the newest file wins before taking the limit", async () => {
-  scratch = await mkdtemp(join(import.meta.dir, ".session-card-"));
-  const sessions = join(scratch, ".codex/sessions");
-  await mkdir(sessions, { recursive: true });
-  const paths = [
-    join(sessions, `rollout-2026-12-01T07-00-00-${childId}.jsonl`),
-    join(sessions, `rollout-2026-12-01T08-00-00-${rootId}.jsonl`),
-    join(sessions, `rollout-2026-12-01T09-00-00-${rootId}_${rootId}.jsonl.zst`),
-    join(sessions, rollout),
-  ];
-  for (const [index, path] of paths.entries()) {
-    const body = codexRollout() + "\n" + codexLine("user", [{ type: "input_text", text: `分支${index}` }]);
-    await writeFile(path, path.endsWith(".zst") ? zstdCompressSync(Buffer.from(body)) : body);
-    await utimes(path, 100 + index, 100 + index);
-  }
-  const selected = await findRecentSessions({ home: scratch, limit: 2 });
-  expect(selected.map(s => s.entry.path)).toEqual([paths[3], paths[0]]);
-  expect(selected[0].messages.at(-1)?.text).toBe("分支3");
-  expect(sessionIdOf(paths[2])).toBe(sessionIdOf(paths[3]));
+test("Codex rollout identity is the first UUID, including for compressed branches", () => {
+  expect(sessionIdOf(rollout)).toBe(rootId);
+  expect(sessionIdOf(rollout + ".zst")).toBe(rootId);
 });
 
 test("Codex subagent copies of the user's conversation are skipped", async () => {
@@ -476,7 +464,7 @@ test("Codex subagent copies of the user's conversation are skipped", async () =>
   const path = join(scratch, rollout);
   const header = { type: "session_meta", payload: { source: { subagent: { thread_spawn: {} } } } };
   await writeFile(path, [JSON.stringify(header), ...codexRollout().split("\n").slice(1)].join("\n"));
-  expect(await readSessionMessages(path)).toEqual([]);
+  expect(await readCodexTranscript(path)).toBeUndefined();
 });
 
 test("missing and obsolete prompt versions force regeneration with unchanged session and mtime", async () => {
@@ -485,63 +473,84 @@ test("missing and obsolete prompt versions force regeneration with unchanged ses
   await writeFile(path, codexRollout());
   const calls = { count: 0 };
   const options = { home: scratch, access: fakeAccess(), fetcher: fakeFetcher(calls) };
-  const { card } = await generateCard(path, options);
+  const card = await generateFixture(path, options);
   const cache = cachePath(scratch, sessionIdOf(path));
   for (const promptVersion of [undefined, "old"]) {
     await writeFile(cache, JSON.stringify({ ...card, promptVersion }));
-    expect((await generateCard(path, options)).cached).toBe(false);
-    expect((await generateCard(path, options)).cached).toBe(true);
+    await generateFixture(path, options);
+    await generateFixture(path, options);
   }
   expect(calls.count).toBe(3);
 });
 
-const now = Date.UTC(2026, 11, 1, 10);
 const example = {
-  title: "真机取液·换执行者", why: "查明取液量为什么不准。", progress: "你决定换模型。",
-  mtimeMs: now - 3 * 3600_000, session: `/Users/demo/${rollout}`,
+  title: "真机取液·换执行者", why: "查明取液量为什么不准。", progress: "你决定换模型。", remind: "先试用一次。",
 };
-
-test("terminal and page expose neither source metadata nor filenames, UUIDs or paths echoed by a model", () => {
-  expect(renderTerminal(example, now)).toBe("真机取液·换执行者　3 小时前\n为什么做　查明取液量为什么不准。\n做到哪了　你决定换模型。");
-  const echoed = {
-    ...example, title: `讨论${rollout}`, why: `查阅 ${example.session} 和 session.v4.jsonl.zstd。`,
-    progress: `已找到 ${rootId} 和 ~/private/note.md。`,
-  };
-  for (const card of [example, echoed, { ...echoed, degraded: true as const }]) {
-    for (const output of [renderTerminal(card, now), renderHTML([card], now)]) {
-      for (const forbidden of ["rollout-", rootId, childId, ".jsonl", "/Users/", "~/private", "note.md"]) {
-        expect(output).not.toContain(forbidden);
-      }
-    }
-  }
-  expect(relativeTime(now + 100, now)).toBe("刚刚");
-  expect(relativeTime(now - 60_000, now)).toBe("1 分钟前");
-  expect(relativeTime(now - 86400_000, now)).toBe("1 天前");
-});
 
 test("overlong progress ends at a clause boundary instead of cutting a word in half", () => {
   const thought = "你决定换模型，助手已改好设置并核对完成，正在等你试用";
-  const progress = thought + "，" + "更多细节".repeat(10);
+  const progress = thought + "，" + "更多细节".repeat(20);
   const parsed = parseCardJSON(JSON.stringify({ ...example, progress }));
   expect(parsed.progress).toBe(thought + "。");
-  expect(renderTerminal({ ...example, progress: thought + "，更多细…" }, now)).toEndWith(thought + "。");
 });
 
 test("numeric progress is preserved when filtering paths", () => {
   const card = { ...example, progress: "已完成22/40节，记录见 /tmp/course.jsonl。" };
-  for (const output of [renderTerminal(card, now), renderHTML([card], now)]) {
-    expect(output).toContain("已完成22/40节");
-    expect(output).not.toContain("/tmp/");
-  }
+  const output = parseCardJSON(JSON.stringify(card)).progress;
+  expect(output).toContain("已完成22/40节");
+  expect(output).not.toContain("/tmp/");
 });
 
-test("HTML escapes every field and puts the most recently edited session first", () => {
-  const latest = { title: "新对话 <&>", why: '看看 "引号" 和单引号\'。', progress: "<script>alert(1)</script>", mtimeMs: now };
-  const html = renderHTML([example, latest], now);
-  expect(html).toContain("新对话 &lt;&amp;&gt;");
-  expect(html).toContain("&quot;引号&quot; 和单引号&#x27;");
-  expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
-  expect(html).not.toContain("<script>");
-  expect(html.indexOf("新对话")).toBeLessThan(html.indexOf(example.title));
-  expect(html).toContain("3 小时前");
+test("every field is required, scrubbed and complete, including reminders", () => {
+  expect(PROMPT_VERSION).toStartWith("card-v4-");
+  for (const field of ["title", "why", "progress", "remind"]) {
+    for (const invalid of [undefined, null, 42, "  ", "\u0000\n"]) {
+      const result = parseCardJSON(JSON.stringify({ ...example, [field]: invalid }));
+      expect(result.degraded).toBe(true);
+      expect(result.remind.length).toBeGreaterThan(0);
+    }
+  }
+  const remind = "先核对 /tmp/file.md、合同.pdf 和 " + rootId + "，再决定是否提交。";
+  const parsed = parseCardJSON(JSON.stringify({ ...example, remind }));
+  expect(parsed.degraded).toBeUndefined();
+  for (const secret of ["/tmp/", "file.md", "合同.pdf", rootId]) expect(parsed.remind).not.toContain(secret);
+  const sentence = "先确认是否要换方案。";
+  const clipped = parseCardJSON(JSON.stringify({ ...example, remind: sentence + "多".repeat(86) }));
+  expect(clipped.remind).toBe(sentence);
+  expect(parseCardJSON(JSON.stringify({ ...example, remind: "多".repeat(86) })).degraded).toBe(true);
+  const full = "你".repeat(85) + "。";
+  expect(parseCardJSON(JSON.stringify({ ...example, why: full })).why).toBe(full);
+});
+
+test("the full local note keys the cache, but only a bounded scrubbed excerpt is sent", async () => {
+  scratch = await mkdtemp(join(import.meta.dir, ".session-card-"));
+  const path = join(scratch, rollout);
+  await writeFile(path, codexRollout());
+  const calls = { count: 0, lastBody: undefined as unknown };
+  const access = fakeAccess();
+  const options = { home: scratch, access, fetcher: fakeFetcher(calls) };
+  const note = "先确定拍摄角度。\n" + access.key + "\nPASSWORD=private-value\n" + "甲".repeat(1200)
+    + "不会送到云端" + "乙".repeat(1200) + "最后核对时间。";
+  const first = await generateFixture(path, { ...options, note });
+  expect(first.noteHash).toBe(noteContentHash(note));
+  const input = (calls.lastBody as { messages: { content: string }[] }).messages[1].content;
+  const excerpt = input.split("【用户的本对话笔记】\n")[1];
+  expect(excerpt.length).toBeLessThanOrEqual(2000);
+  expect(excerpt).toContain("先确定拍摄角度");
+  expect(excerpt).toContain("最后核对时间");
+  for (const hidden of ["不会送到云端", access.key, "private-value"]) expect(input).not.toContain(hidden);
+  expect(await Bun.file(cachePath(scratch, rootId)).text()).not.toContain("先确定拍摄角度");
+  await generateFixture(path, { ...options, note });
+  const edited = note.replace("不会送到云端", "改动被截去的部分");
+  await generateFixture(path, { ...options, note: edited });
+  await generateFixture(path, { ...options, note: "" });
+  await generateFixture(path, options);
+  expect(calls.count).toBe(3);
+});
+
+test("a model-written message to an AI cannot be served as a personal reminder", () => {
+  for (const remind of ["你可以回复 AI 说：“继续吧。”", "请告诉助手：把剩下的做完。", "发给AI：“先修这个。”"]) {
+    expect(parseCardJSON(JSON.stringify({ ...example, remind })).degraded).toBe(true);
+  }
+  expect(parseCardJSON(JSON.stringify({ ...example, remind: "先核对助手说的金额是否含税。" })).degraded).toBeUndefined();
 });

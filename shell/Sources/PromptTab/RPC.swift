@@ -1,227 +1,25 @@
+import AppKit
 import Darwin
 import Foundation
 
-package struct Brief: Codable, Equatable {
-    package struct Verification: Codable, Equatable {
-        package let type: String
-        package let question: String
-        package let options: [String]
-    }
-
-    let statusLine: String
-    let nextPrompts: [String]
-    let compactBrief: String
-    /// Unix milliseconds from the engine. Nil for older engines, which simply hides the freshness label.
-    let updatedAt: Double?
-    /// Session the brief was computed for, so a late reply can never paint another session's HUD.
-    let sessionKey: String?
-    package let recapNote: String?
-    package let chain: [ChainStep]?
-    package let verificationMode: String?
-    package let verification: Verification?
-
-    package init(
-        statusLine: String, nextPrompts: [String], compactBrief: String,
-        updatedAt: Double? = nil, sessionKey: String? = nil, recapNote: String? = nil, chain: [ChainStep]? = nil,
-        verificationMode: String? = "normal", verification: Verification? = nil
-    ) {
-        self.statusLine = statusLine
-        self.nextPrompts = nextPrompts
-        self.compactBrief = compactBrief
-        self.updatedAt = updatedAt
-        self.sessionKey = sessionKey
-        self.recapNote = Self.normalizedRecap(recapNote)
-        self.chain = ChainStep.usable(chain)
-        self.verificationMode = verificationMode
-        self.verification = verification
-    }
-
-    private enum CodingKeys: String, CodingKey {
-        case statusLine, nextPrompts, compactBrief, updatedAt, sessionKey, recapNote, chain, verificationMode, verification
-    }
-
-    // The decoder uses `.convertFromSnakeCase`; an unexpected freshness value must not
-    // discard an otherwise usable brief, so both numbers and numeric strings are accepted.
-    package init(from decoder: Decoder) throws {
-        let fields = try decoder.container(keyedBy: CodingKeys.self)
-        statusLine = try fields.decode(String.self, forKey: .statusLine)
-        nextPrompts = try fields.decode([String].self, forKey: .nextPrompts)
-        compactBrief = try fields.decode(String.self, forKey: .compactBrief)
-        sessionKey = try fields.decodeIfPresent(String.self, forKey: .sessionKey)
-        recapNote = Self.normalizedRecap(try? fields.decode(String.self, forKey: .recapNote))
-        let elements = try? fields.decode([ChainStep.WireElement].self, forKey: .chain)
-        chain = ChainStep.usable(elements?.compactMap(\.step))
-        let choice = try? fields.decode(Verification.self, forKey: .verification)
-        if (try? fields.decode(String.self, forKey: .verificationMode)) == "unsure",
-            let choice, choice.type == "verification", (2...3).contains(choice.options.count),
-            !choice.question.isEmpty, choice.options.allSatisfy({ !$0.isEmpty }) {
-            verificationMode = "unsure"
-            verification = choice
-        } else {
-            verificationMode = "normal"
-            verification = nil
-        }
-        if let value = try? fields.decodeIfPresent(Double.self, forKey: .updatedAt) {
-            updatedAt = value
-        } else if let text = try? fields.decodeIfPresent(String.self, forKey: .updatedAt) {
-            updatedAt = Double(text)
-        } else {
-            updatedAt = nil
-        }
-    }
-
-    private static func normalizedRecap(_ note: String?) -> String? {
-        guard let note, !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        return note
-    }
-
-    func withChain(_ chain: [ChainStep]) -> Brief {
-        return Brief(statusLine: statusLine, nextPrompts: nextPrompts, compactBrief: compactBrief,
-                     updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain,
-                     verificationMode: verificationMode, verification: verification)
-    }
-
-    func withPrompts(_ prompts: [String]) -> Brief {
-        Brief(statusLine: statusLine, nextPrompts: prompts, compactBrief: compactBrief,
-              updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain,
-              verificationMode: verificationMode, verification: verification)
-    }
-
-    func resolvingVerification() -> Brief {
-        Brief(statusLine: statusLine, nextPrompts: [], compactBrief: compactBrief,
-              updatedAt: updatedAt, sessionKey: sessionKey, recapNote: recapNote, chain: chain)
-    }
-}
-
-package struct ContextResult: Codable {
-    let state: String
-    package let brief: Brief?
-}
-
-protocol EngineCloudStatus {
-    var cloudEnabled: Bool? { get }
-    var configurationIssue: String? { get }
-}
-
-struct WatchResult: Codable, EngineCloudStatus {
-    let watching: Bool
-    let cloudEnabled: Bool?
-    let configurationIssue: String?
-}
-
-struct HealthResult: Codable, EngineCloudStatus {
+struct HealthResult: Decodable {
     let ok: Bool
     let cloudEnabled: Bool?
     let configurationIssue: String?
 }
-struct CompletionResult: Decodable { let suffix: String }
-struct LibraryResult: Decodable { let entries: [LibraryPrompt] }
-private struct FeedbackResult: Decodable { let recorded: Bool }
 
-package struct MainlineResult: Decodable {
-    package enum Source: String, Decodable { case files, history, manual }
-    package let repoPath: String
-    package let steps: [String]
-    package let map: ProjectMap?
-    package let source: Source
-}
-
-package struct MainlineSaveResult: Decodable {
-    package let ok: Bool
-    package let steps: [String]
-}
-
-package struct RPCRequest: Encodable {
-    package struct Params: Encodable {
-        let repoPath: String
-        let prefix: String?
-        let query: String?
-        let trigger: String?
-        let source: String?
-        let id: String?
-        let event: FeedbackEvent?
-        let text: String?
-        let eventId: String?
-        let adoptionId: String?
-        let editedTimes: Int?
-        let verificationAnswer: String?
-        let supportsVerification: Bool?
-        /// Stable fingerprint of the frontmost app plus its current session.
-        let sessionKey: String?
-        /// Human readable session title, when the host app exposes one.
-        let sessionTitle: String?
-        /// Bundle identifier of the frontmost app, such as `com.openai.codex`.
-        let appBundle: String?
-        /// Tail of the focused text region, a fallback for sessions that are not on disk yet.
-        let viewportText: String?
-        /// Text currently in the validated composer.
-        let draftText: String?
-        /// Forces `context.refresh` to recompute instead of returning the cached brief.
-        let force: Bool?
-        let map: ProjectMap?
-        let steps: [String]?
-
-        package init(
-            repoPath: String, prefix: String? = nil, query: String? = nil, trigger: String? = nil,
-            source: String? = nil, id: String? = nil, event: FeedbackEvent? = nil, text: String? = nil,
-            eventId: String? = nil, sessionKey: String? = nil, sessionTitle: String? = nil,
-            appBundle: String? = nil, viewportText: String? = nil, draftText: String? = nil, force: Bool? = nil,
-            steps: [String]? = nil, map: ProjectMap? = nil, adoptionId: String? = nil, editedTimes: Int? = nil,
-            verificationAnswer: String? = nil, supportsVerification: Bool? = nil
-        ) {
-            self.repoPath = repoPath
-            self.prefix = prefix
-            self.query = query
-            self.trigger = trigger
-            self.source = source
-            self.id = id
-            self.event = event
-            self.text = text
-            self.eventId = eventId
-            self.adoptionId = adoptionId
-            self.editedTimes = editedTimes
-            self.verificationAnswer = verificationAnswer
-            self.supportsVerification = supportsVerification
-            self.sessionKey = sessionKey
-            self.sessionTitle = sessionTitle
-            self.appBundle = appBundle
-            self.viewportText = viewportText
-            self.draftText = draftText.map(DesktopDraft.boundedText)
-            self.force = force
-            self.map = map
-            self.steps = steps
-        }
-    }
+struct HealthRequest: Encodable {
     let jsonrpc = "2.0"
     let id: Int
-    let method: String
-    let params: Params?
-
-    package init(id: Int, method: String, params: Params?) {
-        self.id = id
-        self.method = method
-        self.params = params
-    }
+    let method = "health"
 }
 
-extension RPCRequest.Params {
-    /// The same call with `force: true`, so `context.refresh` cannot return the cached brief.
-    package func forced() -> Self {
-        .init(
-            repoPath: repoPath, prefix: prefix, query: query, trigger: trigger, source: source, id: id,
-            event: event, text: text, eventId: eventId, sessionKey: sessionKey, sessionTitle: sessionTitle,
-            appBundle: appBundle, viewportText: viewportText, draftText: draftText, force: true, steps: steps, map: map,
-            adoptionId: adoptionId, editedTimes: editedTimes, verificationAnswer: verificationAnswer,
-            supportsVerification: supportsVerification)
-    }
-}
-
-package struct RPCFault: Decodable, Error, Equatable, LocalizedError {
+struct RPCFault: Decodable, Error, Equatable, LocalizedError {
     let code: Int
     let message: String
-    package var errorDescription: String? { message }
+    var errorDescription: String? { message }
 
-    package init(code: Int, message: String) {
+    init(code: Int, message: String) {
         self.code = code
         self.message = message
     }
@@ -229,7 +27,9 @@ package struct RPCFault: Decodable, Error, Equatable, LocalizedError {
 
 enum RPCProblem: Error, LocalizedError, Equatable {
     case malformed, starting, unavailable, pathTooLong, unsafeSocket, insecureSocketMode, bunNotFound, engineNotFound
-    var errorDescription: String? {
+    var errorDescription: String? { AppText()(messageKey) }
+
+    private var messageKey: String {
         switch self {
         case .malformed: return "Invalid engine response"
         case .starting: return "Engine starting…"
@@ -242,8 +42,8 @@ enum RPCProblem: Error, LocalizedError, Equatable {
     }
 }
 
-package enum RPCCodec {
-    package static func encode(_ request: RPCRequest) throws -> Data {
+enum RPCCodec {
+    static func encode(_ request: some Encodable) throws -> Data {
         var data = try JSONEncoder().encode(request)
         data.append(10)
         return data
@@ -256,7 +56,7 @@ package enum RPCCodec {
         let error: RPCFault?
     }
 
-    package static func decode<T: Decodable>(_ type: T.Type, data: Data, id: Int) throws -> T {
+    static func decode<T: Decodable>(_ type: T.Type, data: Data, id: Int) throws -> T {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let response = try decoder.decode(Response<T>.self, from: data)
@@ -267,16 +67,16 @@ package enum RPCCodec {
     }
 }
 
-package struct RPCFramer {
-    package static let maxLine = 64 * 1024
+struct RPCFramer {
+    static let maxLine = 64 * 1024
     private var buffer = Data()
     private let limit: Int
 
-    package init(limit: Int = Self.maxLine) { self.limit = limit }
+    init(limit: Int = Self.maxLine) { self.limit = limit }
 
-    package mutating func append(_ data: Data) { buffer.append(data) }
+    mutating func append(_ data: Data) { buffer.append(data) }
 
-    package mutating func next() throws -> Data? {
+    mutating func next() throws -> Data? {
         guard let newline = buffer.firstIndex(of: 10) else {
             if buffer.count > limit { throw RPCProblem.malformed }
             return nil
@@ -489,96 +289,19 @@ final class EngineClient: @unchecked Sendable {
         }
     }
 
-    func request<T: Decodable>(
-        _ method: String, repo: String? = nil, as type: T.Type,
-        completion: @escaping @MainActor (Result<T, Error>) -> Void
-    ) {
-        request(method, params: repo.map { .init(repoPath: $0) }, as: type, completion: completion)
-    }
-
-    func request<T: Decodable>(
-        _ method: String, params: RPCRequest.Params?, as type: T.Type,
-        completion: @escaping @MainActor (Result<T, Error>) -> Void
-    ) {
+    func health(completion: @escaping @MainActor (Result<HealthResult, Error>) -> Void) {
         queue.async {
-            let result = Result { try self.send(method, params: params, as: T.self) }
+            let result = Result { try self.sendHealth() }
             DispatchQueue.main.async { completion(result) }
         }
     }
 
-    /// Fire-and-forget calls such as `context.refresh` and `context.unwatch`.
-    /// An engine that does not implement the method reports "Method not found", which is ignored here.
-    func notify(_ method: String, params: RPCRequest.Params?, completion: (@MainActor (Error?) -> Void)? = nil) {
-        queue.async {
-            var failure: Error?
-            do { _ = try self.send(method, params: params, as: IgnoredResult.self) } catch { failure = error }
-            guard let completion else { return }
-            DispatchQueue.main.async { completion(failure) }
-        }
-    }
-
-    private struct IgnoredResult: Decodable {
-        init(from decoder: Decoder) throws {}
-    }
-
-    func suggest(
-        prefix: String, repo: String, sessionKey: String? = nil,
-        completion: @escaping @MainActor (String) -> Void
-    ) -> () -> Void {
-        let request = RPCRequest(
-            id: 1, method: "complete.suggest",
-            params: .init(repoPath: repo, prefix: prefix, sessionKey: sessionKey))
-        let socket = UnixConnection(path: socketPath, receiveTimeout: 2)
-        return requestOnce(request, socket: socket, as: CompletionResult.self) { completion($0?.suffix ?? "") }
-    }
-
-    func search(_ query: LibraryQuery, repo: String, completion: @escaping @MainActor ([LibraryPrompt]) -> Void) -> ()
-        -> Void
-    {
-        let request = RPCRequest(
-            id: 1, method: "library.search",
-            params: .init(repoPath: repo, query: query.query, trigger: query.trigger))
-        // Eight templates can each contain up to 64 KiB before JSON escaping.
-        let socket = UnixConnection(path: socketPath, responseLimit: 4 * 1024 * 1024)
-        return requestOnce(request, socket: socket, as: LibraryResult.self) { completion($0?.entries ?? []) }
-    }
-
-    private func requestOnce<T: Decodable>(
-        _ request: RPCRequest, socket: UnixConnection, as _: T.Type,
-        completion: @escaping @MainActor (T?) -> Void
-    ) -> () -> Void {
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer { socket.disconnect() }
-            let result = try? RPCCodec.decode(T.self, data: socket.exchange(RPCCodec.encode(request)), id: request.id)
-            DispatchQueue.main.async { completion(result) }
-        }
-        return { socket.cancel() }
-    }
-
-    func record(_ prompt: LibraryPrompt, event: FeedbackEvent, repo: String, text: String?) {
-        let params = RPCRequest.Params(
-            repoPath: repo, source: prompt.source, id: prompt.id,
-            event: event, text: event == .adopted ? text : nil, eventId: UUID().uuidString)
-        queue.async {
-            _ = try? self.send("feedback.record", params: params, as: FeedbackResult.self)
-        }
-    }
-
-    func recordSuggestion(_ feedback: SuggestionFeedback.Observation, repo: String) {
-        let params = RPCRequest.Params(repoPath: repo, event: feedback.event, text: feedback.text,
-            eventId: feedback.eventID ?? UUID().uuidString, adoptionId: feedback.adoptionID,
-            editedTimes: feedback.editedTimes)
-        queue.async {
-            _ = try? self.send("feedback.suggestion", params: params, as: FeedbackResult.self)
-        }
-    }
-
-    private func send<T: Decodable>(_ method: String, params: RPCRequest.Params?, as type: T.Type) throws -> T {
+    private func sendHealth() throws -> HealthResult {
         guard !supervision.sync(execute: { stopped }) else { throw RPCProblem.unavailable }
         identifier += 1
-        let request = try RPCCodec.encode(RPCRequest(id: identifier, method: method, params: params))
+        let request = try RPCCodec.encode(HealthRequest(id: identifier))
         do {
-            return try RPCCodec.decode(type, data: connection.exchange(request), id: identifier)
+            return try RPCCodec.decode(HealthResult.self, data: connection.exchange(request), id: identifier)
         } catch let error as RPCFault {
             throw error
         } catch let problem as RPCProblem where problem == .unavailable || problem == .insecureSocketMode {
@@ -586,7 +309,7 @@ final class EngineClient: @unchecked Sendable {
             try supervision.sync { try launchIfNeeded() }
             // The next UI poll will connect once startup finishes.
             do {
-                return try RPCCodec.decode(type, data: connection.exchange(request), id: identifier)
+                return try RPCCodec.decode(HealthResult.self, data: connection.exchange(request), id: identifier)
             } catch {
                 connection.disconnect()
                 if error as? RPCProblem == .unavailable, supervision.sync(execute: {
@@ -609,7 +332,7 @@ final class EngineClient: @unchecked Sendable {
             self.restart = nil
             // An independently started engine may now own the socket.
             self.queue.async { [weak self] in
-                _ = try? self?.send("health", params: nil, as: HealthResult.self)
+                _ = try? self?.sendHealth()
             }
         }
         restart = work
@@ -694,115 +417,99 @@ final class EngineClient: @unchecked Sendable {
     }
 }
 
-/// Decode optional suggestion metadata while keeping the legacy Brief decoder and RPC shape.
-package struct SuggestionContextResult: Decodable {
-    package struct Published: Decodable {
-        package let brief: Brief
-        package let applyMode: SuggestionApplyMode
-        package let draftId: String?
+/// A note request carries only its unique conversation ID and, on writes, its content.
+enum CardRequest: Encodable {
+    case card(CardSession, viewportText: String?, force: Bool, threadId: String? = nil)
+    case readNote(sessionId: String)
+    case writeNote(sessionId: String, content: String)
 
-        private enum CodingKeys: String, CodingKey { case applyMode, draftId }
-
-        package init(from decoder: Decoder) throws {
-            brief = try Brief(from: decoder)
-            let fields = try decoder.container(keyedBy: CodingKeys.self)
-            applyMode = (try? fields.decode(SuggestionApplyMode.self, forKey: .applyMode)) ?? .append
-            draftId = try? fields.decode(String.self, forKey: .draftId)
-        }
-    }
-
-    package let state: String
-    package let brief: Published?
-}
-
-package enum PhraseRequest {
-    case list
-    case save(id: String?, name: String, text: String)
-    case delete(id: String)
-    case suggestions(repo: String)
-    case accept(repo: String, candidateId: String, name: String?)
-    case dismiss(repo: String, candidateId: String)
-
-    private struct Parameters: Encodable {
-        var id: String? = nil
-        var name: String? = nil
-        var text: String? = nil
-        var repoPath: String? = nil
-        var candidateId: String? = nil
-    }
-
-    private struct Envelope: Encodable {
-        let jsonrpc = "2.0"
-        let id: Int
-        let method: String
-        let params: Parameters?
-    }
-
-    package func encode(id: Int) throws -> Data {
-        let envelope: Envelope
+    var method: String {
         switch self {
-        case .list:
-            envelope = .init(id: id, method: "phrases.list", params: nil)
-        case .save(let phraseID, let name, let text):
-            envelope = .init(id: id, method: "phrases.save", params: .init(id: phraseID, name: name, text: text))
-        case .delete(let phraseID):
-            envelope = .init(id: id, method: "phrases.delete", params: .init(id: phraseID))
-        case .suggestions(let repo):
-            envelope = .init(id: id, method: "phrases.suggestions", params: .init(repoPath: repo))
-        case .accept(let repo, let candidateID, let name):
-            envelope = .init(id: id, method: "phrases.accept", params: .init(name: name, repoPath: repo, candidateId: candidateID))
-        case .dismiss(let repo, let candidateID):
-            envelope = .init(id: id, method: "phrases.dismiss", params: .init(repoPath: repo, candidateId: candidateID))
+        case .card: return "card.read"
+        case .readNote: return "note.read"
+        case .writeNote: return "note.write"
         }
-        var data = try JSONEncoder().encode(envelope)
-        data.append(10)
-        return data
+    }
+
+    var receiveTimeout: Int {
+        switch self {
+        case .card: return 18
+        case .readNote, .writeNote: return 5
+        }
+    }
+
+    private enum Key: CodingKey {
+        case jsonrpc, id, method, params, repoPath, appBundle, threadId, sessionKey, sessionTitle,
+             viewportText, force, sessionId, content
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var envelope = encoder.container(keyedBy: Key.self)
+        try envelope.encode("2.0", forKey: .jsonrpc)
+        try envelope.encode(1, forKey: .id)
+        try envelope.encode(method, forKey: .method)
+        var params = envelope.nestedContainer(keyedBy: Key.self, forKey: .params)
+        switch self {
+        case let .card(session, viewport, force, threadId):
+            try params.encode(session.path, forKey: .repoPath)
+            try params.encode(session.app, forKey: .appBundle)
+            try params.encodeIfPresent(threadId, forKey: .threadId)
+            try params.encodeIfPresent(session.key, forKey: .sessionKey)
+            try params.encodeIfPresent(session.title, forKey: .sessionTitle)
+            try params.encodeIfPresent(viewport.map(Self.boundedViewport), forKey: .viewportText)
+            if force { try params.encode(true, forKey: .force) }
+        case let .readNote(id):
+            try params.encode(id, forKey: .sessionId)
+        case let .writeNote(id, text):
+            try params.encode(id, forKey: .sessionId)
+            try params.encode(text, forKey: .content)
+        }
+    }
+
+    // The JavaScript side measures length in UTF-16 units. Keep the most recent visible text.
+    static func boundedViewport(_ value: String) -> String {
+        if value.utf16.count <= 4000 { return value }
+        var count = 0
+        let tail = value.reversed().prefix { character in
+            count += character.utf16.count
+            return count <= 4000
+        }
+        return String(tail.reversed())
     }
 }
 
-package struct PhraseRPCResult: Decodable {
-    package let entries: [PhraseEntry]?
-    package let candidates: [PhraseCandidate]?
-    package let entry: PhraseEntry?
-    package let ok: Bool?
+@MainActor
+protocol CardEngine: AnyObject {
+    func consult<T: Decodable>(_ request: CardRequest, completion: @escaping @MainActor (T?) -> Void) -> () -> Void
 }
 
-extension EngineClient {
-    func requestPhrases(_ request: PhraseRequest, completion: @escaping @MainActor (Result<PhraseRPCResult, Error>) -> Void) {
-        queue.async {
-            let result = Result {
-                // Use the existing supervision path, then allow a larger reply for the full library.
-                _ = try self.send("health", params: nil, as: HealthResult.self)
-                let socket = UnixConnection(path: self.socketPath, receiveTimeout: 2, responseLimit: 4 * 1024 * 1024)
-                defer { socket.disconnect() }
-                return try RPCCodec.decode(PhraseRPCResult.self, data: socket.exchange(request.encode(id: 1)), id: 1)
-            }
-            DispatchQueue.main.async { completion(result) }
-        }
-    }
-}
-
-extension EngineClient {
-    // Advice can take much longer than a keystroke. Never hold the suggestion queue while waiting for it.
-    func consult<T: Decodable>(_ request: AdvisorRequest, completion: @escaping @MainActor (T?) -> Void) -> () -> Void {
-        let socket = UnixConnection(path: socketPath, receiveTimeout: request.method == "card.read" ? 10 : 38, responseLimit: 512 * 1024)
+extension EngineClient: CardEngine {
+    func consult<T: Decodable>(_ request: CardRequest, completion: @escaping @MainActor (T?) -> Void) -> () -> Void {
+        let socket = UnixConnection(path: socketPath, receiveTimeout: request.receiveTimeout, responseLimit: 512 * 1024)
         requestHealthThenConsult(request, socket: socket, retries: 3, completion: completion)
         return { socket.cancel() }
     }
 
-    private func requestHealthThenConsult<T: Decodable>(_ payload: AdvisorRequest, socket: UnixConnection, retries: Int,
-                                          completion: @escaping @MainActor (T?) -> Void) {
-        request("health", as: HealthResult.self) { result in
+    private func requestHealthThenConsult<T: Decodable>(
+        _ payload: CardRequest, socket: UnixConnection, retries: Int,
+        completion: @escaping @MainActor (T?) -> Void
+    ) {
+        // During terminateLater AppKit runs a modal loop. Keep startup and writes independent
+        // of the UI queue and deliver the acknowledgement in that loop as well.
+        queue.async {
+            let result = Result { try self.sendHealth() }
             if case .failure(RPCProblem.starting) = result, retries > 0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                self.queue.asyncAfter(deadline: .now() + 0.3) {
                     self.requestHealthThenConsult(payload, socket: socket, retries: retries - 1, completion: completion)
                 }
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async {
                 defer { socket.disconnect() }
-                let report = try? RPCCodec.decode(T.self, data: socket.exchange(JSONEncoder().encode(payload) + Data([10])), id: 1)
-                DispatchQueue.main.async { completion(report) }
+                let report = try? RPCCodec.decode(T.self, data: socket.exchange(RPCCodec.encode(payload)), id: 1)
+                RunLoop.main.perform(inModes: [.default, .modalPanel, .eventTracking]) {
+                    MainActor.assumeIsolated { completion(report) }
+                }
             }
         }
     }
